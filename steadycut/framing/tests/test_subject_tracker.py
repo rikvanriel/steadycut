@@ -507,6 +507,85 @@ def test_stack_subject_lands_near_aim_in_rendered_pixels(clean_stack):
     assert len(noaim) >= 10 and np.median(noaim) > 2.0
 
 
+def _judge_fractions(rendered_path, tex):
+    """Delivered-frame (u, v) of the subject patch per judged frame."""
+    from steadycut.testing import synthetic_scene as scn
+    tmpl = cv2.resize(tex, (58, 58))
+    us, vs = [], []
+    for k in range(5, NFRAMES, 5):
+        frame = scn.read_frame(rendered_path, k)
+        gray = frame if frame.ndim == 2 else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        res = cv2.matchTemplate(gray, tmpl, cv2.TM_CCOEFF_NORMED)
+        _minv, maxv, _minl, maxl = cv2.minMaxLoc(res)
+        if maxv < 0.45:
+            continue
+        us.append((maxl[0] + 29.0) / 960.0)
+        vs.append((maxl[1] + 29.0) / 720.0)
+    return np.asarray(us), np.asarray(vs)
+
+
+def test_stack_wander_occupancy_on_rendered_pixels(sphere_scene, nano_weights,
+                                                   tmp_path):
+    """T4 stack: T3 track -> wander segments -> rendered pixels.
+
+    The subject's WORLD yaw walks 9 degrees over the scene while the
+    aim holds inside the flat band, so the delivered subject must
+    ROAM (u drifts off centre) yet stay in the middle half with no
+    hard violation on the delivered pixels themselves.  The centred
+    absolute-aim render of the same track is the control: it keeps
+    u at 0.5, which wander mode must measurably differ from.
+    """
+    src, _occ, imu, tex = sphere_scene
+    res = _track_sphere(src, imu)
+    base = _base_pts(sphere_scene)
+    from steadycut.framing.path_optimizer import (
+        occupancy_against_implied, solve_wander_from_samples)
+    from steadycut.steadycut import _apply_world_aim_anchors
+    from steadycut.testing.synthetic_profile import AXIS
+    wres = solve_wander_from_samples(
+        res.samples, h_fov_deg=float(base[0].fov), aspect_w_h=960.0 / 720.0)
+    tracked_yaw = [s.yaw_deg for s in res.samples if not s.lost]
+    print(f"\nwander stack: base fov {base[0].fov:.1f}; tracked yaw "
+          f"range {np.ptp(tracked_yaw):.2f} deg, wander aim yaw range "
+          f"{np.ptp(wres.aim_yaw_deg):.2f} deg; controller wall "
+          f"{wres.wall_s:.3f}s")
+    assert np.ptp(tracked_yaw) > 5.0
+    assert np.ptp(wres.aim_yaw_deg) < 2.0          # held, not chasing
+    assert wres.report["hard_frame_violations"] == 0
+    cum = ((res.stats.wall_s - res.stats.seed_ms / 1000.0 + wres.wall_s)
+           / res.stats.span_s)
+    print(f"cumulative wall (tracker span + controller): {cum:.3f}x "
+          f"of span {res.stats.span_s:.2f}s")
+    assert cum <= 0.5
+    pts = list(base)
+    for seg in wres.segments():
+        pts, n_seg, _cov, _covered = _apply_world_aim_anchors(
+            pts, seg, imu, AXIS, OFFSET_MS)
+        assert n_seg == len(seg)
+    rendered = _rendered(tmp_path, src, pts, "wander.mp4")
+    u, v = _judge_fractions(rendered, tex)
+    print(f"rendered wander u: {np.round(u, 3)}")
+    assert len(u) >= 10
+    occ = occupancy_against_implied(u)
+    assert occ["middle_half_fraction"] >= 0.8, occ
+    assert np.all((u >= 0.05) & (u <= 0.95))
+    assert np.all((v >= 0.05) & (v <= 0.95))
+    assert np.max(np.abs(u - 0.5)) > 0.03          # it roamed, not centred
+    # Control: centred absolute aim on the same track holds u at 0.5.
+    from steadycut.framing.subject_tracker import write_track
+    from steadycut.steadycut import apply_subject_track
+    track_path = write_track(tmp_path / "track.json", res.samples)
+    pts_c, _n, _cov, _covd, _spans = apply_subject_track(
+        base, track_path, imu, AXIS, OFFSET_MS)
+    rendered_c = _rendered(tmp_path, src, pts_c, "centred.mp4")
+    uc, _vc = _judge_fractions(rendered_c, tex)
+    print(f"rendered centred u: {np.round(uc, 3)}")
+    assert len(uc) >= 10
+    assert np.median(np.abs(uc - 0.5)) < 0.02
+    assert np.median(np.abs(u[-len(uc) // 2:] - 0.5)) > np.median(
+        np.abs(uc - 0.5)) + 0.02
+
+
 # ------------------------------------------------------- falsifier: occlusion
 def test_occlusion_reports_lost_no_wander(sphere_scene, nano_weights):
     src, occ_src, imu, _tex = sphere_scene
