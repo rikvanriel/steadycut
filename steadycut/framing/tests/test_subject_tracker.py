@@ -1221,6 +1221,44 @@ def _dual_frame(t, sphere_tex):
     return np.hstack(frames)
 
 
+def _dual_frame_dir(d_provider, sphere_tex):
+    """Like `_dual_frame`, but the patch sits at PROVIDER direction
+    `d_provider` (the sphere the generator samples is indexed in
+    provider coordinates, as in `_dual_frame`)."""
+    cols, rows = 2048, 1024
+    sphere = np.full((rows, cols), 32, np.uint8)
+    lon = np.degrees(np.arctan2(d_provider[0], d_provider[2]))
+    lat = np.degrees(np.arcsin(np.clip(d_provider[1], -1, 1)))
+    cx = int((lon + 180.0) / 360.0 * cols) % cols
+    cy = int((90.0 - lat) / 180.0 * rows)
+    pw, ph = 68, 68
+    patch = cv2.resize(sphere_tex, (pw, ph))
+    sphere[cy - ph // 2:cy + ph // 2, cx - pw // 2:cx + pw // 2] = patch
+
+    half = 832
+    C, R = half // 2, half // 2 - 16
+    ys, xs = np.mgrid[0:half, 0:half].astype(float)
+    ox, oy = xs - C, ys - C
+    rho = np.hypot(ox, oy)
+    frames = []
+    from steadycut.framing.subject_tracker import LRV_HALF_FOV_DEG
+    for back in (False, True):
+        inc = rho / R * np.radians(LRV_HALF_FOV_DEG[back])
+        s = np.where(rho > 1e-9, np.sin(inc) / np.maximum(rho, 1e-9), 0.0)
+        dx = (-ox if back else ox) * s
+        dy = -oy * s
+        dz = np.where(back, -np.cos(inc), np.cos(inc))
+        az = np.degrees(np.arctan2(dx, dz))
+        el = np.arcsin(np.clip(dy, -1, 1))
+        mx = (((az + 180.0) % 360.0) / 360.0 * cols).astype(np.float32)
+        my = ((0.5 - el / np.pi) * rows).astype(np.float32)
+        lens = cv2.remap(sphere, mx, my, cv2.INTER_LINEAR,
+                         borderMode=cv2.BORDER_REPLICATE)
+        lens[rho > R] = 0
+        frames.append(lens)
+    return np.hstack(frames)
+
+
 def test_lrv_seam_crossing_keeps_lock(nano_weights, tmp_path):
     from steadycut.framing.subject_coords import yaw_pitch_to_dir
     from steadycut.framing.subject_tracker import (
@@ -1241,7 +1279,7 @@ def test_lrv_seam_crossing_keeps_lock(nano_weights, tmp_path):
     t_s, q_w = body_attitudes(imu.time_s, imu.gyro, AXIS)
     seed = TrackSeed(t=0.0, world_yaw_deg=70.0, world_pitch_deg=0.0,
                      size_deg=PATCH_DEG)
-    with DualFisheyeVideoCrops(src) as provider:
+    with DualFisheyeVideoCrops(src, body_to_crop=np.eye(3)) as provider:
         times = stride_sample_times(0.0, DUR, FPS, hz=10.0)
         res = track_subject(provider, seed, t_s, q_w, times)
     errs, steps = [], []
@@ -1298,9 +1336,9 @@ def test_dual_fisheye_rear_first_track_aim_renders_subject_centre(
     provider is given the profile-derived BODY->provider rotation;
     tracking must then recover the subject in BODY yaw (-110 -> -70)
     and the aim must render the patch at the frame centre through
-    the dfisheye stack [stream1, stream0]. At 9e62d303 (no provider
-    frame conversion) this fails: crop centres are requested in the
-    wrong frame and the tracked subject sits opposite.
+    the dfisheye stack [stream1, stream0]. Before the provider frame
+    conversion (e359aaf5) this fails: crop centres are requested in
+    the wrong frame and the tracked subject sits opposite.
     """
     from steadycut.framing.subject_coords import yaw_pitch_to_dir
     from steadycut.framing.subject_tracker import (
@@ -1393,6 +1431,65 @@ def test_dual_fisheye_rear_first_track_aim_renders_subject_centre(
     print(f"\nrear-first gate: patch area {area} at ({cx:.0f}, {cy:.0f})")
     assert area > 500
     assert abs(cx - 480) < 70 and abs(cy - 360) < 70
+
+
+def test_rear_first_dual_fisheye_pitch_rate_conversion(nano_weights,
+                                                       tmp_path):
+    """Non-zero gyro: conversion must happen in BODY, per sample.
+
+    The zero-gyro rear-first gate cannot distinguish converting the
+    crop centre in the BODY frame from converting it in WORLD: at
+    the identity attitude the two coincide. Here the body pitches
+    at +20 deg/s about body x for the whole 3 s scene (60 deg swing)
+    with a WORLD-fixed subject, so the provider-frame patch moves
+    with the attitude. Pitch rotation anticommutes with the
+    rear-first conversion (Ry180): applying the conversion in the
+    WORLD frame mirrors the pitch in the provider frame, putting
+    the crop centre tens of degrees from the subject late in the
+    scene -- the identity-conversion mutant fails this gate by
+    >20 deg while the zero-gyro gate's subject stays put.
+    """
+    from steadycut.framing.subject_coords import (
+        body_attitudes, sample_attitude, world_to_body_dir,
+        yaw_pitch_to_dir)
+    from steadycut.framing.subject_tracker import (
+        DualFisheyeVideoCrops, TrackSeed, body_to_crop_for_profile,
+        stride_sample_times, track_subject)
+    from steadycut.testing.synthetic_profile import AXIS, SYNTH_PROFILE
+
+    tex = _texture()
+    hz = 1000.0
+    t_ = np.arange(int((DUR + 1) * hz)) / hz
+    gyro = np.zeros((len(t_), 3))
+    # Body pitch rate +20 deg/s about x: raw col = rate * sign.
+    gyro[:, AXIS.pitch[0]] = 20.0 * AXIS.pitch[1]
+    imu = Telemetry(time_s=t_, gyro=gyro,
+                    accel=np.column_stack([np.full(len(t_), 9.81),
+                                           np.zeros(len(t_)),
+                                           np.zeros(len(t_))]),
+                    model="synthetic")
+    t_s, q_w = body_attitudes(imu.time_s, imu.gyro, AXIS)
+    w_true = yaw_pitch_to_dir(-110.0, 0.0)
+    m_pitch = body_to_crop_for_profile(SYNTH_PROFILE)
+    src = tmp_path / "dual_pitch.mp4"
+    frames = []
+    for k in range(NFRAMES + 2):
+        tt = k / FPS
+        d_body = world_to_body_dir(
+            w_true, sample_attitude(t_s, q_w, tt))
+        frames.append(_dual_frame_dir(m_pitch @ d_body, tex))
+    _write_video(src, frames, 1664, 832)
+    seed = TrackSeed(t=0.0, world_yaw_deg=-110.0, world_pitch_deg=0.0,
+                     size_deg=PATCH_DEG)
+    with DualFisheyeVideoCrops(src, body_to_crop=m_pitch) as provider:
+        times = stride_sample_times(0.0, DUR, FPS, hz=10.0)
+        res = track_subject(provider, seed, t_s, q_w, times)
+    errs = []
+    for s in res.samples:
+        got = yaw_pitch_to_dir(s.yaw_deg, s.pitch_deg)
+        errs.append(float(np.degrees(np.arccos(np.clip(w_true @ got, -1, 1)))))
+    assert res.stats.n_lost == 0
+    assert np.median(errs) < 2.0 and max(errs) < 5.0
 
 
 # ---------------------------------------------------------- real footage (b)

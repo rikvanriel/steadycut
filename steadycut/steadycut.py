@@ -217,14 +217,15 @@ def apply_absolute_aim_track(pts, track_path, imu, axis_map, offset_ms,
                                     offset_ms, start=start)
 
 
-def _coverage_gravity_up_world(imu, cols, q_w, anchors, start):
+def _coverage_gravity_up_world(imu, cols, t_stamps, q_w, anchors, start):
     """Gravity-up in WORLD from accel expressed in WORLD per sample.
 
     Each accel sample in the coverage window (anchor span, absolute
-    media times) is reordered to the settled body convention
-    `(-gx, gy, gz)` (`level.tilt_from_gravity`'s frame, the one
-    `measure_shift` levelling is validated in), rotated to WORLD by
-    that sample's own attitude, and the component-wise median over
+    media times, compared against `t_stamps` -- the shifted attitude
+    stamps, not raw IMU times) is reordered to the settled body
+    convention `(-gx, gy, gz)` (`level.tilt_from_gravity`'s frame, the
+    one `measure_shift` levelling is validated in), rotated to WORLD
+    by that sample's own attitude, and the component-wise median over
     the window is the world up. Expressing the median in WORLD is
     the point: the first-30-s raw median stands for the WORLD-origin
     attitude only when the head barely moves in that window -- on
@@ -235,9 +236,27 @@ def _coverage_gravity_up_world(imu, cols, q_w, anchors, start):
     when the window holds no usable sample or the rotated vectors
     cancel (median norm < 0.5: rotating-head fixtures whose raw
     accel is constant in BODY by construction).
+
+    Limits, stated plainly: the `(-gx, gy, gz)` pattern is the
+    levelconv tilt-reading frame `measure_shift` settles, not the
+    axis-map signed frame (applying the axis-map signs to the
+    reordered accel). The axis-map-signed vector is the tight one
+    in WORLD (median per-sample spread 3.9-7.6 deg on the X4 ski
+    windows below), but levelling with it disagrees with the
+    validated base path by a median 52-77 deg of roll: the x sign
+    belongs to the per-point tilt reading taken in the BODY frame
+    at each point and cannot be moved into a constant WORLD vector.
+    The levelconv-pattern world vectors therefore do not collapse
+    to a point under general head motion (median spreads measured:
+    file002 40-70 s 19.5 deg, file003 0-30 s 28.0 deg, file003
+    40-70 s 41.6 deg), and their median is an approximation whose
+    roll reproduces the base path's levelling to a median absolute
+    5.8-16.4 deg on those windows. Exact only in the levelconv
+    frame -- see the rotating-head gate in
+    `framing/tests/test_subject_coords.py`.
     """
     from steadycut.framing.subject_coords import body_dir_to_world_dir
-    times = np.asarray(imu.time_s, float)
+    times = np.asarray(t_stamps, float)
     lo = anchors[0][0] + start
     hi = anchors[-1][0] + start
     sel = np.flatnonzero((times >= lo) & (times <= hi))
@@ -301,7 +320,7 @@ def _apply_world_aim_anchors(pts, anchors, imu, axis_map, offset_ms,
     fallback_up = np.array([-gx, gy, gz])
     fallback_up /= float(np.linalg.norm(fallback_up))
     gravity_up_world = _coverage_gravity_up_world(
-        imu, cols, q_w, anchors, start)
+        imu, cols, t_stamps, q_w, anchors, start)
     if gravity_up_world is None:
         gravity_up_world = fallback_up
     out, covered = apply_absolute_aim(

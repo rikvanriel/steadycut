@@ -30,6 +30,11 @@ def track(video, stride: int = 1):
     # stride > 1 matches every stride-th frame pair (motion over stride
     # frames); the gyro bins must widen to match (gyro_pitch_per_frame
     # stride). stride=1 is the old every-pair behaviour exactly.
+    # Seed the OpenCV RNG: estimateAffinePartial2D's RANSAC otherwise
+    # draws from ambient RNG state, so the same input video can yield
+    # a different far-field trajectory (and a different measured sync
+    # offset downstream) from run to run.
+    cv2.setRNGSeed(0)
     cap = cv2.VideoCapture(str(video))
     if not cap.isOpened():
         raise RuntimeError(f"cannot open {video}")

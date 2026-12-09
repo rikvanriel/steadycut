@@ -418,10 +418,12 @@ class DualFisheyeVideoCrops(_SequentialVideoCrops):
     in the PROVIDER frame: left lens pixel right = +x, down = -y,
     axis +z; right lens pixel right = -x, down = -y, axis -z. Centre
     arguments are BODY directions (the attitude frame); they are
-    converted to the provider frame by `body_to_crop` (identity when
-    the frames coincide, `body_to_crop_for_profile` otherwise) --
-    assuming they coincide on a rear-first X4 puts the crop centre
-    diametrically opposite the requested BODY direction.
+    converted to the provider frame by `body_to_crop`, a required
+    argument with no default: identity when the frames coincide,
+    `body_to_crop_for_profile` otherwise. There is deliberately no
+    identity default -- assuming the frames coincide on a rear-first
+    X4 puts the crop centre diametrically opposite the requested BODY
+    direction, and a forgotten argument must fail loudly instead.
     A crop pixel renders from the left lens when its provider z >= 0
     and from the right lens otherwise, so a crop straddling the +-90
     deg stitch meridian (the front/back seam) renders continuously
@@ -429,21 +431,18 @@ class DualFisheyeVideoCrops(_SequentialVideoCrops):
     """
 
     def __init__(self, path, t0=0.0, lens_circles=None,
-                 half_fov_deg=LRV_HALF_FOV_DEG, body_to_crop=None):
+                 half_fov_deg=LRV_HALF_FOV_DEG, *, body_to_crop):
         super().__init__(path, t0=t0)
         self._lens_circles = lens_circles
         self._half_fov_rad = tuple(math.radians(float(v))
                                    for v in half_fov_deg)
-        if body_to_crop is None:
-            self.body_to_crop = np.eye(3)
-        else:
-            m = np.asarray(body_to_crop, float)
-            if m.shape != (3, 3) or not np.allclose(m @ m.T, np.eye(3),
-                                                    atol=1e-6):
-                raise ValueError(
-                    "body_to_crop must be an orthogonal 3x3 signed "
-                    f"permutation, got shape {m.shape}")
-            self.body_to_crop = m
+        m = np.asarray(body_to_crop, float)
+        if m.shape != (3, 3) or not np.allclose(m @ m.T, np.eye(3),
+                                                atol=1e-6):
+            raise ValueError(
+                "body_to_crop must be an orthogonal 3x3 signed "
+                f"permutation, got shape {m.shape}")
+        self.body_to_crop = m
 
     def _circles(self, frame):
         if self._lens_circles is None:
@@ -630,11 +629,19 @@ def track_subject(provider, seed, t_stamps, q_w, sample_times, *,
     """Track the seeded subject over `sample_times` (ascending, >= seed.t).
 
     Prediction is the last accepted WORLD direction (recentre on the
-    last measurement, no velocity term -- extrapolating a velocity
-    from jittery 10 Hz measurements feeds back into the crop centre
-    and amplifies during ego-motion spikes), converted to the BODY
-    crop centre at each sample time through the attitude there -- ego
-    rotation is removed by the conversion. The caller must build
+    last measurement), plus a rate-gated velocity term: a rate
+    measured over a >=0.4 s accepted baseline extrapolates the crop
+    centre only when it clears 8 deg/s and the ego rate clears
+    100 deg/s (a whip), clamped to +-5 deg per step.
+    Per-sample velocity was rejected (jitter feeds back into the
+    crop centre during ego-motion spikes, and ungated extrapolation
+    delays occlusion detection and crosses merges -- see the
+    occlusion and crossing gates in the tests); the gates keep
+    genuine fast subject motion during whips, which an offset error
+    otherwise turns into a lost lock.
+    The prediction is converted to the BODY crop centre at each
+    sample time through the attitude there -- ego rotation is
+    removed by the conversion. The caller must build
     `q_w` with the same sync offset the render uses (the measured
     sync offset for the job); a producer/render offset mismatch shows
     up as a false step during ego-motion whips.
@@ -767,6 +774,40 @@ def track_subject(provider, seed, t_stamps, q_w, sample_times, *,
 
     def predicted_world(t):
         _t, y, p = accepted[-1]
+        # Rate-gated velocity extrapolation: hold-last-world misses a
+        # genuinely moving subject during fast ego motion, but a
+        # per-sample velocity feeds back on jitter, delays occlusion
+        # detection, and carries the crop centre past a crossing
+        # merge. Extrapolate only a rate measured over a >=0.4 s
+        # accepted baseline when it clears 8 deg/s (genuine motion,
+        # not jitter) AND the ego rate at the last accepted sample
+        # clears 100 deg/s (a whip, where offset error turns subject
+        # motion into a lost lock), clamped to +-5 deg per step.
+        t0, y0, p0 = accepted[0]
+        for a in accepted:
+            if a[0] <= _t - 0.5:
+                t0, y0, p0 = a
+            else:
+                break
+        dt_base = _t - t0
+        if dt_base >= 0.4 and t > _t:
+            vy = float(np.clip((y - y0) / dt_base, -30.0, 30.0))
+            vp = float(np.clip((p - p0) / dt_base, -30.0, 30.0))
+            if max(abs(vy), abs(vp)) >= 8.0:
+                ta = max(float(t_stamps[0]), _t - 0.05)
+                tb = min(float(t_stamps[-1]), _t + 0.05)
+                if tb > ta:
+                    qa = sample_attitude(t_stamps, q_w, ta)
+                    qb = sample_attitude(t_stamps, q_w, tb)
+                    dot = abs(float(np.clip(qa @ qb, -1.0, 1.0)))
+                    ego_rate = float(np.degrees(
+                        2.0 * np.arccos(min(dot, 1.0)))) / (tb - ta)
+                else:
+                    ego_rate = 0.0
+                if ego_rate >= 100.0:
+                    step = t - _t
+                    y = y + float(np.clip(vy * step, -5.0, 5.0))
+                    p = p + float(np.clip(vp * step, -5.0, 5.0))
         return y, p
 
     for t in times:
