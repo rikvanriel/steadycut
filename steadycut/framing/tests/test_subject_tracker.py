@@ -552,10 +552,14 @@ def test_stack_wander_occupancy_on_rendered_pixels(sphere_scene, nano_weights,
     assert np.ptp(tracked_yaw) > 5.0
     assert np.ptp(wres.aim_yaw_deg) < 2.0          # held, not chasing
     assert wres.report["hard_frame_violations"] == 0
-    cum = ((res.stats.wall_s - res.stats.seed_ms / 1000.0 + wres.wall_s)
-           / res.stats.span_s)
-    print(f"cumulative wall (tracker span + controller): {cum:.3f}x "
-          f"of span {res.stats.span_s:.2f}s")
+    # ONE declared basis (arch-7): end-to-end wall including the
+    # seed/tracker-init (`stats.wall_s` starts before the seed crop,
+    # whose decode covers any media prefix) plus the controller,
+    # over the tracked span.  The span-only figure (seed excluded)
+    # is not the gate basis.
+    cum = (res.stats.wall_s + wres.wall_s) / res.stats.span_s
+    print(f"cumulative wall (arch-7 end-to-end incl seed + controller): "
+          f"{cum:.3f}x of span {res.stats.span_s:.2f}s")
     assert cum <= 0.5
     pts = list(base)
     for seg in wres.segments():
@@ -584,6 +588,90 @@ def test_stack_wander_occupancy_on_rendered_pixels(sphere_scene, nano_weights,
     assert np.median(np.abs(uc - 0.5)) < 0.02
     assert np.median(np.abs(u[-len(uc) // 2:] - 0.5)) > np.median(
         np.abs(uc - 0.5)) + 0.02
+
+
+def _judge_fractions_timed(rendered_path, tex):
+    """Delivered-frame (t, u, v) of the subject patch, timed.
+
+    Centroid of the bright patch, not template matching: the
+    synthetic sphere background is black, and at the band edge the
+    rectilinear render stretches the patch ~2x, which drops a
+    fixed-size template match to chance (~0.25) while the patch is
+    plainly there.  `tex` is unused and kept for symmetry with
+    `_judge_fractions` call sites."""
+    from steadycut.testing import synthetic_scene as scn
+    ts, us, vs = [], [], []
+    for k in range(5, NFRAMES, 5):
+        frame = scn.read_frame(rendered_path, k)
+        gray = frame if frame.ndim == 2 else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        ys, xs = np.where(gray > 60)
+        if len(xs) < 100:
+            continue
+        ts.append(k / FPS)
+        us.append(float(xs.mean()) / 960.0)
+        vs.append(float(ys.mean()) / 720.0)
+    return np.asarray(ts), np.asarray(us), np.asarray(vs)
+
+
+def test_stack_wander_correcting_aim_on_rendered_pixels(sphere_scene,
+                                                         nano_weights,
+                                                         tmp_path, monkeypatch):
+    """Stack with a CORRECTING wander aim on pixels: the subject's
+    world yaw walks fast enough (18 deg/s, 54 degrees over the
+    scene) to leave the flat band at the delivered fov, so the
+    wander aim must MOVE through `_apply_world_aim_anchors` -- the
+    held-aim stack test above never exercises the correcting path,
+    so a sign error there would pass it while breaking real
+    corrections.  Rendered u must track the aim's predicted u."""
+    import sys
+    monkeypatch.setattr(sys.modules[__name__], "_subject_world_yaw",
+                        lambda t: 20.0 + 18.0 * t)
+    _src0, _occ, imu, tex = sphere_scene
+    src = tmp_path / "sphere_fast.mp4"
+    _write_video(src, [_sphere_frame(k / FPS, tex)
+                       for k in range(NFRAMES + 2)], 2048, 1024)
+    scene = (src, src, imu, tex)
+    res = _track_sphere(src, imu)
+    errs = _gt_errors(res.samples)
+    assert res.stats.n_lost == 0
+    assert np.median(errs) < 2.0 and errs.max() < 5.0
+    base = _base_pts(scene)
+    from steadycut.framing.path_optimizer import solve_wander_from_samples
+    from steadycut.steadycut import _apply_world_aim_anchors
+    from steadycut.testing.synthetic_profile import AXIS
+    wres = solve_wander_from_samples(
+        res.samples, h_fov_deg=float(base[0].fov), aspect_w_h=960.0 / 720.0)
+    tracked_yaw = [s.yaw_deg for s in res.samples if not s.lost]
+    print(f"\ncorrecting stack: tracked yaw range "
+          f"{np.ptp(tracked_yaw):.2f} deg, wander aim yaw range "
+          f"{np.ptp(wres.aim_yaw_deg):.2f} deg")
+    assert np.ptp(tracked_yaw) > 40.0
+    # Correcting: the aim moves substantially, but partially
+    # (band-edge follow, not slavish centring on the subject).
+    assert np.ptp(wres.aim_yaw_deg) > 5.0
+    assert np.ptp(wres.aim_yaw_deg) < 0.6 * np.ptp(tracked_yaw)
+    assert wres.report["hard_frame_violations"] == 0
+    pts = list(base)
+    for seg in wres.segments():
+        pts, n_seg, _cov, _covered = _apply_world_aim_anchors(
+            pts, seg, imu, AXIS, OFFSET_MS)
+        assert n_seg == len(seg)
+    rendered = _rendered(tmp_path, src, pts, "wander_correcting.mp4")
+    tj, u, v = _judge_fractions_timed(rendered, tex)
+    print(f"predicted u range {wres.u_frac.min():.3f}..{wres.u_frac.max():.3f} "
+          f"end {wres.u_frac[-1]:.3f}")
+    print(f"rendered correcting u: {np.round(u, 3)}")
+    assert len(u) >= 10
+    assert np.all((u >= 0.05) & (u <= 0.95))
+    assert np.all((v >= 0.05) & (v <= 0.95))
+    occ_mid = float(np.mean((u >= 0.25) & (u <= 0.75)))
+    assert occ_mid >= 0.8, occ_mid
+    # Sign/path check on pixels: rendered u follows the wander
+    # aim's predicted u (interpolated to the judged frames), and
+    # ends right of centre where the subject walked to.
+    pred = np.interp(tj, wres.times, wres.u_frac)
+    assert np.median(np.abs(u - pred)) < 0.08, (u, pred)
+    assert u[-1] > 0.6
 
 
 # ------------------------------------------------------- falsifier: occlusion

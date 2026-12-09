@@ -17,9 +17,11 @@ import numpy as np
 import pytest
 
 from steadycut.framing.path_optimizer import (
-    WANDER_SIGMA_FRAC, Constraints, WanderConstraints, bell_potential,
+    WANDER_SIGMA_FRAC, Constraints, WanderConstraints, WanderResult,
+    _wander_gradient, _wander_objective, _yaw_pitch_dirs, bell_potential,
     occupancy_against_implied, solve, solve_wander,
     solve_wander_from_samples, wander_fractions, wander_metrics,
+    wander_objective,
 )
 
 TAN50 = np.tan(np.radians(50.0))     # h_fov 100 default below
@@ -102,17 +104,55 @@ def test_ramp_lags_at_the_band_edge_not_centred():
     assert r.report["occupancy_u"]["outer10_right_fraction"] == 0.0
 
 
-def test_hard_constraint_overrides_soft_slew():
-    """An 80-degree subject jump threatens the frame edge: the hard
-    projection keeps the subject in frame even though the aim then
-    slews well past the (soft, reported) limit."""
+def test_jump80_converged_hard_keeps_subject_in_frame():
+    """An 80-degree subject jump at the DEFAULT iteration budget.
+
+    Converged behaviour, not an iteration-budget artefact: the
+    hard projection keeps the subject in frame, the achieved slew
+    sits at the soft limit (an earlier version of this test pinned
+    slew 29.16 deg/s at 400 iterations, which fell to ~10.5 at
+    4000 -- the unconverged solve, re-teaching itself as a test),
+    and quadrupling the budget barely moves slew/u/objective.
+    Cross-check quadrupling through `wander_objective`, the same
+    function the solver's best-iterate selection uses.
+
+    NON-CAUSAL PRE-PAN, stated for the eye check: this solve is
+    offline over the whole segment, so the aim pans ~40 degrees
+    BEFORE the jump at t=10 and the subject already sits at
+    u ~ 0.15 at t=9.9 (left of centre, anticipating the jump).
+    Whether that anticipation reads as intentional reframing or
+    as the camera leaving too early is the owner's eye judgment;
+    it is inherent to solving the whole path at once, not a bug
+    in the jump handling.
+    """
     t = np.arange(201) / 10.0
     sy = np.where(t < 10, 0.0, 80.0)
-    r = _wander(sy, t=t)
+    c = WanderConstraints(times=t, subject_yaw_deg=sy,
+                          subject_pitch_deg=np.zeros(len(t)),
+                          accepted=np.ones(len(t), bool))
+    r = solve_wander(c)
     assert r.u_frac.max() <= 0.95 + 1e-9 and r.u_frac.min() >= 0.05 - 1e-9
     assert r.report["hard_frame_violations"] == 0
     assert r.report["hard_margin_violations"] == 0
-    assert r.report["max_slew_deg_s"] > r.report["slew_limit_deg_s"]
+    # Converged slew: at (not far past) the soft limit, not the
+    # 29 deg/s an unconverged budget produced.
+    assert r.report["max_slew_deg_s"] <= 1.5 * r.report["slew_limit_deg_s"]
+    # Budget stability: 4x iterations change behaviour only slightly.
+    c4 = WanderConstraints(times=t, subject_yaw_deg=sy,
+                           subject_pitch_deg=np.zeros(len(t)),
+                           accepted=np.ones(len(t), bool), iters=4 * c.iters)
+    r4 = solve_wander(c4)
+    assert abs(r4.report["max_slew_deg_s"]
+               - r.report["max_slew_deg_s"]) \
+        <= 0.2 * r.report["max_slew_deg_s"]
+    assert abs(r4.u_frac.max() - r.u_frac.max()) <= 0.05
+    obj, obj4 = wander_objective(c, r.aim_yaw_deg, r.aim_pitch_deg), \
+        wander_objective(c4, r4.aim_yaw_deg, r4.aim_pitch_deg)
+    assert obj <= 1.5 * obj4
+    # The pre-pan, asserted so the eye check can see it is real:
+    # at t=9.9 (index 99) the aim has already moved most of the way.
+    assert r.aim_yaw_deg[99] > 20.0
+    assert r.u_frac[99] < 0.35
 
 
 def test_lost_samples_break_segments_no_interpolation():
@@ -226,6 +266,113 @@ def test_metrics_against_implied_occupancy():
     # and strictly above the edge bins
     assert implied[4] == pytest.approx(implied[5])
     assert implied[5] > implied[0] > 0.0
+
+
+def _feasible_hold_then_follow(sy):
+    """Hand-built feasible aim (pitch 0): hold, then follow far
+    enough to keep the subject at the flat-band edge (u=0.75)."""
+    edge = float(_yaw_for_u(0.75))
+    aim = np.empty(len(sy))
+    aim[0] = sy[0]
+    for i in range(1, len(sy)):
+        aim[i] = aim[i - 1]
+        if sy[i] - aim[i] > edge:
+            aim[i] = sy[i] - edge
+        elif sy[i] - aim[i] < -edge:
+            aim[i] = sy[i] + edge
+    return aim
+
+
+@pytest.mark.parametrize("dur", [40.0, 60.0])
+def test_long_traverse_converges(dur):
+    """Steady 3 deg/s for 40 s / 60 s -- a per-sample objective pins
+    u at the hard bound (100 samples at 0.95 on the 40 s case,
+    objective ~100x a feasible hold-then-follow path) and flips the
+    aim ~265 degrees on the last sample of the 60 s case.  The
+    solve must stay in frame, never wrap/flip, and score no worse
+    than the feasible path constructed here."""
+    hz = 10.0
+    t = np.arange(0, dur + 1e-9, 1.0 / hz)
+    sy = 3.0 * t
+    c = WanderConstraints(times=t, subject_yaw_deg=sy,
+                          subject_pitch_deg=np.zeros(len(t)),
+                          accepted=np.ones(len(t), bool))
+    r = solve_wander(c)
+    feasible = _feasible_hold_then_follow(sy)
+    obj = wander_objective(c, r.aim_yaw_deg, r.aim_pitch_deg)
+    obj_feas = wander_objective(c, feasible, np.zeros(len(t)))
+    assert obj <= obj_feas * (1.0 + 1e-9) + 1e-12, (obj, obj_feas)
+    # Below the hard margin everywhere, with nothing pinned there.
+    assert r.u_frac.max() <= 0.95 and r.u_frac.min() >= 0.05
+    assert r.u_frac.max() < 0.90
+    assert r.report["hard_frame_violations"] == 0
+    assert r.report["hard_margin_violations"] == 0
+    # No wrap/flip: per-sample aim steps stay at traverse scale and
+    # the aim ends following at the band edge (subject - edge).
+    assert np.abs(np.diff(r.aim_yaw_deg)).max() < 1.0
+    edge = float(_yaw_for_u(0.75))
+    assert abs(r.aim_yaw_deg[-1] - (sy[-1] - edge)) < 5.0
+
+
+def test_sample_rate_independence_ramp():
+    """The same 60-degree ramp over 20 s at 5 Hz and 30 Hz: the
+    objective is time-weighted, so the parked fraction and aim end
+    agree (a per-sample mean gave u_end 0.759 vs 0.857)."""
+    ends = []
+    for hz in (5.0, 30.0):
+        t = np.arange(0, 20 + 1e-9, 1.0 / hz)
+        r = _wander(np.linspace(0, 60, len(t)), t=t)
+        ends.append((r.u_frac[-1], r.aim_yaw_deg[-1]))
+        assert r.report["hard_frame_violations"] == 0
+    assert abs(ends[0][0] - ends[1][0]) < 0.05, ends
+    assert abs(ends[0][1] - ends[1][1]) < 3.0, ends
+
+
+def test_margin_counter_tolerates_samples_on_the_bound():
+    """Samples the projection placed exactly on the bound
+    (u == 1 - margin, plus float noise) are not violations; a real
+    excursion past the bound still counts."""
+    n = 3
+    res = WanderResult(
+        times=np.arange(n) / 10.0, aim_yaw_deg=np.zeros(n),
+        aim_pitch_deg=np.zeros(n), subject_yaw_deg=np.zeros(n),
+        subject_pitch_deg=np.zeros(n), accepted=np.ones(n, bool),
+        segment_id=np.zeros(n, dtype=int),
+        u_frac=np.array([0.95, 0.951, 0.05]),
+        v_frac=np.array([0.5, 0.5, 0.5]),
+        h_fov_deg=100.0, aspect_w_h=4.0 / 3.0, slew_deg_s=10.0,
+        hard_margin_frac=0.05)
+    assert wander_metrics(res)["hard_margin_violations"] == 1
+
+
+def test_gradient_matches_objective_finite_difference():
+    """The adjoint gradient is the gradient of the time-weighted
+    objective, on irregular sampling too (locks the per-second
+    weighting and the acceleration adjoint)."""
+    t = np.cumsum(np.array([0.0, 0.13, 0.07, 0.21, 0.09, 0.17, 0.05,
+                            0.11, 0.19, 0.08, 0.14, 0.10]))
+    n = len(t)
+    sy = 3.0 * t + 4.0 * np.sin(t)
+    sp = 2.0 * np.cos(2 * t)
+    c = WanderConstraints(times=t, subject_yaw_deg=sy,
+                          subject_pitch_deg=sp,
+                          accepted=np.ones(n, bool))
+    rng = np.random.default_rng(3)
+    yaw, pitch = rng.normal(0, 4, n), rng.normal(0, 4, n)
+    s_dirs = _yaw_pitch_dirs(sy, sp)
+    gY, gP = _wander_gradient(t, s_dirs, yaw, pitch, c)
+    h = 1e-4
+    for arr, grad, is_yaw in ((yaw, gY, True), (pitch, gP, False)):
+        for i in range(n):
+            up, dn = arr.copy(), arr.copy()
+            up[i] += h
+            dn[i] -= h
+            def f(a, is_yaw=is_yaw):
+                return _wander_objective(
+                    t, s_dirs, a if is_yaw else yaw,
+                    pitch if is_yaw else a, c)
+            assert grad[i] == pytest.approx(
+                (f(up) - f(dn)) / (2 * h), abs=1e-6)
 
 
 def test_metrics_report_shape_and_validation():

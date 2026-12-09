@@ -319,19 +319,31 @@ lost samples carry no aim (NaN), and the result exposes per-segment
 anchors only -- there is deliberately no flat anchor list a consumer
 could interpolate across a gap.  Yaw is unwrapped per segment.
 
-Solved per segment by Adam on the mean objective (potential +
-movement + roughness) with the hard projection applied each
-iteration, initialised at the segment's first accepted subject
-direction HELD CONSTANT.  The initialisation is part of the
-semantics, stated plainly: with the subject inside the flat band the
-objective's optimum is a manifold (any aim path keeping the subject
-in the band while moving at the subject's velocity scores the same),
-and a solver started at aim=subject stays there -- slavish centring,
-the exact behaviour wander mode exists to avoid (measured: started
-at the subject, every scenario below kept u=0.5 exactly).  Starting
-from the held first direction, the potential gradient only moves
-the aim when the subject leaves the band, which is the
-hold-last-aim-inside-the-band invariant.
+Solved per segment by Adam on the time-averaged objective
+(potential + movement + roughness, each weighted by elapsed time
+so the same physical path scores the same at any sample rate) with
+the hard projection applied each iteration, warm-started on a
+causal band-edge-follow path.  The initialisation is part of the
+semantics, stated plainly: with the subject inside the flat band
+the objective's optimum is a manifold (any aim path keeping the
+subject in the band while moving at the subject's velocity scores
+the same), and a solver started at aim=subject stays there --
+slavish centring, the exact behaviour wander mode exists to avoid
+(measured: started at the subject, every scenario below kept
+u=0.5 exactly).  The warm start holds the first direction until
+the subject leaves the band, then follows at the band edge, so the
+potential gradient only moves the aim when the subject leaves the
+band -- the hold-last-aim-inside-the-band invariant -- and the
+optimiser never has to travel farther than refining that path.
+(Travelling from a held-constant start was measured not to
+converge on long traverses: Adam's decaying step caps total travel
+at a few tens of degrees, the subject pins at the hard bound, and
+the projection eventually flips the aim.)  The solve is offline
+and non-causal: on a jump the aim pre-pans before the jump (the
+subject sits off-centre before it happens), which the eye check
+must judge.  Adam's moments reset where the projection moves a
+coordinate, and the best projected iterate by the objective is
+returned, so the result is never worse than the warm start.
 """
 
 # DESIGN CONSTANTS (arch-5): not per-clip parameters, do not tune.
@@ -346,6 +358,13 @@ WANDER_DEFAULT_HARD_MARGIN_FRAC = 0.05
 # quadratic-tails target; the histogram distance is reported, and the
 # binding gates are the hard violations and the wall bound (below).
 WANDER_IMPLIED_TEMPERATURE = 1.0
+# Tolerance for the margin-violation counter: the hard projection
+# places samples exactly ON the bound (u == 1 - margin), and the
+# fraction recomputed from the returned yaw/pitch carries float
+# noise above it (~1e-12).  Strict inequality counted those as
+# violations; 1e-9 of frame width distinguishes noise from a real
+# excursion without masking one (1e-6 of width still counts).
+WANDER_MARGIN_TOL_FRAC = 1e-9
 
 
 def bell_potential(u):
@@ -441,8 +460,8 @@ class WanderConstraints:
     move_w: float = 0.05     # any aim velocity (hold still in the band)
     slew_w: float = 5.0      # aim speed above `slew_deg_s` (SOFT)
     rough_w: float = 0.5     # aim acceleration (no fast reversals, R13)
-    iters: int = 400
-    step_deg: float = 0.25
+    iters: int = 800       # Adam budget; the warm start does the travel
+    step_deg: float = 0.5
 
 
 @dataclass
@@ -534,17 +553,25 @@ def _segments_of(acc):
     return segs
 
 
-def _project_hard(s_dirs, yaw, pitch, c: WanderConstraints):
-    """Rotate the aim until the subject is inside the hard bounds.
+def _project_hard(s_dirs, yaw, pitch, c: WanderConstraints,
+                  lo=None, hi=None, vertical=True):
+    """Rotate the aim until the subject is inside the bounds.
 
     Exact in tangent coordinates: rotating the centre by alpha about
     the up axis towards the subject sends tx -> tan(atan(tx)-alpha),
     so alpha = atan(tx) - atan(tx_wanted) puts the subject on the
     bound; likewise about the right axis for ty.  Horizontal then
     vertical, two passes (the rotations do not quite commute).
+
+    `lo`/`hi` default to the hard stay-in-frame margin; the warm
+    start passes the flat-band edges instead.  `vertical=False`
+    skips the vertical leg (a zero vertical weight must not move
+    the warm-start pitch at all).
     """
-    lo = float(c.hard_margin_frac)
-    hi = 1.0 - lo
+    if lo is None:
+        lo = float(c.hard_margin_frac)
+    if hi is None:
+        hi = 1.0 - float(c.hard_margin_frac)
     tan_h = np.tan(np.radians(c.h_fov_deg) / 2.0)
     tan_v = tan_h / float(c.aspect_w_h)
     for _ in range(2):
@@ -567,6 +594,8 @@ def _project_hard(s_dirs, yaw, pitch, c: WanderConstraints):
         # v in [lo, hi]  <=>  ty in [(1-2hi)*tan_v, (1-2lo)*tan_v]
         want_y = np.clip(ty2, (1 - 2 * hi) * tan_v, (1 - 2 * lo) * tan_v)
         beta = np.arctan(ty2) - np.arctan(want_y)
+        if not vertical:
+            beta = np.zeros_like(beta)
         cen3 = np.cos(beta)[:, None] * cen2 + np.sin(beta)[:, None] * up2
         cen3 = cen3 / np.maximum(np.linalg.norm(cen3, axis=-1, keepdims=True), 1e-300)
         yaw, pitch = _dirs_to_yaw_pitch_unwrapped(cen3, yaw)
@@ -574,97 +603,274 @@ def _project_hard(s_dirs, yaw, pitch, c: WanderConstraints):
     return yaw, pitch
 
 
+# Sample interval at which the roughness weight was calibrated: the
+# acceleration scale is slew_deg_s over this interval, so the
+# roughness term is a penalty on acceleration (deg/s^2) and does not
+# change meaning when the sample rate does.
+WANDER_ROUGH_REF_DT_S = 0.1
+
+
+def _time_weights(ts):
+    """Per-sample trapezoidal weights, the step sizes, and the span.
+
+    The objective is a time average (weights sum to the span), not a
+    mean over samples: at a higher sample rate the same physical
+    path must score the same, which a per-sample mean does not
+    guarantee once step/acceleration terms enter.
+    """
+    ts = np.asarray(ts, float)
+    n = len(ts)
+    if n < 2:
+        return np.ones(n), np.array([]), 1.0
+    dt = np.diff(ts)
+    span = float(ts[-1] - ts[0])
+    w = np.empty(n)
+    w[0] = dt[0] / 2.0
+    w[-1] = dt[-1] / 2.0
+    if n > 2:
+        w[1:-1] = (ts[2:] - ts[:-2]) / 2.0
+    return w, dt, span
+
+
+def _wander_objective(ts, s_dirs, yaw, pitch, c: WanderConstraints):
+    """The wander objective of one segment aim path (time averages).
+
+    Potential (trapezoidal time weight) + movement/slew (time weight
+    over intervals) + roughness on aim acceleration (time weight
+    over knots).  This is the function `_wander_gradient` differentiates
+    and the quantity the best-feasible-iterate selection compares.
+    """
+    n = len(ts)
+    if n == 0:
+        return 0.0
+    w, dt, span = _time_weights(ts)
+    u, v, *_ = _fractions_from_dirs(s_dirs, _yaw_pitch_dirs(yaw, pitch),
+                                    c.h_fov_deg, c.aspect_w_h)
+    vw = float(c.vertical_weight)
+    total = float(np.sum((w / span)
+                         * (bell_potential(u) + vw * bell_potential(v))))
+    if n < 2:
+        return total
+    slew = float(c.slew_deg_s)
+    cosP = np.cos(np.radians(pitch))
+    qa = np.diff(yaw) * cosP[:-1] / dt
+    qb = np.diff(pitch) / dt
+    speed = np.sqrt(qa ** 2 + qb ** 2)
+    total += float(np.sum((dt / span) * c.move_w * (speed / slew) ** 2))
+    over = speed > slew
+    if np.any(over):
+        total += float(np.sum((dt[over] / span) * c.slew_w
+                              * (speed[over] / slew - 1.0) ** 2))
+    if n > 2:
+        dtk = 0.5 * (dt[1:] + dt[:-1])
+        accel_scale = slew / WANDER_ROUGH_REF_DT_S
+        acc_a = np.diff(qa) / dtk
+        acc_b = np.diff(qb) / dtk
+        total += float(np.sum((dtk / span) * c.rough_w
+                              * ((acc_a / accel_scale) ** 2
+                                 + (acc_b / accel_scale) ** 2)))
+    return total
+
+
+def wander_objective(c: WanderConstraints, aim_yaw_deg, aim_pitch_deg):
+    """Objective of a candidate aim for the accepted samples of `c`.
+
+    One segment: the accepted samples in order (a lost gap breaks
+    segments in the solve, and no term couples across one).  Tests
+    use this to score a hand-built feasible aim against the solve.
+    """
+    t, sy, sp, acc = _validate_wander(c)
+    ay = np.asarray(aim_yaw_deg, float)
+    ap = np.asarray(aim_pitch_deg, float)
+    if len(ay) != len(t) or len(ap) != len(t):
+        raise ValueError("aim arrays must align with the samples")
+    # Accepted runs are scored independently and span-weighted; the
+    # single-segment case reduces to that segment's objective.
+    total, span_sum = 0.0, 0.0
+    for i0, i1 in _segments_of(acc):
+        y = np.degrees(np.unwrap(np.radians(sy[i0:i1])))
+        p = np.array(sp[i0:i1], float)
+        ts = t[i0:i1]
+        span = float(ts[-1] - ts[0]) if len(ts) > 1 else 1.0
+        total += _wander_objective(ts, _yaw_pitch_dirs(y, p),
+                                   ay[i0:i1], ap[i0:i1], c) * span
+        span_sum += span
+    return total / span_sum if span_sum else 0.0
+
+
+def _wander_gradient(ts, s_dirs, yaw, pitch, c: WanderConstraints):
+    """Per-coordinate gradient of `_wander_objective`.
+
+    The potential term separates per sample (u_i, v_i depend only on
+    aim_i), so its gradient comes from evaluating u/v at Y+-h / P+-h
+    for the WHOLE array at once and reading element i -- each element
+    saw only its own perturbation.  (Differencing the scalar mean
+    objective under a whole-array perturbation would give only the
+    directional derivative along (1,...,1), which cancels exactly on
+    a symmetric oscillation.)  The movement/slew/roughness penalties
+    are functions of the interval velocities qa/qb defined by the
+    step operator; their gradients are the adjoints of that operator
+    and of the velocity-difference (acceleration) operator.
+    Angular steps use a = dY*cos(P_i), b = dP.
+    """
+    n = len(ts)
+    w, dt, span = _time_weights(ts)
+    vw = float(c.vertical_weight)
+
+    def pot_terms(Yv, Pv):
+        u, v, *_ = _fractions_from_dirs(
+            s_dirs, _yaw_pitch_dirs(Yv, Pv), c.h_fov_deg, c.aspect_w_h)
+        return bell_potential(u) + vw * bell_potential(v)
+
+    h = 0.01  # deg
+    gY = (pot_terms(yaw + h, pitch) - pot_terms(yaw - h, pitch)) \
+        / (2 * h) * (w / span)
+    gP = (pot_terms(yaw, pitch + h) - pot_terms(yaw, pitch - h)) \
+        / (2 * h) * (w / span)
+    if n < 2:
+        return gY, gP
+    slew = float(c.slew_deg_s)
+    deg2rad = np.pi / 180.0
+    cosP = np.cos(np.radians(pitch))
+    sinP = np.sin(np.radians(pitch))
+    dY = np.diff(yaw)
+    dP = np.diff(pitch)
+    qa = dY * cosP[:-1] / dt
+    qb = dP / dt
+    speed = np.sqrt(qa ** 2 + qb ** 2)
+    # d(objective)/d(qa), d/d(qb): the time-weighted movement term,
+    # the soft slew hinge, and the acceleration (roughness) term
+    # chained through the velocity-difference operator.
+    wa_q = (dt / span) * c.move_w * 2.0 * qa / slew ** 2
+    wb_q = (dt / span) * c.move_w * 2.0 * qb / slew ** 2
+    over = speed > slew
+    if np.any(over):
+        coef = np.where(over,
+                        (dt / span) * c.slew_w * 2.0
+                        * (speed / slew - 1.0) / slew
+                        / np.maximum(speed, 1e-300), 0.0)
+        wa_q = wa_q + coef * qa
+        wb_q = wb_q + coef * qb
+    if n > 2:
+        dtk = 0.5 * (dt[1:] + dt[:-1])
+        accel_scale = slew / WANDER_ROUGH_REF_DT_S
+        # d/d(qa_{k+1}) - d/d(qa_k) of (dtk/span)*rough_w*(acc/asc)^2
+        ca = c.rough_w * 2.0 * np.diff(qa) \
+            / (span * dtk * accel_scale ** 2)
+        cb = c.rough_w * 2.0 * np.diff(qb) \
+            / (span * dtk * accel_scale ** 2)
+        wa_q[:-1] -= ca
+        wa_q[1:] += ca
+        wb_q[:-1] -= cb
+        wb_q[1:] += cb
+    wa = wa_q / dt      # wrt a_i = dY_i * cos(P_i)
+    wb = wb_q / dt      # wrt b_i = dP_i
+    gY[:-1] -= wa * cosP[:-1]
+    gY[1:] += wa * cosP[:-1]
+    # a_i depends on P_i through cos(P_i); b_i = P_{i+1} - P_i
+    gP[:-1] += wa * (-dY * sinP[:-1]) * deg2rad - wb
+    gP[1:] += wb
+    return gY, gP
+
+
+def _slew_limit_warm(ts, s_dirs, yaw, pitch, c: WanderConstraints):
+    """Cap the warm-start aim's speed at the soft slew limit.
+
+    The band-edge warm start steps as fast as the subject does --
+    on a jump that is one enormous step, and Adam then spends its
+    whole travel budget spreading that step backward in time (it
+    is slow, diffusion-like convergence).  Forward/backward passes
+    that cap each interval's angular step at slew*dt, with a hard
+    re-projection between rounds, hand Adam a warm start that
+    already pre-pans at the slew limit; the hard projection, not
+    the cap, wins wherever the two conflict at a sample.  Paths
+    already under the cap (steady traverses, slow wander) pass
+    through unchanged.
+    """
+    n = len(ts)
+    if n < 2:
+        return yaw, pitch
+    dt = np.diff(ts)
+    cap = float(c.slew_deg_s) * dt
+    yaw = yaw.copy()
+    pitch = pitch.copy()
+    for _ in range(2):
+        for reverse in (True, False):
+            rng = range(n - 2, -1, -1) if reverse else range(n - 1)
+            for i in rng:
+                cosP = float(np.cos(np.radians(pitch[i])))
+                a = (yaw[i + 1] - yaw[i]) * cosP
+                b = pitch[i + 1] - pitch[i]
+                norm = float(np.hypot(a, b))
+                if norm <= cap[i] or norm == 0.0:
+                    continue
+                scale = cap[i] / norm
+                a *= scale
+                b *= scale
+                if reverse:
+                    pitch[i] = pitch[i + 1] - b
+                    if abs(cosP) > 1e-9:
+                        yaw[i] = yaw[i + 1] - a / cosP
+                else:
+                    pitch[i + 1] = pitch[i] + b
+                    if abs(cosP) > 1e-9:
+                        yaw[i + 1] = yaw[i] + a / cosP
+            pitch = np.clip(pitch, -89.0, 89.0)
+        yaw, pitch = _project_hard(s_dirs, yaw, pitch, c)
+    return yaw, pitch
+
+
 def _solve_segment(ts, syaw, spitch, c: WanderConstraints):
     s_dirs = _yaw_pitch_dirs(syaw, spitch)
     n = len(ts)
-    # Held-constant init: see the section docstring (the tie-break).
-    yaw = np.full(n, float(syaw[0])) if n else np.array([], float)
-    pitch = np.full(n, float(spitch[0])) if n else np.array([], float)
     if n == 0:
-        return yaw, pitch
-    dt = np.diff(ts) if n > 1 else np.array([])
-    slew = float(c.slew_deg_s)
+        return np.array([], float), np.array([], float)
     vw = float(c.vertical_weight)
+    # Causal band-edge warm start: hold the previous aim unless the
+    # subject leaves the flat band, then follow at the band edge.
+    # The held-constant start this replaces needs the optimiser to
+    # TRAVEL to the following path, and Adam's decaying step caps
+    # that travel (the sum of lr over the iterations) at a few tens
+    # of degrees -- on a long steady traverse the subject pins at
+    # the hard bound instead, and at 60 s the projection eventually
+    # flips the aim to the wrong side entirely.  The warm start is
+    # already a feasible path at the band edge; the optimiser only
+    # has to refine it (spread the aim's movement, smooth the
+    # transitions), which is local travel.  A zero vertical weight
+    # skips the vertical leg: no pull means no warm-start motion.
+    band_lo = 0.5 - WANDER_FLAT_HALF_FRAC
+    band_hi = 0.5 + WANDER_FLAT_HALF_FRAC
+    yaw = np.empty(n)
+    pitch = np.empty(n)
+    yaw[0], pitch[0] = float(syaw[0]), float(spitch[0])
+    for i in range(1, n):
+        yaw[i], pitch[i] = yaw[i - 1], pitch[i - 1]
+        py, pp = _project_hard(s_dirs[i:i + 1], yaw[i:i + 1],
+                               pitch[i:i + 1], c, lo=band_lo, hi=band_hi,
+                               vertical=vw > 0)
+        yaw[i], pitch[i] = py[0], pp[0]
+    # Hard-project the whole warm start (only bites beyond the hard
+    # margin, e.g. a zero-vertical-weight pitch excursion), then
+    # slew-limit it so a jump's step is pre-spread before Adam runs.
+    yaw, pitch = _project_hard(s_dirs, yaw, pitch, c)
+    yaw, pitch = _slew_limit_warm(ts, s_dirs, yaw, pitch, c)
 
-    def gradient(Y, P):
-        """Per-coordinate gradient of the mean objective.
-
-        The potential term separates per sample (u_i, v_i depend only
-        on aim_i), so its gradient comes from evaluating u/v at
-        Y+-h / P+-h for the WHOLE array at once and reading element i
-        -- each element saw only its own perturbation.  (Differencing
-        the scalar mean objective under a whole-array perturbation
-        would give only the directional derivative along (1,...,1),
-        which cancels exactly on a symmetric oscillation.)  The
-        movement/slew/roughness penalties are quadratic/hinge
-        functions of the step and second-difference operators; their
-        gradients are the adjoints of those operators, derived
-        inline.  Angular steps use a = dY*cos(P_i), b = dP.
-        """
-        S = s_dirs
-
-        def pot_terms(Yv, Pv):
-            u, v, *_ = _fractions_from_dirs(
-                S, _yaw_pitch_dirs(Yv, Pv), c.h_fov_deg, c.aspect_w_h)
-            return bell_potential(u) + vw * bell_potential(v)
-
-        h = 0.01  # deg
-        gY = (pot_terms(Y + h, P) - pot_terms(Y - h, P)) / (2 * h) / n
-        gP = (pot_terms(Y, P + h) - pot_terms(Y, P - h)) / (2 * h) / n
-        if n < 2:
-            return gY, gP
-        deg2rad = np.pi / 180.0
-        cosP = np.cos(np.radians(P))
-        sinP = np.sin(np.radians(P))
-        dY = np.diff(Y)
-        dP = np.diff(P)
-        a = dY * cosP[:-1]
-        b = dP
-        qa, qb = a / dt, b / dt
-        speed = np.sqrt(qa ** 2 + qb ** 2)
-        ns = len(dt)
-        # d(penalty)/d(qa), d/d(qb) from movement + soft slew hinge
-        wa_q = c.move_w * 2.0 * qa / slew ** 2
-        wb_q = c.move_w * 2.0 * qb / slew ** 2
-        over = speed > slew
-        if np.any(over):
-            coef = np.where(over,
-                            c.slew_w * 2.0 * (speed / slew - 1.0) / slew
-                            / np.maximum(speed, 1e-300), 0.0)
-            wa_q = wa_q + coef * qa
-            wb_q = wb_q + coef * qb
-        wa = wa_q / ns / dt      # wrt a_i
-        wb = wb_q / ns / dt      # wrt b_i
-        gY[:-1] -= wa * cosP[:-1]
-        gY[1:] += wa * cosP[:-1]
-        # a_i depends on P_i through cos(P_i); b_i = P_{i+1} - P_i
-        gP[:-1] += wa * (-dY * sinP[:-1]) * deg2rad - wb
-        gP[1:] += wb
-        if n > 2:
-            dtm = float(np.mean(dt))
-            scale = slew * dtm
-            ddY = Y[2:] - 2 * Y[1:-1] + Y[:-2]
-            ddP = P[2:] - 2 * P[1:-1] + P[:-2]
-            cc = ddY * cosP[1:-1]
-            nr = len(ddP)
-            wc = c.rough_w * 2.0 * cc / scale ** 2 / nr   # wrt c_j
-            we = c.rough_w * 2.0 * ddP / scale ** 2 / nr  # wrt e_j
-            gY[:-2] += wc * cosP[1:-1]
-            gY[1:-1] -= 2.0 * wc * cosP[1:-1]
-            gY[2:] += wc * cosP[1:-1]
-            gP[1:-1] += wc * (-ddY * sinP[1:-1]) * deg2rad
-            gP[:-2] += we
-            gP[1:-1] -= 2.0 * we
-            gP[2:] += we
-        return gY, gP
-
+    # Best feasible iterate wins.  Adam with a hard projection is not
+    # a descent method (the projection moves the iterate off Adam's
+    # step, and stale moments keep pushing along the constraint), so
+    # the last iterate is not the answer by construction; the best
+    # projected iterate by the objective is.  The warm start is the
+    # first candidate, so the result is never worse than it.
+    best_yaw, best_pitch = yaw.copy(), pitch.copy()
+    best_obj = _wander_objective(ts, s_dirs, yaw, pitch, c)
+    stall = 0
     mY = np.zeros(n)
     mP = np.zeros(n)
     vY = np.zeros(n)
     vP = np.zeros(n)
     b1, b2, eps = 0.9, 0.999, 1e-8
     for it in range(int(c.iters)):
-        gY, gP = gradient(yaw, pitch)
+        gY, gP = _wander_gradient(ts, s_dirs, yaw, pitch, c)
         mY = b1 * mY + (1 - b1) * gY
         mP = b1 * mP + (1 - b1) * gP
         vY = b2 * vY + (1 - b2) * gY ** 2
@@ -672,11 +878,33 @@ def _solve_segment(ts, syaw, spitch, c: WanderConstraints):
         bc1 = 1 - b1 ** (it + 1)
         bc2 = 1 - b2 ** (it + 1)
         lr = float(c.step_deg) * (1.0 - 0.9 * it / max(1, int(c.iters)))
-        yaw = yaw - lr * (mY / bc1) / (np.sqrt(vY / bc2) + eps)
-        pitch = pitch - lr * (mP / bc1) / (np.sqrt(vP / bc2) + eps)
-        pitch = np.clip(pitch, -89.0, 89.0)
-        yaw, pitch = _project_hard(s_dirs, yaw, pitch, c)
-    return yaw, pitch
+        new_yaw = yaw - lr * (mY / bc1) / (np.sqrt(vY / bc2) + eps)
+        new_pitch = pitch - lr * (mP / bc1) / (np.sqrt(vP / bc2) + eps)
+        new_pitch = np.clip(new_pitch, -89.0, 89.0)
+        proj_yaw, proj_pitch = _project_hard(s_dirs, new_yaw, new_pitch, c)
+        # Projection-consistent moments: where the projection moved a
+        # coordinate, its Adam moments describe steps the constraint
+        # rejected; carrying them forward fights the bound every
+        # iteration.  Reset those coordinates' moments.
+        moved_y = np.abs(proj_yaw - new_yaw) > 1e-12
+        moved_p = np.abs(proj_pitch - new_pitch) > 1e-12
+        if np.any(moved_y):
+            mY[moved_y] = 0.0
+            vY[moved_y] = 0.0
+        if np.any(moved_p):
+            mP[moved_p] = 0.0
+            vP[moved_p] = 0.0
+        yaw, pitch = proj_yaw, proj_pitch
+        obj = _wander_objective(ts, s_dirs, yaw, pitch, c)
+        if obj < best_obj:
+            best_yaw, best_pitch = yaw.copy(), pitch.copy()
+            best_obj = obj
+            stall = 0
+        else:
+            stall += 1
+            if stall >= 100 and it >= 150:
+                break
+    return best_yaw, best_pitch
 
 
 def solve_wander(c: WanderConstraints) -> WanderResult:
@@ -847,7 +1075,10 @@ def wander_metrics(res: WanderResult) -> dict:
         "hard_frame_violations": int(np.sum(
             (u < 0.0) | (u > 1.0) | (v < 0.0) | (v > 1.0))) if n_acc else 0,
         "hard_margin_violations": int(np.sum(
-            (u < lo) | (u > 1 - lo) | (v < lo) | (v > 1 - lo))) if n_acc else 0,
+            (u < lo - WANDER_MARGIN_TOL_FRAC)
+            | (u > 1 - lo + WANDER_MARGIN_TOL_FRAC)
+            | (v < lo - WANDER_MARGIN_TOL_FRAC)
+            | (v > 1 - lo + WANDER_MARGIN_TOL_FRAC))) if n_acc else 0,
         "controller_wall_s": float(res.wall_s),
         "controller_wall_ratio": float(res.wall_s / tracked_span_s)
         if tracked_span_s > 0 else 0.0,
