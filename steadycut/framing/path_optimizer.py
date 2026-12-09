@@ -780,12 +780,23 @@ def _slew_limit_warm(ts, s_dirs, yaw, pitch, c: WanderConstraints):
     on a jump that is one enormous step, and Adam then spends its
     whole travel budget spreading that step backward in time (it
     is slow, diffusion-like convergence).  Forward/backward passes
-    that cap each interval's angular step at slew*dt, with a hard
-    re-projection between rounds, hand Adam a warm start that
-    already pre-pans at the slew limit; the hard projection, not
-    the cap, wins wherever the two conflict at a sample.  Paths
-    already under the cap (steady traverses, slow wander) pass
+    that cap each interval's angular step at slew*dt hand Adam a
+    warm start that already pre-pans at the slew limit; the hard
+    projection, not the cap, wins wherever the two conflict at a
+    sample.  Paths already under the cap (slow wander) pass
     through unchanged.
+
+    The hard projection runs INSIDE each sweep, on the sample just
+    capped, not only between whole rounds.  Re-projecting only
+    between rounds let the lag between aim and subject grow by
+    (subject speed - slew) * dt at every capped step on a traverse
+    faster than the slew limit; once that lag passed ~180 degrees
+    the shortest rotation landed on the wrong side, the aim
+    flipped ~264 degrees in one step, and Adam never recovered
+    (the warm start alone, iters=0, already carried a 173-degree
+    step on a 12 deg/s, 120 s traverse).  Projecting each capped
+    sample immediately bounds the lag by the hard margin, so the
+    aim follows at the hard edge at the subject's speed instead.
     """
     n = len(ts)
     if n < 2:
@@ -811,10 +822,18 @@ def _slew_limit_warm(ts, s_dirs, yaw, pitch, c: WanderConstraints):
                     pitch[i] = pitch[i + 1] - b
                     if abs(cosP) > 1e-9:
                         yaw[i] = yaw[i + 1] - a / cosP
+                    j = i
                 else:
                     pitch[i + 1] = pitch[i] + b
                     if abs(cosP) > 1e-9:
                         yaw[i + 1] = yaw[i] + a / cosP
+                    j = i + 1
+                # Hard projection wins at THIS sample, immediately:
+                # the next interval is capped from the projected
+                # aim, so lag can never accumulate past the margin.
+                py, pp = _project_hard(s_dirs[j:j + 1], yaw[j:j + 1],
+                                       pitch[j:j + 1], c)
+                yaw[j], pitch[j] = float(py[0]), float(pp[0])
             pitch = np.clip(pitch, -89.0, 89.0)
         yaw, pitch = _project_hard(s_dirs, yaw, pitch, c)
     return yaw, pitch

@@ -149,6 +149,9 @@ def test_jump80_converged_hard_keeps_subject_in_frame():
     obj, obj4 = wander_objective(c, r.aim_yaw_deg, r.aim_pitch_deg), \
         wander_objective(c4, r4.aim_yaw_deg, r4.aim_pitch_deg)
     assert obj <= 1.5 * obj4
+    # Ends inside the flat BAND, not merely inside the hard margin
+    # (the earlier commit message claimed this without asserting it).
+    assert 0.25 <= r.u_frac[-1] <= 0.75
     # The pre-pan, asserted so the eye check can see it is real:
     # at t=9.9 (index 99) the aim has already moved most of the way.
     assert r.aim_yaw_deg[99] > 20.0
@@ -314,6 +317,40 @@ def test_long_traverse_converges(dur):
     assert abs(r.aim_yaw_deg[-1] - (sy[-1] - edge)) < 5.0
 
 
+@pytest.mark.parametrize("speed,dur", [(15.0, 60.0), (20.0, 30.0)])
+def test_fast_traverse_above_slew_converges(speed, dur):
+    """Steady traverses FASTER than the soft slew limit (10 deg/s)
+    -- the class the 3 deg/s tests above cannot guard, because
+    there the cap pass never bites and objective<=feasible holds
+    by construction.  On e26ca571 both cases flipped the aim
+    ~264 degrees in one 0.1 s step (objective 691 vs a feasible
+    1.32 at 15 deg/s/60 s; 1378 vs 4.93 at 20 deg/s/30 s): the
+    slew-cap sweeps accumulated aim lag at (speed - slew)*dt per
+    step and the hard re-projection ran only between whole
+    rounds, so past ~180 degrees of lag the shortest rotation
+    landed on the wrong side.  The solve must stay in frame,
+    score no worse than the feasible band-edge path, and step
+    at traverse scale (speed*dt per sample), never flip-scale."""
+    hz = 10.0
+    t = np.arange(0, dur + 1e-9, 1.0 / hz)
+    sy = speed * t
+    c = WanderConstraints(times=t, subject_yaw_deg=sy,
+                          subject_pitch_deg=np.zeros(len(t)),
+                          accepted=np.ones(len(t), bool))
+    r = solve_wander(c)
+    feasible = _feasible_hold_then_follow(sy)
+    obj = wander_objective(c, r.aim_yaw_deg, r.aim_pitch_deg)
+    obj_feas = wander_objective(c, feasible, np.zeros(len(t)))
+    assert obj <= obj_feas * (1.0 + 1e-9) + 1e-12, (obj, obj_feas)
+    assert r.u_frac.max() <= 0.95 + 1e-9 and r.u_frac.min() >= 0.05 - 1e-9
+    assert r.report["hard_frame_violations"] == 0
+    assert r.report["hard_margin_violations"] == 0
+    # No flip: steps stay at traverse scale, and the aim ends on
+    # the subject's trailing side, in front of it.
+    assert np.abs(np.diff(r.aim_yaw_deg)).max() <= 2.0 * speed / hz
+    assert 0.0 < sy[-1] - r.aim_yaw_deg[-1] < 90.0
+
+
 def test_sample_rate_independence_ramp():
     """The same 60-degree ramp over 20 s at 5 Hz and 30 Hz: the
     objective is time-weighted, so the parked fraction and aim end
@@ -331,18 +368,19 @@ def test_sample_rate_independence_ramp():
 def test_margin_counter_tolerates_samples_on_the_bound():
     """Samples the projection placed exactly on the bound
     (u == 1 - margin, plus float noise) are not violations; a real
-    excursion past the bound still counts."""
-    n = 3
+    excursion past the bound still counts, down to 1e-6 of frame
+    width (the counter's 1e-9 tolerance must not mask one)."""
+    n = 5
     res = WanderResult(
         times=np.arange(n) / 10.0, aim_yaw_deg=np.zeros(n),
         aim_pitch_deg=np.zeros(n), subject_yaw_deg=np.zeros(n),
         subject_pitch_deg=np.zeros(n), accepted=np.ones(n, bool),
         segment_id=np.zeros(n, dtype=int),
-        u_frac=np.array([0.95, 0.951, 0.05]),
-        v_frac=np.array([0.5, 0.5, 0.5]),
+        u_frac=np.array([0.95, 0.05, 0.95 + 1e-6, 0.05 - 1e-6, 0.951]),
+        v_frac=np.full(n, 0.5),
         h_fov_deg=100.0, aspect_w_h=4.0 / 3.0, slew_deg_s=10.0,
         hard_margin_frac=0.05)
-    assert wander_metrics(res)["hard_margin_violations"] == 1
+    assert wander_metrics(res)["hard_margin_violations"] == 3
 
 
 def test_gradient_matches_objective_finite_difference():
