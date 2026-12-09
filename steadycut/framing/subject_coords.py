@@ -265,7 +265,7 @@ def aim_track_world_to_body(anchors, t_stamps, q_w):
 
 
 def apply_absolute_aim(pts, world_anchors, t_stamps, q_w, time_offset=0.0,
-                       gravity_up_world=None):
+                       gravity_up_world=None, gravity_body_transform=None):
     """Absolute aim override: full per-point rotation composition.
 
     Returns (new_pts, covered_indices): the indices this call replaced,
@@ -317,17 +317,23 @@ def apply_absolute_aim(pts, world_anchors, t_stamps, q_w, time_offset=0.0,
     WORLD coordinates), each covered point additionally gets its own
     gravity tilt added to the roll slot: the tilt of the projected
     gravity-up in the composed view, `atan2(u_x, u_y)` with
-    `u = V(slot) @ R_WORLD_TO_BODY(t) @ gravity_up_world`. Roll about
-    the view axis does not move the view centre, so the aim anchors
-    are unchanged, and the delivered horizon inside coverage is
-    level in GRAVITY at every aim yaw and pitch -- not merely level
-    in WORLD. (With no gravity vector the composition is WORLD-level
-    only, and a mount roll at the first sample remains inside
-    coverage; the CLI track helper always supplies the vector,
-    built as `normalize(-gx, gy, gz)` from the reordered accel
-    median over the first 30 s of the file -- a window median, not
-    the attitude at the first sample; see
-    `apply_absolute_aim_track`.)
+    `u = V(slot) @ T @ R_WORLD_TO_BODY(t) @ gravity_up_world`, where
+    `T` is `gravity_body_transform`, a signed diagonal applied per
+    point in the BODY frame (identity when omitted, for callers whose
+    up is already expressed in the render/sphere frame).
+    `gravity_up_world` is otherwise in the tracker WORLD frame (the
+    frame `q_w` integrates in), and the sphere frame the render
+    composes slots in differs from the tracker frame by that fixed
+    per-point transform -- a 180-degree flip about the pitch axis
+    for the X4 axis map -- which cannot be moved into a constant
+    WORLD vector because it does not commute with the per-point
+    attitude. The CLI track helper supplies both (see
+    `steadycut._gravity_body_transform`). Roll about the view axis
+    does not move the view centre, so the aim anchors are unchanged,
+    and the delivered horizon inside coverage is level in GRAVITY
+    at every aim yaw and pitch -- not merely level in WORLD. (With
+    no gravity vector the composition is WORLD-level only, and a
+    mount roll at the first sample remains inside coverage.)
     Outside coverage the static shift applies unchanged.
 
     Outside coverage the base point passes through unchanged (the POV
@@ -367,8 +373,11 @@ def apply_absolute_aim(pts, world_anchors, t_stamps, q_w, time_offset=0.0,
         # acting on WORLD->BODY(t) applied to the world vector.
         r_w2b = np.transpose(_quat_to_mat(sample_attitude(
             t_stamps, q_w, tq)), (0, 2, 1))
+        ub = np.einsum("nij,j->ni", r_w2b, up_w)
+        if gravity_body_transform is not None:
+            ub = ub * np.asarray(gravity_body_transform, float)
         u = np.einsum("nij,nj->ni", view_matrix(yaw_b, pitch_b, roll_b),
-                      np.einsum("nij,j->ni", r_w2b, up_w))
+                      ub)
         roll_b = unwrap_deg_series(
             roll_b + np.degrees(np.arctan2(u[:, 0], u[:, 1])))
     out = list(pts)

@@ -191,23 +191,27 @@ def apply_absolute_aim_track(pts, track_path, imu, axis_map, offset_ms,
 
     Gravity: inside coverage each point's roll also carries that
     point's gravity tilt (`apply_absolute_aim`), from gravity-up in
-    WORLD built from the accel over the coverage window expressed
-    in WORLD per sample (`_coverage_gravity_up_world`): reorder
-    each sample to body (right, up, forward) components
-    `(gx, gy, gz)` (the columns `level.tilt_from_gravity`
-    reads), take `(-gx, gy, gz)`, rotate by that sample's attitude,
-    and median. The x sign is the roll sign `measure_shift` settles
-    -- at zero pitch tilt this is the earlier `(sin theta, cos theta, 0)`
-    with theta the `measure_shift` reading on the same median -- and
-    the y/z signs are the pitch fixture's. Expressing the median in
-    WORLD matters whenever the head moves inside the window: a
-    raw accel median over the first 30 s of the file, treated as
-    the WORLD-origin attitude, is only exact when that
-    median stands for the origin attitude, which real head motion
-    breaks (measured on X4 ski footage: the two ups differ by
-    54 deg and absolute-aim renders levelled to the raw median sit
-    ~35 deg rolled). The raw-median form remains the fallback when
-    the coverage window holds no usable sample.
+    the tracker WORLD frame built from the accel over the coverage
+    window expressed in WORLD per sample
+    (`_coverage_gravity_up_world`): reorder each sample to body
+    (right, up, forward) components `(gx, gy, gz)` (the columns
+    `level.tilt_from_gravity` reads), apply the axis-map signs,
+    rotate by that sample's attitude, and median. The signed
+    vector is the tight one in WORLD (it is a proper rotation of
+    the true up into the tracker frame `q_w` integrates in; the
+    `(-gx, gy, gz)` levelconv pattern is a reflection relative to
+    that frame and scatters by tens of degrees under head motion,
+    which is why renders levelled with it wander as the head
+    turns). The levelling to the base path is recovered at reading
+    time, per point in the BODY frame, by
+    `_gravity_body_transform`: the sphere frame the render
+    composes slots in differs from the tracker frame by a fixed
+    signed flip, and per sample that flip composed with the signed
+    accel is exactly the `(-gx, gy, gz)` vector the validated base
+    levelling reads (`level.tilt_from_gravity`). The first-30-s
+    raw median, axis-map signed, remains the fallback up (in the
+    tracker frame at the origin attitude) when the coverage window
+    holds no usable sample.
     """
     from steadycut.framing.subject_coords import (
         apply_absolute_aim, body_attitudes)
@@ -217,45 +221,72 @@ def apply_absolute_aim_track(pts, track_path, imu, axis_map, offset_ms,
                                     offset_ms, start=start)
 
 
-def _coverage_gravity_up_world(imu, cols, t_stamps, q_w, anchors, start):
-    """Gravity-up in WORLD from accel expressed in WORLD per sample.
+def _gravity_body_transform(axis_map):
+    """Signed diagonal from tracker BODY to render-sphere BODY.
+
+    The base path levels with `level.tilt_from_gravity`'s reading
+    of the reordered accel, the pattern P = (-1, 1, 1) applied to
+    (gx, gy, gz). The tracker frame `body_attitudes` integrates in
+    reads the axis-map-signed pattern S = (pitch, yaw, roll signs).
+    Both are applied to the same reordered accel components, so
+    the per-point BODY transform carrying a tracker-frame up into
+    the sphere-frame up the render composes against is, component
+    by component, X_i = P_i * S_i (each factor is +-1, its own
+    inverse): X @ (S * raw) == P * raw per sample. For the X4 axis
+    map (S = (-1, -1, -1)) X = (1, -1, -1), a 180-degree flip about
+    the pitch axis. Carrying the flip in the constant WORLD vector
+    instead (the levelconv-pattern sourcing) does not work: the
+    flip does not commute with the per-point attitude, so the
+    world-expressed pattern vectors scatter under head motion and
+    their median levels to a wandering horizon (socket numbers in
+    `_coverage_gravity_up_world`).
+    """
+    signs = (axis_map.pitch[1], axis_map.yaw[1], axis_map.roll[1])
+    pattern = (-1, 1, 1)
+    return tuple(float(p * sg) for p, sg in zip(pattern, signs))
+
+
+def _coverage_gravity_up_world(imu, axis_map, t_stamps, q_w, anchors,
+                               start):
+    """Gravity-up in tracker WORLD from accel in WORLD per sample.
 
     Each accel sample in the coverage window (anchor span, absolute
     media times, compared against `t_stamps` -- the shifted attitude
-    stamps, not raw IMU times) is reordered to the settled body
-    convention `(-gx, gy, gz)` (`level.tilt_from_gravity`'s frame, the
-    one `measure_shift` levelling is validated in), rotated to WORLD
-    by that sample's own attitude, and the component-wise median over
-    the window is the world up. Expressing the median in WORLD is
-    the point: the first-30-s raw median stands for the WORLD-origin
-    attitude only when the head barely moves in that window -- on
-    real footage it does not (X4 ski footage: raw-median up is
-    ~54 deg from the world-expressed median, and absolute-aim
-    renders levelled to it sit ~35 deg rolled while the base path
-    levels). Returns None (caller falls back to the raw median)
-    when the window holds no usable sample or the rotated vectors
+    stamps, not raw IMU times) is reordered to (gx, gy, gz) (the
+    columns `level.tilt_from_gravity` reads), signed by the axis
+    map, rotated to WORLD by that sample's own attitude, and the
+    component-wise median over the window is the world up. Returns
+    None (caller falls back to the signed first-30-s median) when
+    the window holds no usable sample or the rotated vectors
     cancel (median norm < 0.5: rotating-head fixtures whose raw
     accel is constant in BODY by construction).
 
-    Limits, stated plainly: the `(-gx, gy, gz)` pattern is the
-    levelconv tilt-reading frame `measure_shift` settles, not the
-    axis-map signed frame (applying the axis-map signs to the
-    reordered accel). The axis-map-signed vector is the tight one
-    in WORLD (median per-sample spread 3.9-7.6 deg on the X4 ski
-    windows below), but levelling with it disagrees with the
-    validated base path by a median 52-77 deg of roll: the x sign
-    belongs to the per-point tilt reading taken in the BODY frame
-    at each point and cannot be moved into a constant WORLD vector.
-    The levelconv-pattern world vectors therefore do not collapse
-    to a point under general head motion (median spreads measured:
-    file002 40-70 s 19.5 deg, file003 0-30 s 28.0 deg, file003
-    40-70 s 41.6 deg), and their median is an approximation whose
-    roll reproduces the base path's levelling to a median absolute
-    5.8-16.4 deg on those windows. Exact only in the levelconv
-    frame -- see the rotating-head gate in
-    `framing/tests/test_subject_coords.py`.
+    Why signed sourcing plus a per-point reading transform, in
+    measured numbers (X4 ski `.insv` files, subject windows):
+    the validated base path (`measure_shift`/`apply_shift`) sits
+    at a median gravity tilt of -1.6/+0.1 deg (p95 abs 13.1/9.8
+    deg, file002/file006) against the per-sample levelconv-pattern
+    up -- that pattern is the sphere-frame up, so the reading
+    transform above is pinned by the base path, not chosen to fit
+    the subject path. Against a locally median-filtered (2 s)
+    per-sample reference up, the delivered tilt is: signed
+    sourcing with the per-point transform, p50 abs 2.0/2.5 deg and
+    p95 abs 9.7/5.5 deg; levelconv-pattern WORLD sourcing, p50 abs
+    10.7/6.4 deg and p95 abs 117/15 deg;
+    raw (unsigned) sourcing, p50 abs 131/23 deg. The tightness gap
+    is the reflection: the levelconv pattern is a reflection
+    relative to the tracker frame, so its world vectors do not
+    collapse under yaw/pitch motion (per-sample spreads measured
+    17-42 deg) while the signed vectors do (the local-reference
+    residuals above). The pitch-only synthetic gate cannot tell
+    the two sourcings apart (pitch rotation commutes with the
+    flip); the yaw+roll+pitch gate in `framing/tests` and the
+    env-gated real-file gate can.
     """
     from steadycut.framing.subject_coords import body_dir_to_world_dir
+    cols = [axis_map.pitch[0], axis_map.yaw[0], axis_map.roll[0]]
+    signs = np.array([axis_map.pitch[1], axis_map.yaw[1],
+                      axis_map.roll[1]], float)
     times = np.asarray(t_stamps, float)
     lo = anchors[0][0] + start
     hi = anchors[-1][0] + start
@@ -267,8 +298,7 @@ def _coverage_gravity_up_world(imu, cols, t_stamps, q_w, anchors, start):
     acc = np.asarray(imu.accel, float)[sel]
     if not np.all(np.isfinite(acc)):
         return None
-    v = np.column_stack([-acc[:, cols[0]], acc[:, cols[1]],
-                         acc[:, cols[2]]])
+    v = acc[:, cols] * signs
     n = np.linalg.norm(v, axis=1, keepdims=True)
     if not np.all(n > 0):
         return None
@@ -316,17 +346,20 @@ def _apply_world_aim_anchors(pts, anchors, imu, axis_map, offset_ms,
             "coverage but no accel sample was measured in the "
             "first 30 s of the file")
     cols = [axis_map.pitch[0], axis_map.yaw[0], axis_map.roll[0]]
+    signs = np.array([axis_map.pitch[1], axis_map.yaw[1],
+                      axis_map.roll[1]], float)
     gx, gy, gz = (float(g_median[c]) for c in cols)
-    fallback_up = np.array([-gx, gy, gz])
+    fallback_up = np.array([gx, gy, gz]) * signs
     fallback_up /= float(np.linalg.norm(fallback_up))
     gravity_up_world = _coverage_gravity_up_world(
-        imu, cols, t_stamps, q_w, anchors, start)
+        imu, axis_map, t_stamps, q_w, anchors, start)
     if gravity_up_world is None:
         gravity_up_world = fallback_up
     out, covered = apply_absolute_aim(
         pts, [(t + start, y, p) for t, y, p in anchors],
         t_stamps, q_w, time_offset=start,
-        gravity_up_world=gravity_up_world)
+        gravity_up_world=gravity_up_world,
+        gravity_body_transform=_gravity_body_transform(axis_map))
     return (out, len(anchors),
             (anchors[0][0], anchors[-1][0]), covered)
 

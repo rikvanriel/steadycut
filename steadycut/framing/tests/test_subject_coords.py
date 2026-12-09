@@ -428,121 +428,175 @@ def test_apply_absolute_aim_track_empty_track_passes_through(tmp_path):
         [(p.yaw, p.pitch, p.roll) for p in pts]
 
 
+def _axis_signs(axis_map):
+    return np.array([axis_map.pitch[1], axis_map.yaw[1],
+                     axis_map.roll[1]], float)
+
+
+def _expected_body_transform(axis_map):
+    """P * S componentwise, stated independently of the production
+    helper: P = (-1, 1, 1) is `tilt_from_gravity`'s pattern (the
+    sphere-frame up the validated base levelling reads), S the
+    axis-map signs (the tracker-frame accel)."""
+    return tuple(float(p * sg) for p, sg in
+                 zip((-1, 1, 1), _axis_signs(axis_map)))
+
+
+def _raw_accel_from_tracker_body(body, axis_map):
+    """Raw accel columns as a real file stores them: the tracker
+    body triple (right, up, forward) x scale, signed per axis map
+    into the pitch/yaw/roll raw columns. `body` is (..., 3)."""
+    cols = [axis_map.pitch[0], axis_map.yaw[0], axis_map.roll[0]]
+    signs = _axis_signs(axis_map)
+    acc = np.zeros_like(np.asarray(body, float))
+    for i, (c, sg) in enumerate(zip(cols, signs)):
+        acc[..., c] = sg * np.asarray(body, float)[..., i]
+    return acc
+
+
+def _rendered_tilt(view, q, up_tracker_world, axis_map):
+    """Gravity tilt of world up in the composed view, through the
+    per-point BODY transform (the composition the render slot
+    applies): u = V @ X @ R_WORLD_TO_BODY @ up_tracker."""
+    from steadycut.framing.subject_coords import world_to_body_dir
+    ub = world_to_body_dir(up_tracker_world, q) * np.array(
+        _expected_body_transform(axis_map))
+    u = view @ ub
+    return float(np.degrees(np.arctan2(u[0], u[1])))
+
+
 def test_apply_absolute_aim_track_gravity_from_measure_shift_theta(tmp_path):
-    """CLI sourcing: the roll component of gravity-up in WORLD is
-    `measure_shift`'s theta (zero pitch tilt in this fixture; the
-    pitched-origin gate covers the pitch component).
+    """CLI sourcing: the roll component of gravity-up in tracker
+    WORLD, recovered from a fixture synthesised as a real file
+    stores accel (raw = axis signs x tracker body triple).
 
-    Accel is built so `measure_shift` reads +5 deg (body-frame accel
-    x component -sin(5), the sign the settled shift formula expects);
-    the world-frame gravity-up is then (sin 5, cos 5, 0). Through the
-    track helper the covered horizon must be gravity-level at aim
-    pitch 30 too -- using the raw accel vector as the world up would
-    flip the x sign and double the tilt instead.
-    """
-    from steadycut.framing.subject_coords import (
-        _quat_to_mat, body_attitudes, sample_attitude, view_matrix)
-    from steadycut.stabilization.level import measure_shift
-    from steadycut.steadycut import apply_absolute_aim_track
-    from steadycut.testing.synthetic_profile import AXIS
-    th = 5.0
-    a = np.radians(th)
-    up_gravity_w = np.array([np.sin(a), np.cos(a), 0.0])
-    t = np.arange(4000) / 1000.0
-    # raw accel whose reordered body triple is (-sin, cos, 0) * 9.81
-    cols = [AXIS.pitch[0], AXIS.yaw[0], AXIS.roll[0]]
-    body_accel = np.array([-np.sin(a), np.cos(a), 0.0]) * 9.81
-    raw = np.zeros(3)
-    for c, v in zip(cols, body_accel):
-        raw[c] = v
-    imu = Telemetry(time_s=t, gyro=np.zeros((len(t), 3)),
-                    accel=np.tile(raw, (len(t), 1)), model="synthetic")
-    assert measure_shift(imu, 0.0, 4.0, AXIS)["shift_deg"] == \
-        pytest.approx(th)
-    t_s, q_w = body_attitudes(t, imu.gyro, AXIS)
-    track = tmp_path / "aim.json"
-    pts = [ControlPoint(t=float(x), yaw=0.0, pitch=0.0, roll=0.0)
-           for x in t[::500]]
-    for aim_yaw in (0.0, 45.0, 90.0):
-        track.write_text(json.dumps(
-            [[0.0, aim_yaw, 30.0], [4.0, aim_yaw, 30.0]]))
-        out, _n, _cov, _covered = apply_absolute_aim_track(
-            pts, track, imu, AXIS, 0.0)
-        for p in out:
-            vw = view_matrix(p.yaw, p.pitch, p.roll) @ _quat_to_mat(
-                sample_attitude(t_s, q_w, p.t)).T
-            u = vw @ up_gravity_w
-            tilt = np.degrees(np.arctan2(u[0], u[1]))
-            assert abs(tilt) < 0.5, f"aim yaw {aim_yaw}: gravity tilt {tilt:+.3f}"
-
-
-def test_apply_absolute_aim_track_gravity_pitched_origin(tmp_path):
-    """CLI sourcing, pitched origin: gravity-up needs pitch AND roll.
-
-    Static body (zero gyro) with a constant accel whose reordered
-    body triple is (0, cos 15, sin 15) * 9.81, so `tilt_from_gravity`
-    reads pitch tilt +15 / roll 0 (the pitch channel's validated
-    convention) and gravity-up in WORLD -- the body frame at the
-    first sample, hence at every sample here -- is
-    (0, cos 15, sin 15). Through `apply_absolute_aim_track` the
-    covered horizon must be gravity-level at aim yaw 45/90 and aim
-    pitch 0/30.
-
-    This fixture is what validates the pitch SIGN: the ground-truth
-    up above is stated independently of the sourcing code, and the
-    sourcing takes the forward (z) component unchanged -- a sign
-    flip on z would mirror the up across the y axis and fail the
-    same gate instead of levelling it. The falsifier is theta-only
-    sourcing (roll tilt only,
-    up = (sin theta, cos theta, 0) with theta=0 here): it must FAIL
-    the same 0.5 deg gate by 10.73/13.80/15.00/17.19 deg at aim
-    45/0, 45/30, 90/0, 90/30.
-
-    Limits, stated plainly: constant accel + static body, so the
-    first-30s median the sourcing uses is this one vector at every
-    sample and the window-median-vs-origin-attitude caveat in
-    `apply_absolute_aim_track` cannot bite here. Real head motion
-    inside the window is not exercised by this gate.
+    Static body, tracker up (sin 5, cos 5, 0): the sphere-frame up
+    is X @ up = (sin 5, -cos 5, 0), so `tilt_from_gravity` on the
+    raw columns reads roll 175 / pitch 0 -- the base levelling's
+    settled reading of this attitude. Through the track helper the
+    covered horizon must be gravity-level (through the per-point
+    transform) at aim pitch 30 too. Falsifiers, asserted in-code:
+    the raw unsigned triple as the tracker up and the
+    levelconv-pattern vector as the tracker up
+    (double transform at reading) must both FAIL at some aim.
     """
     from steadycut.framing.subject_coords import (
         _quat_to_mat, apply_absolute_aim, body_attitudes, sample_attitude,
         view_matrix)
-    from steadycut.stabilization.level import (
-        measure_shift, tilt_from_gravity)
+    from steadycut.stabilization.level import tilt_from_gravity
     from steadycut.steadycut import apply_absolute_aim_track
     from steadycut.testing.synthetic_profile import AXIS
-    ph = 15.0
-    a = np.radians(ph)
-    up_gravity_w = np.array([0.0, np.cos(a), np.sin(a)])
+    th = 5.0
+    a = np.radians(th)
+    up_tracker_w = np.array([np.sin(a), np.cos(a), 0.0])
     t = np.arange(4000) / 1000.0
-    # raw accel whose reordered body triple is (0, cos15, sin15) * 9.81
-    cols = [AXIS.pitch[0], AXIS.yaw[0], AXIS.roll[0]]
-    body_accel = up_gravity_w * 9.81
-    raw = np.zeros(3)
-    for c, v in zip(cols, body_accel):
-        raw[c] = v
+    raw = _raw_accel_from_tracker_body(up_tracker_w * 9.81, AXIS)
+    pitch_tilt, roll_tilt = tilt_from_gravity(raw, AXIS)
+    assert pitch_tilt == pytest.approx(0.0)
+    assert roll_tilt == pytest.approx(180.0 - th)
     imu = Telemetry(time_s=t, gyro=np.zeros((len(t), 3)),
                     accel=np.tile(raw, (len(t), 1)), model="synthetic")
-    pitch_tilt, roll_tilt = tilt_from_gravity(raw, AXIS)
-    assert pitch_tilt == pytest.approx(ph)
-    assert roll_tilt == pytest.approx(0.0)
-    theta = measure_shift(imu, 0.0, 4.0, AXIS)["shift_deg"]
-    assert theta == pytest.approx(0.0)
     t_s, q_w = body_attitudes(t, imu.gyro, AXIS)
+    xform = _expected_body_transform(AXIS)
     track = tmp_path / "aim.json"
     pts = [ControlPoint(t=float(x), yaw=0.0, pitch=0.0, roll=0.0)
            for x in t[::500]]
 
     def max_tilt(out):
         worst = 0.0
-        for p in out:
-            vw = view_matrix(p.yaw, p.pitch, p.roll) @ _quat_to_mat(
-                sample_attitude(t_s, q_w, p.t)).T
-            u = vw @ up_gravity_w
+        for pt in out:
+            vw = view_matrix(pt.yaw, pt.pitch, pt.roll) @ _quat_to_mat(
+                sample_attitude(t_s, q_w, pt.t)).T
+            u = vw @ (np.array(xform) * up_tracker_w)
             worst = max(worst, abs(float(
                 np.degrees(np.arctan2(u[0], u[1])))))
         return worst
 
+    for aim_yaw in (0.0, 45.0, 90.0):
+        track.write_text(json.dumps(
+            [[0.0, aim_yaw, 30.0], [4.0, aim_yaw, 30.0]]))
+        out, _n, _cov, _covered = apply_absolute_aim_track(
+            pts, track, imu, AXIS, 0.0)
+        for pt in out:
+            tilt = _rendered_tilt(
+                view_matrix(pt.yaw, pt.pitch, pt.roll),
+                sample_attitude(t_s, q_w, pt.t), up_tracker_w, AXIS)
+            assert abs(tilt) < 0.5, f"aim yaw {aim_yaw}: gravity tilt {tilt:+.3f}"
+        # Falsifiers: wrong tracker-frame up vectors, correct reading.
+        cols = [AXIS.pitch[0], AXIS.yaw[0], AXIS.roll[0]]
+        raw_triple = raw[cols] / 9.81
+        mutants = {
+            "xm": raw_triple,
+            "parent-as-tracker": np.array([-raw_triple[0], raw_triple[1],
+                                           raw_triple[2]]),
+        }
+        for label, up_mut in mutants.items():
+            old, _c = apply_absolute_aim(
+                pts, [(0.0, aim_yaw, 30.0), (4.0, aim_yaw, 30.0)],
+                t_s, q_w, gravity_up_world=up_mut,
+                gravity_body_transform=xform)
+            assert max_tilt(old) > 0.5, (
+                f"aim yaw {aim_yaw}: {label} sourcing unexpectedly "
+                f"passes (tilt {max_tilt(old):.3f})")
+
+
+def test_apply_absolute_aim_track_gravity_pitched_origin(tmp_path):
+    """CLI sourcing, pitched origin: gravity-up needs pitch AND roll.
+
+    Static body (zero gyro) with tracker up (0, cos 15, sin 15):
+    raw columns as a real file stores them (signs x tracker body),
+    so `tilt_from_gravity` reads pitch -15 / roll 180 (the sphere
+    up is (0, -cos 15, -sin 15)). Through `apply_absolute_aim_track`
+    the covered horizon must be gravity-level through the
+    per-point transform at aim yaw 45/90 and aim pitch 0/30.
+
+    This fixture validates the z (roll-axis) sign of the transform:
+    the ground-truth tracker up is stated independently of the
+    sourcing code, and a sign flip on z in the reading transform
+    mirrors the sphere up across the y axis and fails the same
+    gate. Falsifiers asserted in-code: theta-only sourcing (roll tilt only, identity reading) and
+    unsigned sourcing (raw triple as tracker up) must FAIL the 0.5 deg
+    gate somewhere over the four aims.
+
+    Limits, stated plainly: constant accel + static body, so the
+    window median is this one vector at every sample. Real head
+    motion inside the window is exercised by the rotating-head
+    gate below and the env-gated real-file gate.
+    """
+    from steadycut.framing.subject_coords import (
+        _quat_to_mat, apply_absolute_aim, body_attitudes, sample_attitude,
+        view_matrix)
+    from steadycut.stabilization.level import tilt_from_gravity
+    from steadycut.steadycut import apply_absolute_aim_track
+    from steadycut.testing.synthetic_profile import AXIS
+    ph = 15.0
+    a = np.radians(ph)
+    up_tracker_w = np.array([0.0, np.cos(a), np.sin(a)])
+    t = np.arange(4000) / 1000.0
+    raw = _raw_accel_from_tracker_body(up_tracker_w * 9.81, AXIS)
+    pitch_tilt, roll_tilt = tilt_from_gravity(raw, AXIS)
+    assert pitch_tilt == pytest.approx(-ph)
+    assert roll_tilt == pytest.approx(180.0)
+    imu = Telemetry(time_s=t, gyro=np.zeros((len(t), 3)),
+                    accel=np.tile(raw, (len(t), 1)), model="synthetic")
+    t_s, q_w = body_attitudes(t, imu.gyro, AXIS)
+    xform = _expected_body_transform(AXIS)
+    track = tmp_path / "aim.json"
+    pts = [ControlPoint(t=float(x), yaw=0.0, pitch=0.0, roll=0.0)
+           for x in t[::500]]
+
+    def max_tilt(out):
+        worst = 0.0
+        for pt in out:
+            vw = view_matrix(pt.yaw, pt.pitch, pt.roll) @ _quat_to_mat(
+                sample_attitude(t_s, q_w, pt.t)).T
+            u = vw @ (np.array(xform) * up_tracker_w)
+            worst = max(worst, abs(float(
+                np.degrees(np.arctan2(u[0], u[1])))))
+        return worst
+
+    falsifier_worst = {"theta-only": 0.0, "xm": 0.0}
+    cols = [AXIS.pitch[0], AXIS.yaw[0], AXIS.roll[0]]
     for aim_yaw in (45.0, 90.0):
         for aim_pitch in (0.0, 30.0):
             anchors = [(0.0, aim_yaw, aim_pitch), (4.0, aim_yaw, aim_pitch)]
@@ -551,48 +605,48 @@ def test_apply_absolute_aim_track_gravity_pitched_origin(tmp_path):
             out, _n, _cov, _covered = apply_absolute_aim_track(
                 pts, track, imu, AXIS, 0.0)
             tilt_new = max_tilt(out)
-            print(f"\naim {aim_yaw}/{aim_pitch}: pitched-origin gravity "
-                  f"tilt new {tilt_new:.3f} deg")
             assert tilt_new < 0.5, (
                 f"aim {aim_yaw}/{aim_pitch}: gravity tilt {tilt_new:+.3f}")
-            # Falsifier: theta-only sourcing must
-            # fail the same gate wherever the pitch shows.
-            ta = np.radians(theta)
             old, _c = apply_absolute_aim(
                 pts, anchors, t_s, q_w,
-                gravity_up_world=np.array([np.sin(ta), np.cos(ta), 0.0]))
-            tilt_old = max_tilt(old)
-            print(f"aim {aim_yaw}/{aim_pitch}: theta-only tilt "
-                  f"{tilt_old:.2f} deg")
-            assert tilt_old > 0.5, (
-                f"aim {aim_yaw}/{aim_pitch}: theta-only sourcing "
-                f"unexpectedly passes the pitched-origin gate")
+                gravity_up_world=np.array([0.0, 1.0, 0.0]))
+            falsifier_worst["theta-only"] = max(
+                falsifier_worst["theta-only"], max_tilt(old))
+            old2, _c = apply_absolute_aim(
+                pts, anchors, t_s, q_w,
+                gravity_up_world=raw[cols] / 9.81,
+                gravity_body_transform=xform)
+            falsifier_worst["xm"] = max(
+                falsifier_worst["xm"], max_tilt(old2))
+    for label, worst in falsifier_worst.items():
+        assert worst > 0.5, (
+            f"{label} sourcing unexpectedly passes the pitched-origin "
+            f"gate (worst tilt {worst:.3f} deg)")
 
 
 def test_apply_absolute_aim_track_gravity_rotating_head(tmp_path):
-    """Head rotating inside the window: WORLD-expressed accel median.
+    """Head rotating inside the window: WORLD-expressed signed median.
 
     Body pitches at a constant rate throughout (80 deg over the
     4 s window) while accel is synthesised per sample from one
-    fixed WORLD up, inverted through the settled body convention
-    (-gx, gy, gz). The raw accel median over the window is a
-    mid-swing body attitude read as WORLD (the pre-fix sourcing):
-    it differs from the true up by tens of degrees, and renders
-    levelled to it sit rolled by that much. Per-sample WORLD
-    expression recovers the true up exactly in that convention
-    (zero gyro integration error: constant rate), so covered points
-    keep the true up on camera up within tolerance at several aim
-    yaws/pitches. At the pre-fix sourcing this fails by >20 deg.
+    fixed tracker-WORLD up, stored in raw columns as a real file
+    stores them (axis signs x tracker body triple). The raw accel
+    median over the window is a mid-swing body attitude read as
+    WORLD (the pre-WORLD sourcing): it differs from the true up
+    by tens of degrees, and renders levelled to it sit rolled by
+    that much. Per-sample WORLD expression recovers the true up
+    exactly (zero gyro integration error: constant rate), so
+    covered points keep the true up on camera up within tolerance
+    at several aim yaws/pitches (pitched and yawed aims included).
+    At the pre-fix sourcing this fails by >20 deg.
 
-    Limits, stated plainly: "exactly" is scoped to the levelconv
-    frame (-gx, gy, gz) the accel was synthesised in -- the frame
-    `measure_shift` levelling is validated in. Pitch-only motion
-    cannot distinguish that frame from the axis-map signed frame
-    (pitch rotation commutes with the pattern difference), which is
-    why the yaw/roll/pitch gate below exists; on real footage the
-    levelconv-pattern world vectors spread by tens of degrees
-    under general head motion and their median is an approximation
-    (see `_coverage_gravity_up_world`).
+    Limits, stated plainly: pitch-only motion cannot distinguish
+    the levelconv-pattern sourcing from the signed sourcing plus
+    per-point transform used here (pitch rotation commutes with
+    the flip about the pitch axis), which is why the yaw/roll/
+    pitch gate below exists; on real footage the levelconv-pattern
+    world vectors spread by tens of degrees under general head
+    motion (see `_coverage_gravity_up_world`).
     """
     from types import SimpleNamespace
 
@@ -613,14 +667,10 @@ def test_apply_absolute_aim_track_gravity_rotating_head(tmp_path):
     # (body_attitudes/integrate take degrees/second).
     gyro[:, AXIS.pitch[0]] = -20.0
     t_stamps, q_w = body_attitudes(t, gyro, AXIS)
-    up_true = _dir(15.0, 20.0)  # (cos p sin r, cos p cos r, sin p)
+    up_true = _dir(15.0, 20.0)
     body = (world_to_body_dir(np.tile(up_true, (len(t), 1)), q_w)
             * 9.81)
-    acc = np.zeros((len(t), 3))
-    # invert levelconv body (-gx, gy, gz) = body * 9.81
-    acc[:, AXIS.pitch[0]] = -body[:, 0]
-    acc[:, AXIS.yaw[0]] = body[:, 1]
-    acc[:, AXIS.roll[0]] = body[:, 2]
+    acc = _raw_accel_from_tracker_body(body, AXIS)
     imu = SimpleNamespace(time_s=t, gyro=gyro, accel=acc,
                           battery=None)
     pts = [ControlPoint(tt, 0.0, 0.0, 0.0) for tt in
@@ -633,20 +683,19 @@ def test_apply_absolute_aim_track_gravity_rotating_head(tmp_path):
         out, _n, _cov, _covered = apply_absolute_aim_track(
             list(pts), str(tp), imu, AXIS, 0.0)
         for pt in out:
-            tc = pt.t
-            q = sample_attitude(t_stamps, q_w, tc)
-            uc = view_matrix(pt.yaw, pt.pitch, pt.roll) @ \
-                world_to_body_dir(up_true, q)
-            tilt = float(np.degrees(np.arctan2(uc[0], uc[1])))
-            assert abs(tilt) < 1.0, (yaw, pitch, tc, tilt)
+            tilt = _rendered_tilt(
+                view_matrix(pt.yaw, pt.pitch, pt.roll),
+                sample_attitude(t_stamps, q_w, pt.t), up_true, AXIS)
+            assert abs(tilt) < 1.0, (yaw, pitch, pt.t, tilt)
 
 
 def _fallback_expected(pts, anchors, imu, axis_map, start=0.0):
-    """Direct `apply_absolute_aim` with the raw-median fallback up.
+    """Direct `apply_absolute_aim` with the signed fallback up.
 
     Mirrors `_apply_world_aim_anchors`' fallback sourcing (first-30-s
-    accel median, reordered [-gx, gy, gz], normalised) so a test can
-    assert the integration took the fallback branch, not coverage.
+    accel median, axis-map signed, normalised, read through the
+    per-point BODY transform) so a test can assert the integration
+    took the fallback branch, not coverage.
     """
     from steadycut.framing.subject_coords import (apply_absolute_aim,
                                                   body_attitudes)
@@ -655,12 +704,12 @@ def _fallback_expected(pts, anchors, imu, axis_map, start=0.0):
     m = (times >= times[0]) & (times < times[0] + 30.0)
     g_median = np.median(np.asarray(imu.accel, float)[m], axis=0)
     cols = [axis_map.pitch[0], axis_map.yaw[0], axis_map.roll[0]]
-    gx, gy, gz = (float(g_median[c]) for c in cols)
-    up = np.array([-gx, gy, gz])
+    up = np.array([float(g_median[c]) for c in cols]) * _axis_signs(axis_map)
     up /= float(np.linalg.norm(up))
     out, covered = apply_absolute_aim(
         pts, [(t + start, y, p) for t, y, p in anchors],
-        t_stamps, q_w, time_offset=start, gravity_up_world=up)
+        t_stamps, q_w, time_offset=start, gravity_up_world=up,
+        gravity_body_transform=_expected_body_transform(axis_map))
     return out, covered, up
 
 
@@ -670,7 +719,7 @@ def test_coverage_gravity_fallback_empty_window():
     Anchors at t=100..104 s against a 4 s IMU: the coverage window
     holds no sample on the attitude-stamp clock, so
     `_coverage_gravity_up_world` returns None and the integration
-    levels with the first-30-s raw-median fallback -- asserted by
+    levels with the signed first-30-s fallback -- asserted by
     exact equality with the direct fallback computation.
     """
     from types import SimpleNamespace
@@ -684,16 +733,13 @@ def test_coverage_gravity_fallback_empty_window():
     gyro = np.zeros((len(t), 3))
     body = np.array([0.2, 0.95, 0.1])
     body = body / np.linalg.norm(body) * 9.81
-    acc = np.zeros((len(t), 3))
-    acc[:, AXIS.pitch[0]] = -body[0]
-    acc[:, AXIS.yaw[0]] = body[1]
-    acc[:, AXIS.roll[0]] = body[2]
+    acc = _raw_accel_from_tracker_body(
+        np.tile(body, (len(t), 1)), AXIS)
     imu = SimpleNamespace(time_s=t, gyro=gyro, accel=acc, battery=None)
     t_stamps, q_w = body_attitudes(t, gyro, AXIS)
-    cols = [AXIS.pitch[0], AXIS.yaw[0], AXIS.roll[0]]
     anchors = [(100.0, 30.0, 0.0), (104.0, 30.0, 0.0)]
     assert _coverage_gravity_up_world(
-        imu, cols, t_stamps, q_w, anchors, 0.0) is None
+        imu, AXIS, t_stamps, q_w, anchors, 0.0) is None
     pts = [ControlPoint(tt, 0.0, 0.0, 0.0)
            for tt in (100.5, 102.0, 103.5)]
     out, n, cov, covered = _apply_world_aim_anchors(
@@ -709,12 +755,12 @@ def test_coverage_gravity_fallback_cancelling_vectors():
     """Rotating head, constant body accel: vectors cancel -> None.
 
     Yaw rate 90 deg/s for a full turn with the accel constant in
-    BODY (the construction the None branch exists for): the
-    WORLD-expressed vectors make a full circle in the plane
+    tracker BODY (the construction the None branch exists for):
+    the WORLD-expressed vectors make a full circle in the plane
     perpendicular to the yaw axis (body vector x-dominant, so the
     circle does not pass near a pole), their median norm
     collapses below 0.5, `_coverage_gravity_up_world` returns None
-    and the integration falls back to the raw median (exact
+    and the integration falls back to the signed raw median (exact
     equality with the direct fallback computation).
     """
     from types import SimpleNamespace
@@ -730,16 +776,13 @@ def test_coverage_gravity_fallback_cancelling_vectors():
     gyro[:, AXIS.yaw[0]] = -90.0 * AXIS.yaw[1]
     body = np.array([0.95, 0.2, 0.1])
     body = body / np.linalg.norm(body) * 9.81
-    acc = np.zeros((len(t), 3))
-    acc[:, AXIS.pitch[0]] = -body[0]
-    acc[:, AXIS.yaw[0]] = body[1]
-    acc[:, AXIS.roll[0]] = body[2]
+    acc = _raw_accel_from_tracker_body(
+        np.tile(body, (len(t), 1)), AXIS)
     imu = SimpleNamespace(time_s=t, gyro=gyro, accel=acc, battery=None)
     t_stamps, q_w = body_attitudes(t, gyro, AXIS)
-    cols = [AXIS.pitch[0], AXIS.yaw[0], AXIS.roll[0]]
     anchors = [(0.0, 30.0, 0.0), (4.0, 30.0, 0.0)]
     assert _coverage_gravity_up_world(
-        imu, cols, t_stamps, q_w, anchors, 0.0) is None
+        imu, AXIS, t_stamps, q_w, anchors, 0.0) is None
     pts = [ControlPoint(tt, 0.0, 0.0, 0.0) for tt in (0.5, 2.0, 3.5)]
     out, n, cov, covered = _apply_world_aim_anchors(
         list(pts), anchors, imu, AXIS, 0.0)
@@ -755,23 +798,23 @@ def test_coverage_gravity_up_yaw_roll_pitch_frame(tmp_path):
 
     Constant body rates about all three axes (pitch 15, yaw -25,
     roll 10 deg/s) with accel synthesised per sample from one fixed
-    WORLD up, inverted through the levelconv convention
-    (-gx, gy, gz) -- the frame the sourcing claims. Recovery must be
-    exact (<1 deg tilt at covered points, recovered up <1 deg from
-    the true up). Pitch-only motion (the gate above) is blind to the
-    frame choice: pitch rotation commutes with the x-sign difference
-    between the levelconv pattern and the axis-map signed pattern.
-    Under yaw+roll the axis-map-pattern variant recovers a wrong up
-    (tens of degrees off) and fails this gate -- that variant is the
-    mutant this test exists to exclude, because on real footage it
-    disagrees with the validated base-path levelling by a median
-    52-77 deg of roll (see `_coverage_gravity_up_world`).
+    tracker-WORLD up, stored in raw columns as a real file stores
+    them. Recovery must be exact (<1 deg tilt at covered points,
+    recovered up <1 deg from the true tracker up). Pitch-only
+    motion (the gate above) is blind to the frame choice: pitch
+    rotation commutes with the flip about the pitch axis between
+    the levelconv-pattern sourcing and the signed sourcing plus
+    per-point transform. Under yaw+roll both rejected sourcings
+    fail this gate by tens of degrees -- asserted in-code as
+    falsifiers: the levelconv-pattern WORLD median with identity
+    reading and the raw unsigned WORLD median with identity
+    reading.
     """
     from types import SimpleNamespace
 
     from steadycut.framing.subject_coords import (
-        body_attitudes, sample_attitude, view_matrix,
-        world_to_body_dir)
+        apply_absolute_aim, body_attitudes, body_dir_to_world_dir,
+        sample_attitude, view_matrix, world_to_body_dir)
     from steadycut.steadycut import (_coverage_gravity_up_world,
                                      apply_absolute_aim_track)
     from steadycut.testing.synthetic_profile import AXIS
@@ -791,20 +834,30 @@ def test_coverage_gravity_up_yaw_roll_pitch_frame(tmp_path):
     up_true = _dir(15.0, 20.0)
     body = (world_to_body_dir(np.tile(up_true, (len(t), 1)), q_w)
             * 9.81)
-    acc = np.zeros((len(t), 3))
-    acc[:, AXIS.pitch[0]] = -body[:, 0]
-    acc[:, AXIS.yaw[0]] = body[:, 1]
-    acc[:, AXIS.roll[0]] = body[:, 2]
+    acc = _raw_accel_from_tracker_body(body, AXIS)
     imu = SimpleNamespace(time_s=t, gyro=gyro, accel=acc,
                           battery=None)
-    cols = [AXIS.pitch[0], AXIS.yaw[0], AXIS.roll[0]]
     rec = _coverage_gravity_up_world(
-        imu, cols, t_stamps, q_w, [(0.0, 0.0, 0.0), (4.0, 0.0, 0.0)], 0.0)
+        imu, AXIS, t_stamps, q_w, [(0.0, 0.0, 0.0), (4.0, 0.0, 0.0)], 0.0)
     assert rec is not None
     ang = float(np.degrees(np.arccos(np.clip(rec @ up_true, -1, 1))))
     assert ang < 1.0, ang
     pts = [ControlPoint(tt, 0.0, 0.0, 0.0) for tt in
            (0.5, 1.5, 2.5, 3.5)]
+    cols = [AXIS.pitch[0], AXIS.yaw[0], AXIS.roll[0]]
+
+    def _median_up(pattern):
+        v = acc[:, cols] * np.array(pattern, float)
+        v = v / np.linalg.norm(v, axis=1, keepdims=True)
+        w = body_dir_to_world_dir(v, q_w)
+        med = np.median(w, axis=0)
+        return med / np.linalg.norm(med)
+
+    mutants = {
+        "levelconv-pattern": _median_up((-1, 1, 1)),
+        "raw-unsigned": _median_up((1, 1, 1)),
+    }
+    mutant_worst = {label: 0.0 for label in mutants}
     for yaw, pitch in ((0.0, 0.0), (45.0, 0.0), (45.0, 30.0),
                        (-90.0, 10.0), (120.0, -20.0)):
         tp = tmp_path / "anchors.json"
@@ -812,40 +865,47 @@ def test_coverage_gravity_up_yaw_roll_pitch_frame(tmp_path):
             [[0.0, yaw, pitch], [4.0, yaw, pitch]]))
         out, _n, _cov, _covered = apply_absolute_aim_track(
             list(pts), str(tp), imu, AXIS, 0.0)
+        for label, up_mut in mutants.items():
+            old, _c = apply_absolute_aim(
+                list(pts), [(0.0, yaw, pitch), (4.0, yaw, pitch)],
+                t_stamps, q_w, gravity_up_world=up_mut)
+            for pt in old:
+                tilt = _rendered_tilt(
+                    view_matrix(pt.yaw, pt.pitch, pt.roll),
+                    sample_attitude(t_stamps, q_w, pt.t), up_true, AXIS)
+                mutant_worst[label] = max(mutant_worst[label], abs(tilt))
         for pt in out:
-            q = sample_attitude(t_stamps, q_w, pt.t)
-            uc = view_matrix(pt.yaw, pt.pitch, pt.roll) @ \
-                world_to_body_dir(up_true, q)
-            tilt = float(np.degrees(np.arctan2(uc[0], uc[1])))
+            tilt = _rendered_tilt(
+                view_matrix(pt.yaw, pt.pitch, pt.roll),
+                sample_attitude(t_stamps, q_w, pt.t), up_true, AXIS)
             assert abs(tilt) < 1.0, (yaw, pitch, pt.t, tilt)
+    for label, worst in mutant_worst.items():
+        assert worst > 5.0, (
+            f"{label} sourcing unexpectedly passes the yaw/roll/pitch "
+            f"gate (worst tilt {worst:.2f} deg)")
 
 
 def test_apply_absolute_aim_track_gravity_combined_pitch_roll(tmp_path):
     """CLI sourcing, combined pitch+roll: the up must come from the
     accel vector, not from scalar tilts.
 
-    Static body (zero gyro), so WORLD is the body frame at the
-    first sample and at every sample. Ground truth is stated from
-    the accel vector itself, independently of the sourcing code:
-    the reordered body accel is `(-ux, uy, uz) * 9.81` for the
-    world up `(ux, uy, uz)` below -- x negated exactly as the
-    roll-only fixture above settles it, y/z unchanged exactly as
-    the pitch-only fixture settles them. Inverting
-    `tilt_from_gravity`'s own definitions
-    (`roll = atan2(ux, uy)`, `pitch = atan2(uz, hypot(ux, uy))`)
-    gives `up = (cos p sin r, cos p cos r, sin p)` for tilts
-    `(p, r)`. Reconstructing that up from those tilts,
-    `view_matrix(0, -p, r).T @ (0, 1, 0) =
-    (sin r, cos p cos r, sin p cos r)`, is exact only when pitch
-    or roll is zero, so it must FAIL this gate when both are
-    nonzero: worst gravity tilt over aim yaw 0/30/45/90 at aim
-    pitch 0/30 is 1.87 deg for roll 20 / pitch 15, 16.86 deg for
-    roll 30 / pitch 30 and 26.61 deg for roll 66 / pitch 10. The
-    direct `normalize(-gx, gy, gz)` sourcing must be at 0.000 deg
-    in every case (gate 0.5).
+    Static body (zero gyro), so tracker WORLD is the body frame at
+    the first sample and at every sample. Ground truth is the
+    tracker up `(ux, uy, uz)` below, stated independently of the
+    sourcing code; raw columns hold it as a real file stores them
+    (axis signs x tracker body). Inverting `tilt_from_gravity`'s
+    own definitions on those raw columns gives pitch tilt -p and
+    roll tilt 180-r for tracker up `(cos p sin r, cos p cos r,
+    sin p)`. Reconstructing an up from those scalar tilts, `view_matrix(0, -pitch_tilt,
+    roll_tilt).T @ (0, 1, 0)` with
+    an identity reading, is exact only when pitch or roll is
+    zero, so it must FAIL this gate when both are nonzero (asserted
+    in-code over the aim grid); the direct signed-vector sourcing
+    read through the per-point transform must be at 0 deg (gate
+    0.5).
 
     Limits, as in the pitched-origin gate: constant accel +
-    static body, so the first-30s median is one vector throughout
+    static body, so the window median is one vector throughout
     and head motion inside the window is not exercised.
     """
     from steadycut.framing.subject_coords import (
@@ -855,24 +915,20 @@ def test_apply_absolute_aim_track_gravity_combined_pitch_roll(tmp_path):
     from steadycut.steadycut import apply_absolute_aim_track
     from steadycut.testing.synthetic_profile import AXIS
     t = np.arange(4000) / 1000.0
-    # (roll_tilt, pitch_tilt, old-Euler worst tilt over the aims)
-    cases = [(20.0, 15.0, 1.87), (30.0, 30.0, 16.86), (66.0, 10.0, 26.61)]
+    cases = [(20.0, 15.0), (30.0, 30.0), (66.0, 10.0)]
     track = tmp_path / "aim.json"
     pts = [ControlPoint(t=float(x), yaw=0.0, pitch=0.0, roll=0.0)
            for x in t[::500]]
-    for roll_deg, pitch_deg, old_worst in cases:
+    xform = np.array(_expected_body_transform(AXIS))
+    old_worst_all = 0.0
+    for roll_deg, pitch_deg in cases:
         r, p = np.radians(roll_deg), np.radians(pitch_deg)
-        up_gravity_w = np.array([np.cos(p) * np.sin(r),
+        up_tracker_w = np.array([np.cos(p) * np.sin(r),
                                  np.cos(p) * np.cos(r), np.sin(p)])
-        cols = [AXIS.pitch[0], AXIS.yaw[0], AXIS.roll[0]]
-        body_accel = np.array([-up_gravity_w[0], up_gravity_w[1],
-                               up_gravity_w[2]]) * 9.81
-        raw = np.zeros(3)
-        for c, v in zip(cols, body_accel):
-            raw[c] = v
+        raw = _raw_accel_from_tracker_body(up_tracker_w * 9.81, AXIS)
         pitch_tilt, roll_tilt = tilt_from_gravity(raw, AXIS)
-        assert pitch_tilt == pytest.approx(pitch_deg)
-        assert roll_tilt == pytest.approx(roll_deg)
+        assert pitch_tilt == pytest.approx(-pitch_deg)
+        assert roll_tilt == pytest.approx(180.0 - roll_deg)
         imu = Telemetry(time_s=t, gyro=np.zeros((len(t), 3)),
                         accel=np.tile(raw, (len(t), 1)), model="synthetic")
         t_s, q_w = body_attitudes(t, imu.gyro, AXIS)
@@ -882,14 +938,13 @@ def test_apply_absolute_aim_track_gravity_combined_pitch_roll(tmp_path):
             for q in out:
                 vw = view_matrix(q.yaw, q.pitch, q.roll) @ _quat_to_mat(
                     sample_attitude(t_s, q_w, q.t)).T
-                u = vw @ up_gravity_w
+                u = vw @ (xform * up_tracker_w)
                 worst = max(worst, abs(float(
                     np.degrees(np.arctan2(u[0], u[1])))))
             return worst
 
         up_old = view_matrix(0.0, -pitch_tilt, roll_tilt).T @ \
             np.array([0.0, 1.0, 0.0])
-        tilt_old_worst = 0.0
         for aim_yaw in (0.0, 30.0, 45.0, 90.0):
             for aim_pitch in (0.0, 30.0):
                 anchors = [(0.0, aim_yaw, aim_pitch),
@@ -899,22 +954,137 @@ def test_apply_absolute_aim_track_gravity_combined_pitch_roll(tmp_path):
                 out, _n, _cov, _covered = apply_absolute_aim_track(
                     pts, track, imu, AXIS, 0.0)
                 tilt_new = max_tilt(out)
-                print(f"\nroll {roll_deg:.0f}/pitch {pitch_deg:.0f} "
-                      f"aim {aim_yaw:.0f}/{aim_pitch:.0f}: gravity tilt "
-                      f"new {tilt_new:.3f} deg")
                 assert tilt_new < 0.5, (
                     f"roll {roll_deg:.0f}/pitch {pitch_deg:.0f} aim "
                     f"{aim_yaw:.0f}/{aim_pitch:.0f}: gravity tilt "
                     f"{tilt_new:+.3f}")
                 old, _c = apply_absolute_aim(
                     pts, anchors, t_s, q_w, gravity_up_world=up_old)
-                tilt_old_worst = max(tilt_old_worst, max_tilt(old))
-        print(f"roll {roll_deg:.0f}/pitch {pitch_deg:.0f}: old-Euler "
-              f"worst tilt {tilt_old_worst:.2f} deg")
-        assert tilt_old_worst == pytest.approx(old_worst, abs=0.05), (
-            f"roll {roll_deg:.0f}/pitch {pitch_deg:.0f}: old-Euler "
-            f"worst tilt {tilt_old_worst:.2f} deg, expected "
-            f"{old_worst:.2f} deg")
+                old_worst_all = max(old_worst_all, max_tilt(old))
+    assert old_worst_all > 0.5, (
+        f"old-Euler reconstruction unexpectedly passes the combined "
+        f"gate (worst tilt {old_worst_all:.2f} deg)")
+
+
+def test_real_x4_render_path_roll_gate():
+    """Env-gated (`STEADYCUT_TEST_REAL_X4_DIR`): delivered roll vs
+    per-sample gravity on X4 ski footage, through the real
+    render-path slots (`build_gyro_path` base + the CLI track
+    helper composition at a fixed centred aim).
+
+    Reference up is independent of the candidate sourcing: accel
+    signed by the axis map, expressed in WORLD per sample, locally
+    median-filtered (2 s), read at each point through the literal
+    X4 transform (1, -1, -1) -- the transform the base-path audit
+    pins (base slots sit at median tilt -1.6/+0.1 deg against the
+    per-sample levelconv-pattern up on file002/file006). The
+    candidate uses a single global coverage median plus the
+    production transform, so the residual measures accel spread
+    (linear accel, settle) plus any frame error. Falsifiers:
+    levelconv-pattern WORLD sourcing with identity reading and
+    raw unsigned sourcing must FAIL by wide margins. Windows: file002 stationary
+    40-52 s (sync +10 ms), file006 moving 475-489 s (sync +60 ms),
+    the windows the renders were judged on.
+    """
+    import os
+    from pathlib import Path as _P
+
+    root = os.environ.get("STEADYCUT_TEST_REAL_X4_DIR")
+    if not root:
+        pytest.skip("set STEADYCUT_TEST_REAL_X4_DIR to the X4 ski tree")
+    from scipy.ndimage import median_filter
+
+    from steadycut.core.pipeline import ClipSpec, build_gyro_path
+    from steadycut.framing.subject_coords import (
+        apply_absolute_aim, body_attitudes, body_dir_to_world_dir,
+        sample_attitude, view_matrix, _quat_to_mat)
+    from steadycut.ingest.cameras import registry
+    from steadycut.ingest.telemetry import read_telemetry
+    from steadycut.render.stitch import StitchSpec
+    from steadycut.steadycut import _apply_world_aim_anchors
+
+    cases = [
+        ("VID_20260115_120619_00_002-Original", 40.0, 12.0, 10.0),
+        ("VID_20260115_131835_00_006-Original", 475.0, 14.0, 60.0),
+    ]
+    for dirname, seg, dur, off in cases:
+        insvs = sorted((_P(root) / dirname).glob("*.insv"))
+        if not insvs:
+            pytest.skip(f"missing {dirname} under STEADYCUT_TEST_REAL_X4_DIR")
+        insv = str(insvs[0])
+        ident = registry.identify(insv)
+        prof = ident["profile"]
+        am = prof.axis_map
+        assert (am.pitch[1], am.yaw[1], am.roll[1]) == (-1, -1, -1), (
+            "literal (1,-1,-1) transform below assumes the X4 axis map")
+        imu = read_telemetry(insv, profile=prof)
+        cols = [am.pitch[0], am.yaw[0], am.roll[0]]
+        signs = _axis_signs(am)
+        xform = np.array([1.0, -1.0, -1.0])
+        t_s, q_w_all = body_attitudes(imu.time_s, imu.gyro, am,
+                                      sync_offset_ms=off)
+        spec = ClipSpec(source=insv, start=seg, duration=dur,
+                        framing_pitch=-12.0,
+                        fov=float(prof.max_useful_hfov["4:3"]),
+                        size=(480, 360), profile=prof,
+                        stitch=StitchSpec(method="blend"))
+        base = build_gyro_path(spec, stamp_offset_ms=off)
+        anchors = [(0.0, 0.0, -12.0), (dur, 0.0, -12.0)]
+        cand, _n, _cov, covered = _apply_world_aim_anchors(
+            list(base), anchors, imu, am, off, start=seg)
+        # Local reference: signed world accel, 2 s median filter.
+        sel = np.flatnonzero((t_s >= seg - 2) & (t_s <= seg + dur + 2))
+        v = np.asarray(imu.accel, float)[sel][:, cols] * signs
+        v = v / np.linalg.norm(v, axis=1, keepdims=True)
+        w = body_dir_to_world_dir(v, q_w_all[sel])
+        dt = float(np.median(np.diff(t_s[sel])))
+        k = max(1, int(round(2.0 / dt)) | 1)
+        wf = np.column_stack([median_filter(w[:, i], size=k,
+                                            mode="nearest")
+                              for i in range(3)])
+        wf = wf / np.maximum(np.linalg.norm(wf, axis=1, keepdims=True),
+                             1e-300)
+
+        def tilts(slots):
+            tq = np.array([slots[i].t + seg for i in covered])
+            r_w2b = np.transpose(_quat_to_mat(sample_attitude(
+                t_s, q_w_all, tq)), (0, 2, 1))
+            uw = np.column_stack([np.interp(tq, t_s[sel], wf[:, i])
+                                  for i in range(3)])
+            refb = np.einsum("nij,nj->ni", r_w2b, uw) * xform
+            yaw = np.array([slots[i].yaw for i in covered])
+            pit = np.array([slots[i].pitch for i in covered])
+            rol = np.array([slots[i].roll for i in covered])
+            uv = np.einsum("nij,nj->ni", view_matrix(yaw, pit, rol), refb)
+            return np.degrees(np.arctan2(uv[:, 0], uv[:, 1]))
+
+        def median_up(pattern):
+            vv = np.asarray(imu.accel, float)[sel][:, cols] * \
+                np.array(pattern, float)
+            vv = vv / np.linalg.norm(vv, axis=1, keepdims=True)
+            ww = body_dir_to_world_dir(vv, q_w_all[sel])
+            med = np.median(ww, axis=0)
+            return med / np.linalg.norm(med)
+
+        t_cand = tilts(cand)
+        p95_cand = float(np.percentile(np.abs(t_cand), 95))
+        print(f"\n{dirname}: candidate p95abs {p95_cand:.1f} deg")
+        assert p95_cand < 12.0, (
+            f"{dirname}: delivered p95abs tilt {p95_cand:.1f} deg")
+        for label, pattern in (("levelconv-pattern", (-1, 1, 1)),
+                               ("raw-unsigned", (1, 1, 1))):
+            mut, _c = apply_absolute_aim(
+                list(base), [(a[0] + seg, a[1], a[2]) for a in anchors],
+                t_s, q_w_all, time_offset=seg,
+                gravity_up_world=median_up(pattern))
+            t_mut = tilts(mut)
+            p50_mut = float(np.percentile(np.abs(t_mut), 50))
+            p95_mut = float(np.percentile(np.abs(t_mut), 95))
+            print(f"{dirname}: {label} p50abs {p50_mut:.1f} "
+                  f"p95abs {p95_mut:.1f} deg")
+            assert p95_mut > 12.0 and p95_mut > p95_cand, (
+                f"{dirname}: {label} falsifier does not fail "
+                f"(p95abs {p95_mut:.1f} vs candidate {p95_cand:.1f})")
 
 
 def test_cli_flag_and_envelope_key_together():
