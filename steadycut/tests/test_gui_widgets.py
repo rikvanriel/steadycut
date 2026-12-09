@@ -86,6 +86,34 @@ def test_fingerprint_tracks_panel_changes(app):
     w.close()
 
 
+def test_stitch_toggle_does_not_reopen_proxy_store(app):
+    # The proxy manifest names PROXY_STITCH (legacy segments), never the
+    # panel's delivered-render stitch, so toggling stitch must be a plain
+    # panel update: no LoaderThread field, no worker teardown, no reopen.
+    import inspect
+
+    from steadycut.gui.app import LoaderThread
+
+    assert "stitch" not in inspect.signature(
+        LoaderThread.__init__).parameters
+    assert not hasattr(Main, "_on_stitch")
+    w = Main()
+    store_sentinel = object()
+    builder_sentinel = object()
+    w.store = store_sentinel  # type: ignore[assignment]
+    w.builder = builder_sentinel  # type: ignore[assignment]
+    w.loader = None
+    try:
+        w.stitch.setCurrentText("legacy")
+        assert w.state.stitch == "legacy"
+        assert w.store is store_sentinel
+        assert w.builder is builder_sentinel
+        assert w.loader is None
+    finally:
+        w.builder = None
+        w.close()
+
+
 def test_render_preflight_refuses_without_launching(app):
     w = Main()
     w.show()

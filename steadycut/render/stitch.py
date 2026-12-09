@@ -49,15 +49,20 @@ def cache_dir() -> Path:
 class StitchSpec:
     """How the sphere is assembled. method="blend" is production."""
     # "blend" is the default: the legacy single-pass seam (hard edge +
-    # rim-blue line) is the wrong pixels to ship by accident. Measured
-    # 2026-12-09 on the delivery host (960x720 out, 2048x1024 sphere):
-    # the lens bake is 5.4 s / 8.5 s for 3 s / 6 s windows and a full
-    # blend render 14.8 s per 6 s window vs 4.2 s legacy (~3.5x warm;
-    # the first window also pays the one-off cached tone fit). A
-    # "~20 min per 6 s window" figure predates the setpts/fps bake fix
-    # and is ~80x off the measured wall. Explicit method="legacy"
-    # remains at measurement/preview call sites that cannot see the
-    # seam and render many windows (sync scan, pitch ladder, proxy).
+    # rim-blue line) is the wrong pixels to ship by accident. At
+    # 960x720 out / 2048x1024 sphere the lens bake is 5.4 s / 8.5 s for
+    # 3 s / 6 s windows; a full 6 s blend render is 16.3 s warm vs
+    # 3.9 s legacy (~4x, on a loaded host), and 34.8 s (~9x) for a fresh
+    # window that pays the per-window tone fit -- "warm" is the best
+    # case, not the typical first window. A "~20 min per 6 s
+    # window" figure predates the setpts/fps bake fix and is ~80x off
+    # the measured wall. These numbers cover reframe.render only: the
+    # CLI-level blend extras now default-on (select_optics grid fit at
+    # 3 timestamps plus registry writes on known serials, sphere_still,
+    # Viterbi seam routing, leveling, flow) are unmeasured and sit on
+    # top. Explicit method="legacy" remains at measurement/preview call
+    # sites that cannot see the seam and render many windows (sync scan,
+    # pitch ladder, proxy, harness/calibration/framing instruments).
     method: str = "blend"
     lens_fov_a: float = LENS_FOV_A
     lens_fov_b: float = LENS_FOV_B

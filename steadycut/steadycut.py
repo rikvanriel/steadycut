@@ -48,9 +48,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--stitch", default="blend", choices=("blend", "legacy"),
                     help="sphere assembly. blend = two-pass + per-clip gain + "
                     "blue deflare (default): removes the seam's tone step and "
-                    "blue cast (step 22->10 abs, fringe 35->19), measured "
-                    "~3.5x legacy wall per window. legacy = single-pass "
-                    "dfisheye, fast opt-in with the hard seam + rim-blue line")
+                    "blue cast (step 22->10 abs, fringe 35->19), ~4x legacy "
+                    "warm / ~9x on a fresh window (tone fit). legacy = "
+                    "single-pass dfisheye, fast opt-in with the hard seam + "
+                    "rim-blue line")
     ap.add_argument("--preset", default="medium",
                     help="x264 preset for the final encode")
     ap.add_argument("--repair", action="store_true",

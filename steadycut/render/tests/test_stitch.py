@@ -79,7 +79,7 @@ def _seam_blue_spike(video) -> float:
     """Blue-excess (B-G, BGR) spike at the frame-center seam column.
 
     The view is centred on a sphere seam (yaw=90), so the seam sits at
-    the middle column. Legacy draws the rim-blue line there (+18 DN
+    the middle column. Legacy draws the rim-blue line there (~+15 DN
     over both plateaus on the bench footage); blend deflares it away
     (centre follows the plateaus). Spike = centre 5 columns minus the
     bluer plateau (40-80 px out on the nearer side).
@@ -104,7 +104,7 @@ def test_default_render_has_no_blue_seam_line(tmp_path):
     """stitch=None (the API/harness default) must render blend pixels.
 
     Under a legacy default the centre-seam blue spike
-    reads ~+16 DN there vs <=0 under blend. The explicit-legacy
+    reads ~+15 DN there vs <=0 under blend. The explicit-legacy
     control proves the metric can see the line at all.
     """
     from steadycut.render.reframe import ControlPoint, render

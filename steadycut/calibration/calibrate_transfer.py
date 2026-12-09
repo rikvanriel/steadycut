@@ -11,8 +11,14 @@ W, H, FOV = 960, 540, 100.0
 
 def still(source, out, start, **angles):
     pt = ControlPoint(t=0.0, fov=FOV, **angles)
+    # Measurement pin: four 0.2 s stills to measure px-per-degree transfer.
+    # The seam cannot affect a whole-frame translation/rotation read, a
+    # blend tone fit per still would dominate the run, and the transfer
+    # constants other instruments use were measured under legacy.
+    from steadycut.render.stitch import StitchSpec
     render(source, out, [pt], start=start, duration=0.2,
-           size=(W, H), preset="ultrafast")
+           size=(W, H), preset="ultrafast",
+           stitch=StitchSpec(method="legacy"))
 
 
 def first_frame(video):

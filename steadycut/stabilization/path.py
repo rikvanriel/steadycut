@@ -173,7 +173,12 @@ def stabilise(
     gain: float = 1.0,
     thin_s: float = 0.5,
 ) -> list:
-    """Render a clip with the fast part of the head motion cancelled."""
+    """Render a clip with the fast part of the head motion cancelled.
+
+    Deliberately follows the delivered default (blend): this renders a
+    clip to keep, not a measurement, so it inherits StitchSpec's default
+    seam. Use the main CLI's --stitch legacy to opt out explicitly.
+    """
     from steadycut.render.reframe import render
     from steadycut.ingest.telemetry import read_telemetry
 

@@ -7,12 +7,20 @@ different framing rule can be compared without touching the renderer.
 from pathlib import Path
 import numpy as np
 
+from steadycut.render.stitch import StitchSpec
 from steadycut.stabilization import path as P
 from steadycut.metrics import rotate
 from steadycut.metrics import shake
 
 
 FOV = 100.0
+
+# Measurement renders pin legacy explicitly: these sweeps render many
+# windows of one scene and judge inter-frame shake/roll, which the seam
+# cannot affect, and every published baseline (cutoff optimum, per-channel
+# signs) was measured under legacy -- blend's per-lens FOVs (195.9/197.5)
+# would silently change the pixel-motion scale those numbers are in.
+_MEASURE_STITCH = StitchSpec(method="legacy")
 
 
 def policies() -> dict:
@@ -128,7 +136,7 @@ def run(source: str, start: float, duration: float, outdir: Path,
         video = outdir / f"eval_{name.replace('+', '_')}.mp4"
         path = fn(t, gyro, accel)
         render(source, video, path, start=start, duration=duration,
-               size=(960, 540), preset="ultrafast")
+               size=(960, 540), preset="ultrafast", stitch=_MEASURE_STITCH)
         sh, roll = metrics(video)
         print(f"{name:<12} {sh:>8.3f} {roll:>10.4f}")
 
@@ -174,7 +182,8 @@ def per_channel(source: str, start: float, duration: float, outdir: Path) -> Non
     for name in order:
         video = outdir / f"ch_{name.replace('-', '_')}.mp4"
         render(source, video, pol[name](t, gyro, accel), start=start,
-               duration=duration, size=(960, 540), preset="ultrafast")
+               duration=duration, size=(960, 540), preset="ultrafast",
+               stitch=_MEASURE_STITCH)
         dx, dy, rot = axis_metrics(video)
         print(f"{name:<11} {dx:>9.3f} {dy:>9.3f} {rot:>9.4f}   {judging[name]}")
 
@@ -217,7 +226,7 @@ def cutoff_sweep(source: str, start: float, duration: float, outdir: Path,
             label = f"{hz:.2f}"
         video = outdir / f"sweep_{label.replace('.', '_')}.mp4"
         render(source, video, path, start=start, duration=duration,
-               size=(960, 540), preset="ultrafast")
+               size=(960, 540), preset="ultrafast", stitch=_MEASURE_STITCH)
         dx, dy, rot = axis_metrics(video)
         if hz is None:
             raw = (dx, dy, rot)
@@ -281,7 +290,7 @@ def far_field_sweep(source: str, start: float, duration: float, outdir: Path,
             label = f"{hz:.2f}"
         video = outdir / f"far_{label.replace('.', '_')}.mp4"
         render(source, video, path, start=start, duration=duration,
-               size=(960, 540), preset="ultrafast")
+               size=(960, 540), preset="ultrafast", stitch=_MEASURE_STITCH)
         fmean, fbounce, nmean = measure(video)
         print(f"FARFIELD| {label:>10} {fmean:>11.3f} {fbounce:>11.3f} {nmean:>12.3f}")
 

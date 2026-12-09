@@ -41,8 +41,16 @@ PITCH = -20.0
 def frame_at(source, moment):
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp) / "f.mp4"
+        # Measurement pin: the vanishing-point inversion assumes the known
+        # perspective view this instrument was validated under (legacy).
+        # Stitching cannot move gravity-aligned trunks, but blend's
+        # per-lens FOV remap and a ghosted seam would only add spurious
+        # lines for Hough to fit; one still per moment pays a tone fit
+        # per still for nothing.
+        from steadycut.render.stitch import StitchSpec
         render(source, out, [P.PathPoint(t=0.0, fov=H_FOV, yaw=0.0, pitch=PITCH)],
-               start=moment, duration=0.1, size=(W, H), preset="ultrafast")
+               start=moment, duration=0.1, size=(W, H), preset="ultrafast",
+               stitch=StitchSpec(method="legacy"))
         raw = subprocess.run(
             ["ffmpeg", "-v", "error", "-i", str(out), "-frames:v", "1",
              "-f", "rawvideo", "-pix_fmt", "gray", "-"],

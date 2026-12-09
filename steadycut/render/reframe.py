@@ -399,10 +399,11 @@ def render(
         from steadycut.render.stitch import StitchSpec
         stitch = StitchSpec()
     # Default is the blend path (StitchSpec default): the legacy
-    # single-pass seam ships a hard edge + rim-blue line. Measured
-    # blend cost is ~3.5x legacy per window, not the ~20 min/6 s
-    # figure (see steadycut.render.stitch). Callers that render many
-    # windows and cannot see the seam pass method="legacy" explicitly.
+    # single-pass seam ships a hard edge + rim-blue line. Blend costs
+    # ~4x legacy warm and ~9x on a fresh window (per-window tone fit),
+    # not the ~20 min/6 s figure (see steadycut.render.stitch for
+    # the qualified numbers). Callers that render many windows and
+    # cannot see the seam pass method="legacy" explicitly.
     use_blend = dual and proj == "dfisheye" and getattr(
         stitch, "method", "blend") == "blend"
     if use_blend:
@@ -656,6 +657,10 @@ def _main() -> None:
     else:
         path = [ControlPoint(t=0.0, fov=args.fov)]
 
+    # Deliberately follows the delivered default (blend, no stitch
+    # argument): this CLI renders a clip to keep/inspect, so it ships the
+    # working seam by default like the main CLI (--stitch legacy there
+    # opts out explicitly).
     command = render(
         args.source,
         args.output,

@@ -44,8 +44,11 @@ class ClipSpec:
     it rides here so raw baselines and delivered clips render the same sphere
     and the delivered-vs-raw gate compares stabilization, not stitching.
     None inherits the StitchSpec default (blend, the working seam); callers
-    that only measure (sync scan, pitch ladder) or preview whole files
-    (proxy) pass StitchSpec(method="legacy") explicitly at the call site.
+    that only measure (sync scan, pitch ladder, harness/calibration/
+    framing instruments) or preview whole files (proxy) pass
+    StitchSpec(method="legacy") explicitly at the call site, while
+    delivered/human-viewed renders (main CLI, keyframe tiles, the
+    path/reframe CLIs) deliberately follow the default.
     """
     source: str | Path
     source: str | Path
