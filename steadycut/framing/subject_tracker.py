@@ -48,11 +48,18 @@ for an identity switch. Bridged samples are usable aim anchors
 (`track_to_aim_anchors` includes them) but are never presented as
 measured lock: `bridged_spans` and `TrackStats.n_bridged` report them
 separately, and the cert carries `subject_track_bridged_spans_s`.
-Unbounded spans and spans wider than the cap stay lost. How the aim
-treats a remaining lost span (interpolation versus hold-last) is the
-consumer's policy; `track_to_aim_anchors` drops lost samples, so its
-consumer currently interpolates between the bracketing accepted
-anchors -- including across long spans.
+Unbounded spans and spans wider than the cap stay lost. There is no
+derived default cap: `bridge_lost_spans` requires the caller to pass
+one, and no duration measured on X4 ski footage (file006) supports a 1-2 deg claim
+(see `bridge_lost_spans`). The cap governs labelling and wander
+segmentation only, NOT the render aim: `track_to_aim_anchors` drops
+lost samples, so its consumer interpolates (yaw/pitch, via
+`apply_absolute_aim`) between the bracketing accepted anchors across
+a remaining lost span -- including long ones -- exactly as it would
+have without bridging. Refusing to bridge therefore does not stop
+the aim crossing a refused span; it keeps the span labelled lost
+(wander breaks there, cert/stats report it lost) instead of
+relabelling slerp samples as aim anchors.
 
 Sources stream sequentially: providers decode forward only (requests
 must be non-decreasing in t), so per-sample cost includes the stride
@@ -86,7 +93,6 @@ LEGACY_TRACK_FORMAT_KEYS = ("t", "yaw", "pitch", "conf", "lost")
 # only has to sit below accepted confidences so a consumer keying on
 # conf alone still ranks measured lock above interpolation.
 BRIDGED_CONF = 0.5
-DEFAULT_BRIDGE_MAX_GAP_S = 5.0
 DEFAULT_CROP_HW = (256, 256)
 DEFAULT_CROP_FOV_DEG = 60.0
 # Makernotes per-lens half-FOVs for the X4 (insta360_x4.py module note:
@@ -354,7 +360,7 @@ def _slerp_dir(a, b, frac):
     return d / max(float(np.linalg.norm(d)), 1e-300)
 
 
-def bridge_lost_spans(samples, max_gap_s=DEFAULT_BRIDGE_MAX_GAP_S):
+def bridge_lost_spans(samples, max_gap_s):
     """Offline-bridge bounded lost spans by WORLD-direction slerp.
 
     A lost run bracketed by non-lost samples on both sides (accepted
@@ -366,21 +372,38 @@ def bridge_lost_spans(samples, max_gap_s=DEFAULT_BRIDGE_MAX_GAP_S):
     (unbounded: no measurement on one side) and runs wider than the
     cap stay lost, unchanged. The input list is not mutated.
 
-    This is an offline render-time policy, not a tracker behaviour:
-    tracking is forward-only and stays lost once lost; bridging only
-    asserts that the two bracketing measurements bound the same
-    subject's path closely enough in time for a great-circle chord
-    to be a better aim than a segment break. It cannot create that
-    evidence: a wide bracket (an X4 ski seam traverse, file006, measured at
-    24.6 s between the 480 seed's last accepted sample and a 540
-    re-seed, endpoints 102 deg apart) stays lost under any cap that
-    means "straight-line in time" is defensible, and on that footage even
-    2-5 s straight-slerp brackets against the 30 Hz reference carry
-    median residuals of 5-13 deg because the WORLD path curves at
-    tens of deg/s -- the cap is a caller policy knob (`max_gap_s`),
-    defaulting to `DEFAULT_BRIDGE_MAX_GAP_S` (5 s), and bridged
-    spans are always reported separately (`bridged_spans`) so the
-    approximation is never passed off as measured lock.
+    `max_gap_s` is required -- there is no default, because no
+    duration measured on real footage supports one. On X4 ski footage (file006),
+    straight slerp over brackets of 5 s sits a median 13 deg /
+    p95 38 deg from the 30 Hz reference track, over 2 s brackets
+    median 5.8 / p95 22.8 deg, and even over 0.5 s brackets median
+    1.55 / p95 7.4 deg -- against the 1-2 deg accuracy this change
+    would need to claim, not even the shortest of those is
+    defensible as a default. The cap
+    is a caller policy knob: a caller who bridges knows the path
+    shape (e.g. a synthetic slerp-shaped fixture, or re-seeds they
+    measured) and accepts the residual they measured for their
+    footage. Bridged spans are always reported separately
+    (`bridged_spans`) so the approximation is never passed off as
+    measured lock.
+
+    This is an offline render-time labelling policy, not a tracker
+    behaviour and not an aim gate: tracking is forward-only and
+    stays lost once lost. Bridging asserts that the two bracketing
+    measurements bound the same subject's path closely enough in
+    time for a great-circle chord to be a better aim than a segment
+    break. It cannot create that evidence: a wide bracket (the
+    X4 ski seam traverse (file006) measured at 24.6 s between the 480 seed's
+    last accepted sample and a 540 re-seed, endpoints 102 deg
+    apart) stays lost under any cap a caller could defend from the
+    residuals above, and on that footage the WORLD path curves at
+    tens of deg/s. Crucially, refusing a span does NOT keep the
+    render aim off it: `track_to_aim_anchors` drops lost samples,
+    so the aim consumer interpolates (yaw/pitch, via
+    `apply_absolute_aim`) between the bracketing accepted anchors
+    across the refused span anyway. The cap governs labelling
+    (bridged vs lost, hence wander segmentation and cert/stats
+    reporting), not whether the aim crosses the span.
     """
     if not (math.isfinite(float(max_gap_s)) and float(max_gap_s) > 0):
         raise ValueError(f"max_gap_s must be positive and finite, got {max_gap_s!r}")

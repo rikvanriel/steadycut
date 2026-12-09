@@ -554,8 +554,9 @@ def test_apply_absolute_aim_track_gravity_pitched_origin(tmp_path):
     the ground-truth tracker up is stated independently of the
     sourcing code, and a sign flip on z in the reading transform
     mirrors the sphere up across the y axis and fails the same
-    gate. Falsifiers asserted in-code: theta-only sourcing (roll tilt only, identity reading) and
-    unsigned sourcing (raw triple as tracker up) must FAIL the 0.5 deg
+    gate. Falsifiers asserted in-code: theta-only sourcing (roll tilt only, identity
+    reading) and the raw-unsigned
+    sourcing (raw triple as tracker up) must FAIL the 0.5 deg
     gate somewhere over the four aims.
 
     Limits, stated plainly: constant accel + static body, so the
@@ -807,8 +808,8 @@ def test_coverage_gravity_up_yaw_roll_pitch_frame(tmp_path):
     per-point transform. Under yaw+roll both rejected sourcings
     fail this gate by tens of degrees -- asserted in-code as
     falsifiers: the levelconv-pattern WORLD median with identity
-    reading and the raw unsigned WORLD median with identity
-    reading.
+    reading and the raw unsigned WORLD
+    median with identity reading.
     """
     from types import SimpleNamespace
 
@@ -972,19 +973,33 @@ def test_real_x4_render_path_roll_gate():
     render-path slots (`build_gyro_path` base + the CLI track
     helper composition at a fixed centred aim).
 
-    Reference up is independent of the candidate sourcing: accel
+    Reference up is independent of the candidate only in its
+    sourcing (locally median-filtered per-sample vs the
+    candidate's single coverage median): both share the signed
+    accel and the literal X4 transform (1, -1, -1), which rests on
+    the base-path audit, not on this gate. Reference: accel
     signed by the axis map, expressed in WORLD per sample, locally
     median-filtered (2 s), read at each point through the literal
     X4 transform (1, -1, -1) -- the transform the base-path audit
     pins (base slots sit at median tilt -1.6/+0.1 deg against the
-    per-sample levelconv-pattern up on file002/file006). The
+    levelconv-pattern up, per-sample locally median-filtered over
+    2 s, on file002/file006, one-off
+    audit measurement). The
     candidate uses a single global coverage median plus the
     production transform, so the residual measures accel spread
     (linear accel, settle) plus any frame error. Falsifiers:
     levelconv-pattern WORLD sourcing with identity reading and
-    raw unsigned sourcing must FAIL by wide margins. Windows: file002 stationary
-    40-52 s (sync +10 ms), file006 moving 475-489 s (sync +60 ms),
-    the windows the renders were judged on.
+    raw unsigned sourcing must FAIL. The file002 margin is wide (levelconv p95
+    166.9 vs the 12.0 threshold); on file006 it is thin
+    (levelconv p95 14.6 vs 12.0, p50 5.9).
+    Windows: file002 stationary
+    40-52 s (sync +10 ms), file006 moving 475-489 s (sync +60 ms).
+
+    Environment-sensitive: this gate passes under the repo venv
+    interpreter (candidate p95 3.3/5.0 deg) but failed under a
+    `uv run` interpreter/OpenCV build (file002 candidate p95
+    29.1 deg), so a failure here may be build sensitivity, not a
+    sourcing regression.
     """
     import os
     from pathlib import Path as _P

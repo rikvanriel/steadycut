@@ -842,6 +842,65 @@ def test_bridge_slerp_wrap_pole_cap_and_unbounded():
         bridge_lost_spans([s(0.0, 0.0), s(0.0, 1.0)], max_gap_s=5.0)
 
 
+def test_bridge_pitched_great_circle_discriminates_yaw_pitch_lerp():
+    """Behavioural discriminator (R4): a pitched (70 deg) span whose
+    ground truth is the great circle between its brackets. Sphere
+    slerp bridges it to <0.01 deg; a yaw/pitch lerp between the same
+    brackets -- the pre-bridge render interpolation across a lost
+    span, and the equator torn fixture's blind spot (slerp and lerp
+    coincide there) -- errs up to ~1.89 deg. Replacing the bridge
+    with a yaw/pitch lerp therefore fails this test on behaviour,
+    not on import. Explicit cap only (no derived default)."""
+    import math as _math
+
+    from steadycut.framing.subject_coords import (
+        dir_to_yaw_pitch, yaw_pitch_to_dir)
+    from steadycut.framing.subject_tracker import (
+        TrackSample, bridge_lost_spans)
+
+    def slerp_gt(a, b, frac):
+        # Independent vector slerp (not the module's helper).
+        dot = float(np.clip(a @ b, -1.0, 1.0))
+        th = _math.acos(dot)
+        st = _math.sin(th)
+        if st < 1e-12:
+            return a
+        d = (_math.sin((1.0 - frac) * th) / st) * a \
+            + (_math.sin(frac * th) / st) * b
+        return d / np.linalg.norm(d)
+
+    def ang_err_dir(d1, d2):
+        return float(np.degrees(np.arccos(np.clip(d1 @ d2, -1, 1))))
+
+    yaw0, yaw1, pitch = 64.0, 116.0, 70.0
+    a_dir = yaw_pitch_to_dir(yaw0, pitch)
+    b_dir = yaw_pitch_to_dir(yaw1, pitch)
+    fracs = (0.25, 0.5, 0.75)
+    samples = [TrackSample(0.0, yaw0, pitch, 0.9, False)]
+    samples += [TrackSample(2.6 * f, 0.0, 0.0, 0.0, True) for f in fracs]
+    samples.append(TrackSample(2.6, yaw1, pitch, 0.9, False))
+    out = bridge_lost_spans(samples, max_gap_s=3.0)
+    bridged = out[1:-1]
+    assert all(x.bridged and not x.lost for x in bridged)
+    bridge_errs, lerp_errs = [], []
+    for x, f in zip(bridged, fracs):
+        gt = slerp_gt(a_dir, b_dir, f)
+        got = yaw_pitch_to_dir(x.yaw_deg, x.pitch_deg)
+        bridge_errs.append(ang_err_dir(got, gt))
+        lerp = yaw_pitch_to_dir(yaw0 + (yaw1 - yaw0) * f, pitch)
+        lerp_errs.append(ang_err_dir(lerp, gt))
+        # Sanity: GT yaw/pitch of the midpoint is not constant pitch.
+        if f == 0.5:
+            _gy, gp = dir_to_yaw_pitch(gt)
+            assert gp > pitch + 1.0
+    print(f"\npitch70 bridge errs {bridge_errs}, lerp errs {lerp_errs}")
+    assert max(bridge_errs) < 0.01
+    assert max(lerp_errs) > 1.5  # the fixture discriminates lerp vs slerp
+    # No derived default cap: omitting max_gap_s refuses at call time.
+    with pytest.raises(TypeError):
+        bridge_lost_spans(samples)
+
+
 def test_join_bridge_opt_in_bridges_seed_boundary_gap():
     """Join + bridge: default (no cap) preserves the identity-break
     lost marking; with a cap the same boundary gap becomes bridged
@@ -2026,20 +2085,34 @@ FILE006_INSV = os.environ.get("STEADYCUT_FILE006_INSV", "")
                     reason="X4 ski seam gate is env-gated: set "
                            "STEADYCUT_FILE006_LRV + STEADYCUT_FILE006_INSV")
 def test_real_file006_seam_gap_refused_by_bridge_cap(nano_weights):
-    """Real X4 ski file006 (right lens): seed 480 locks to
-    ~515.5 s then loses through the seam traverse, never relocking
-    single-seed. A same-subject re-seed at 540 bounds the gap at
-    24.6 s / 102 deg endpoints -- far wider than any defensible
-    straight-chord cap -- so bridging at the default 5 s cap must
-    refuse it (no bridged samples, seam span stays lost), while the
-    540 segment still locks. Measured context:
-    straight-slerp residuals over that bracket vs the 30 Hz
-    reference track are median ~84 deg, and even 2-5 s slerp
-    brackets elsewhere on this footage carry median residuals of
-    5-13 deg, so no cap is claimed <2 deg on real footage; the
-    <2 deg gate is the synthetic torn-meridian fixture. Seed pixels
-    and the +60 ms sync offset are the measured file006 values
-    (subject px at t=480 in the right lens; re-seed px at t=540)."""
+    """Real X4 ski file006 (right lens): seed 480 locks then
+    loses through the seam traverse, never relocking single-seed.
+    A same-subject re-seed at 540 bounds the gap far wider than any
+    defensible straight-chord cap -- so bridging at an explicit
+    test cap (5 s, chosen for this gate only; there is no derived
+    default cap) must refuse it (no bridged samples, seam span stays
+    lost), while the 540 segment still locks.
+
+    The lock-end time is build-dependent (measured 515.55 s under
+    the repo venv OpenCV build and 527.46 s under the system
+    OpenCV build at this tip), so this gate asserts the invariant,
+    not either build's lock time: the seam lost span starts in
+    [513, 530] s, its bracket (last accepted before the span to
+    first accepted after it) is wider than the cap, nothing is
+    bridged, and the 540 re-seed locks. Context (one-off
+    measurements against a 30 Hz reference track, not gated by
+    this test): straight-slerp
+    residuals over that bracket vs the 30 Hz reference track are
+    median ~84 deg, and even 0.5 s slerp brackets elsewhere on this
+    footage carry median 1.55 / p95 7.4 deg residuals, so no cap is
+    claimed 1-2 deg on real footage; the <2 deg gates are synthetic
+    (the torn-meridian fixture and the pitched great-circle bridge
+    unit). Note the refusal is labelling only: the render aim still
+    interpolates yaw/pitch between the bracketing accepted anchors
+    across this refused span (see `apply_subject_track`). Seed
+    pixels and the +60 ms sync offset are the measured file006
+    values (subject px at t=480 in the right lens; re-seed px at
+    t=540)."""
     import math as _math
 
     from steadycut.framing.subject_coords import (
@@ -2085,21 +2158,31 @@ def test_real_file006_seam_gap_refused_by_bridge_cap(nano_weights):
     seeds = [seed_from_px(480.0, 112.0, 453.0),
              seed_from_px(540.0, 503.0, 662.0)]
     times = stride_sample_times(480.0, 570.0, fps, hz=10.0)
+    cap_s = 5.0  # explicit test cap only; no derived default exists
     with DualFisheyeVideoCrops(FILE006_LRV, t0=0.0, body_to_crop=m) as prov:
         prov.fps = fps
         res = track_subject_with_reseeds(
-            prov, seeds, t_s, q_w, times, bridge_max_gap_s=5.0)
+            prov, seeds, t_s, q_w, times, bridge_max_gap_s=cap_s)
     spans = lost_spans(res.samples)
-    print(f"\nfile006 reseeded+bridge5s: lost spans {spans}, "
+    print(f"\nX4 ski file006 reseeded+bridge{cap_s:g}s: lost spans {spans}, "
           f"n_bridged={res.stats.n_bridged}, "
           f"bridged spans {bridged_spans(res.samples)}")
-    # The 24.6 s seam bracket exceeds the 5 s cap: nothing bridged.
+    # Invariant (not build lock-time): the seam bracket is wider
+    # than the cap, so nothing bridges; the 540 re-seed locks.
+    # Lock end is build-dependent (515.55 s venv / 527.46 s system
+    # builds measured), hence the wide span-start window.
     assert res.stats.n_bridged == 0
     assert bridged_spans(res.samples) == []
-    seam = [sp for sp in spans if sp[0] < 530.0]
+    seam = [sp for sp in spans if 513.0 <= sp[0] <= 530.0]
     assert seam, spans
     a, b = seam[0]
-    assert 514.0 <= a <= 517.0, seam
+    left = [x for x in res.samples if not x.lost and x.t < a]
+    right = [x for x in res.samples if not x.lost and x.t > b]
+    assert left and right, spans
+    bracket_s = right[0].t - left[-1].t
+    print(f"X4 ski file006 seam bracket {bracket_s:.2f} s "
+          f"({left[-1].t:.2f}..{right[0].t:.2f}), cap {cap_s:g} s")
+    assert bracket_s > cap_s
     assert b >= 539.0, seam
     # The 540 re-seed locks (samples just after it accepted).
     assert any(not x.lost for x in res.samples if 540.0 <= x.t < 545.0)

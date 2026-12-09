@@ -443,6 +443,16 @@ class WanderConstraints:
     """Inputs for `solve_wander`.  `accepted` is False on lost samples
     (their subject angles are ignored placeholders, T3 v1 semantics).
 
+    `bridged` (optional, default None = no bridged samples) flags
+    accepted samples that are not measured lock: offline slerp
+    interpolations between bracketing measurements (T3 v1
+    `bridged=True`, always `lost=False`, hence accepted here).
+    Bridged samples join segments exactly like measured ones --
+    that is their purpose -- but they are carried through to
+    `WanderResult.bridged` and reported separately by
+    `wander_metrics`, never counted as measured lock. A bridged
+    sample that is not accepted is a contradiction and refuses.
+
     `h_fov_deg`/`aspect_w_h` name the DELIVERED frame the fractions
     are measured in (production default h_fov 100 at 4:3 unless the
     caller's path says otherwise -- pass the path's own fov).
@@ -462,6 +472,7 @@ class WanderConstraints:
     rough_w: float = 0.5     # aim acceleration (no fast reversals, R13)
     iters: int = 800       # Adam budget; the warm start does the travel
     step_deg: float = 0.5
+    bridged: np.ndarray | None = None  # accepted-but-not-measured (slerp) samples
 
 
 @dataclass
@@ -471,7 +482,12 @@ class WanderResult:
     Aim/subject/fractions are NaN where the sample is lost (no aim
     exists across a gap); `segment_id` is -1 there and otherwise the
     index of the accepted run the sample belongs to.  Subject yaw is
-    unwrapped per segment.
+    unwrapped per segment.  `accepted` includes bridged samples
+    (slerp interpolations, `bridged=True`): they join segments and
+    carry an aim, but they are not measured lock -- `wander_metrics`
+    reports them separately (`measured`/`bridged`/`bridged_spans`).
+    Hand-built results may omit `bridged` (empty default), which
+    metrics read as no bridged samples.
     """
 
     times: np.ndarray
@@ -489,6 +505,7 @@ class WanderResult:
     hard_margin_frac: float
     wall_s: float = 0.0
     report: dict = field(default_factory=dict)
+    bridged: np.ndarray = field(default_factory=lambda: np.zeros(0, bool))
 
     def segments(self):
         """Per-segment aim anchors [(t, yaw_deg, pitch_deg), ...].
@@ -520,6 +537,14 @@ def _validate_wander(c: WanderConstraints):
     if acc.any() and not (np.all(np.isfinite(sy[acc]))
                           and np.all(np.isfinite(sp[acc]))):
         raise ValueError("accepted subject angles must be finite")
+    bridged = getattr(c, "bridged", None)
+    if bridged is not None:
+        b = np.asarray(bridged, bool)
+        if len(b) != len(t):
+            raise ValueError("wander bridged must align with the samples")
+        if np.any(b & ~acc):
+            raise ValueError("bridged samples must be accepted "
+                             "(not lost): bridged+lost is a contradiction")
     if not np.all(np.isfinite(t)):
         raise ValueError("wander times must be finite")
     if not (0.0 < float(c.h_fov_deg) < 180.0):
@@ -538,6 +563,18 @@ def _validate_wander(c: WanderConstraints):
     if int(c.iters) < 0 or not float(c.step_deg) > 0:
         raise ValueError("iters must be >= 0 and step_deg > 0")
     return t, sy, sp, acc
+
+
+def _bridged_of(c, n):
+    """Bridged flags aligned with the samples (all False when unset).
+
+    Assumes `_validate_wander` has already checked alignment and the
+    bridged=>accepted invariant when `c.bridged` is given.
+    """
+    b = getattr(c, "bridged", None)
+    if b is None:
+        return np.zeros(n, bool)
+    return np.asarray(b, bool)
 
 
 def _segments_of(acc):
@@ -961,7 +998,8 @@ def solve_wander(c: WanderConstraints) -> WanderResult:
         h_fov_deg=float(c.h_fov_deg), aspect_w_h=float(c.aspect_w_h),
         slew_deg_s=float(c.slew_deg_s),
         hard_margin_frac=float(c.hard_margin_frac),
-        wall_s=_time.perf_counter() - t0)
+        wall_s=_time.perf_counter() - t0,
+        bridged=_bridged_of(c, n))
     # One metrics pass, after wall_s is final (its controller_wall
     # fields describe the solve, not the metric arithmetic).
     res.report = wander_metrics(res)
@@ -973,14 +1011,24 @@ def solve_wander_from_samples(samples, start=0.0, **kw) -> WanderResult:
 
     Times are shifted by `start` (the clip start on the media clock),
     matching `track_to_aim_anchors`; lost samples break segments.
-    Extra keywords are `WanderConstraints` fields.
+    Samples carrying `bridged=True` (T3 v1 bridged spans; absent on
+    duck-typed samples, read as False) are accepted -- they join
+    segments -- but are reported separately in the result/report
+    (`bridged`, `report["bridged"]`/`["bridged_spans"]`/`["measured"]`),
+    never as measured lock. Extra keywords are `WanderConstraints`
+    fields (`bridged` in `kw` conflicts with the sample flags and is
+    refused by the dataclass duplicate-keyword error).
     """
     samples = list(samples)
+    if any(getattr(s, "bridged", False) and s.lost for s in samples):
+        raise ValueError("bridged sample cannot also be lost")
     c = WanderConstraints(
         times=np.array([float(s.t) - float(start) for s in samples]),
         subject_yaw_deg=np.array([float(s.yaw_deg) for s in samples]),
         subject_pitch_deg=np.array([float(s.pitch_deg) for s in samples]),
         accepted=np.array([not s.lost for s in samples], dtype=bool),
+        bridged=np.array([bool(getattr(s, "bridged", False))
+                          for s in samples], dtype=bool),
         **kw)
     return solve_wander(c)
 
@@ -1049,10 +1097,35 @@ def wander_metrics(res: WanderResult) -> dict:
     caller from `controller_wall_s`).  Max slew is SOFT and reported
     only; occupancy is compared against the implied target, not
     gated to a peaked Gaussian the flat band deliberately lacks.
+    `accepted` counts every sample carrying an aim (measured lock
+    plus bridged slerp interpolations); `measured` is accepted minus
+    bridged, and bridged samples are reported by count and span so
+    they are never passed off as measured lock.
     """
     acc = np.asarray(res.accepted, bool)
     n = int(len(acc))
     n_acc = int(acc.sum())
+    bridged_arr = np.asarray(getattr(res, "bridged", np.zeros(0, bool)), bool)
+    if bridged_arr.size == 0:
+        bridged_arr = np.zeros(n, bool)
+    elif bridged_arr.size != n:
+        raise ValueError("wander result bridged must align with the samples")
+    if np.any(bridged_arr & ~acc):
+        raise ValueError("bridged samples must be accepted "
+                         "(not lost): bridged+lost is a contradiction")
+    n_bridged = int(bridged_arr.sum())
+    bridged_spans = []
+    _b_start = None
+    for i in range(n):
+        if bridged_arr[i] and _b_start is None:
+            _b_start = i
+        elif not bridged_arr[i] and _b_start is not None:
+            bridged_spans.append((float(res.times[_b_start]),
+                                  float(res.times[i - 1])))
+            _b_start = None
+    if _b_start is not None:
+        bridged_spans.append((float(res.times[_b_start]),
+                              float(res.times[n - 1])))
     spans = []
     for sid in sorted(set(int(s) for s in res.segment_id if s >= 0)):
         m = res.segment_id == sid
@@ -1080,6 +1153,9 @@ def wander_metrics(res: WanderResult) -> dict:
     return {
         "samples": n,
         "accepted": n_acc,
+        "measured": n_acc - n_bridged,
+        "bridged": n_bridged,
+        "bridged_spans": bridged_spans,
         "lost": n - n_acc,
         "lost_pct": float(100.0 * (n - n_acc) / n) if n else 0.0,
         "lost_spans": lost_spans,

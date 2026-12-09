@@ -186,6 +186,52 @@ def test_lost_samples_break_segments_no_interpolation():
     assert np.allclose(r2.aim_yaw_deg[:40], r.aim_yaw_deg[:40], atol=1e-9)
 
 
+def test_bridged_samples_join_segments_lost_breaks_and_report_honestly():
+    """Stack (R2): real `bridge_lost_spans` output fed through
+    `solve_wander_from_samples`. A bridged run joins the segments
+    into one (aim exists across it) but is reported as bridged, not
+    measured lock; the same run left lost breaks the segments (aim
+    NaN across it) and reports lost. Before the bridged flag was
+    threaded through wander, bridged samples counted as accepted
+    lock with no separate count/span -- this test fails on that."""
+    from steadycut.framing.subject_tracker import (
+        TrackSample, bridge_lost_spans)
+
+    n = 61
+    sy = np.linspace(0.0, 12.0, n)
+    samples = []
+    for i in range(n):
+        lost = 30 <= i <= 40
+        samples.append(TrackSample(
+            i / 10.0, -999.0 if lost else float(sy[i]), 0.0,
+            0.0 if lost else 0.9, lost))
+    lost_run = solve_wander_from_samples(samples)
+    assert [len(s) for s in lost_run.segments()] == [30, 20]
+    assert np.isnan(lost_run.aim_yaw_deg[30:41]).all()
+    assert lost_run.report["bridged"] == 0
+    assert lost_run.report["measured"] == 50
+    assert lost_run.report["bridged_spans"] == []
+    assert lost_run.report["lost_spans"] == [(3.0, 4.0)]
+    assert not lost_run.bridged.any()
+
+    bridged_samples = bridge_lost_spans(samples, max_gap_s=2.0)
+    assert [x.bridged for x in bridged_samples[30:41]] == [True] * 11
+    r = solve_wander_from_samples(bridged_samples)
+    # Bridged joins: one segment, finite aim across the former gap.
+    assert [len(s) for s in r.segments()] == [61]
+    assert np.isfinite(r.aim_yaw_deg).all()
+    # Honest reporting: accepted includes bridged, measured excludes it.
+    assert r.report["samples"] == 61
+    assert r.report["accepted"] == 61
+    assert r.report["measured"] == 50
+    assert r.report["bridged"] == 11
+    assert r.report["bridged_spans"] == [(3.0, 4.0)]
+    assert r.report["lost"] == 0
+    assert r.report["lost_spans"] == []
+    assert r.bridged[30:41].all()
+    assert not r.bridged[:30].any() and not r.bridged[41:].any()
+
+
 def test_seam_crossing_unwrapped_aim():
     sy = np.linspace(170, 230, 121)
     wrapped = np.where(sy > 180, sy - 360, sy)

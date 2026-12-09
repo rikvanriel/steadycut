@@ -238,7 +238,7 @@ def _gravity_body_transform(axis_map):
     instead (the levelconv-pattern sourcing) does not work: the
     flip does not commute with the per-point attitude, so the
     world-expressed pattern vectors scatter under head motion and
-    their median levels to a wandering horizon (socket numbers in
+    their median levels to a wandering horizon (measured numbers in
     `_coverage_gravity_up_world`).
     """
     signs = (axis_map.pitch[1], axis_map.yaw[1], axis_map.roll[1])
@@ -262,14 +262,18 @@ def _coverage_gravity_up_world(imu, axis_map, t_stamps, q_w, anchors,
     accel is constant in BODY by construction).
 
     Why signed sourcing plus a per-point reading transform, in
-    measured numbers (X4 ski `.insv` files, subject windows):
-    the validated base path (`measure_shift`/`apply_shift`) sits
+    audit measurements on X4 ski `.insv` files (subject windows;
+    not reproduced by any test in this repo, and their
+    windows/anchors differ from the env-gated roll gate's
+    fixed-aim windows, hence the different p95 values): the validated base path
+    (`measure_shift`/`apply_shift`) sits
     at a median gravity tilt of -1.6/+0.1 deg (p95 abs 13.1/9.8
-    deg, file002/file006) against the per-sample levelconv-pattern
-    up -- that pattern is the sphere-frame up, so the reading
+    deg, file002/file006) against the levelconv-pattern up
+    (per-sample, locally median-filtered over 2 s) -- that pattern
+    is the sphere-frame up, so the reading
     transform above is pinned by the base path, not chosen to fit
-    the subject path. Against a locally median-filtered (2 s)
-    per-sample reference up, the delivered tilt is: signed
+    the subject path. Against that 2 s median-filtered reference,
+    the delivered tilt is: signed
     sourcing with the per-point transform, p50 abs 2.0/2.5 deg and
     p95 abs 9.7/5.5 deg; levelconv-pattern WORLD sourcing, p50 abs
     10.7/6.4 deg and p95 abs 117/15 deg;
@@ -373,9 +377,13 @@ def apply_subject_track(pts, track_path, imu, axis_map, offset_ms,
     anchor, so across a remaining lost span the aim interpolates
     between the bracketing accepted anchors -- including long spans;
     bridged samples anchor at their slerp directions, so a bridged
-    span interpolates on the sphere instead). Hold-last gap policy
-    is not implemented here. Composition, gravity levelling and
-    coverage are exactly `_apply_world_aim_anchors`.
+    span interpolates on the sphere instead). The bridge cap does
+    NOT govern this aim -- a span refused by the cap is still crossed
+    by yaw/pitch interpolation between its bracketing accepted
+    anchors; the cap governs labelling (bridged vs lost) and thus
+    wander segmentation and cert/stats reporting only. Hold-last gap
+    policy is not implemented here. Composition, gravity levelling
+    and coverage are exactly `_apply_world_aim_anchors`.
     Returns (new_pts, n_anchors, coverage, covered_indices,
     lost_spans) with `coverage` and `lost_spans` on the pts clock
     (clip-relative); an all-lost or empty track passes the points
