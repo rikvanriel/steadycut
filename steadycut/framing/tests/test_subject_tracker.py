@@ -1319,10 +1319,15 @@ def test_lens_pixel_body_dir_rear_first():
         body_to_crop_for_profile, lens_pixel_body_dir)
     from steadycut.testing.synthetic_profile import SYNTH_PROFILE
     m = body_to_crop_for_profile(SYNTH_PROFILE)
-    centre = lens_pixel_body_dir(416, 416, (416, 416, 416), 91.065, m)
+    centre = lens_pixel_body_dir(416, 416, (416, 416, 416), 91.065,
+                                 body_to_crop=m)
     assert np.allclose(centre, [0, 0, -1], atol=1e-9)
-    plain = lens_pixel_body_dir(416, 416, (416, 416, 416), 91.065)
+    plain = lens_pixel_body_dir(416, 416, (416, 416, 416), 91.065,
+                                body_to_crop=np.eye(3))
     assert np.allclose(plain, [0, 0, 1], atol=1e-9)
+    # No identity default: omitting body_to_crop must fail loudly.
+    with pytest.raises(TypeError):
+        lens_pixel_body_dir(416, 416, (416, 416, 416), 91.065)  # type: ignore[call-arg]
 
 
 def test_dual_fisheye_rear_first_track_aim_renders_subject_centre(
@@ -1492,6 +1497,136 @@ def test_rear_first_dual_fisheye_pitch_rate_conversion(nano_weights,
     assert np.median(errs) < 2.0 and max(errs) < 5.0
 
 
+def test_whip_velocity_term_keeps_lock(tmp_path):
+    """Synthetic whip: the velocity term is load-bearing (default suite).
+
+    Ego yaws at 160 deg/s from t=0.5 s (the whip is established
+    before the jump, so the ego gate clears). The subject's WORLD
+    yaw rate jumps 8 -> 40 deg/s at t=1.0 s. Samples are a coarse
+    2 Hz stride (0.5 s), amplifying the per-step displacement so
+    the prediction term is decisive at the jump: hold-last
+    prediction leaves the patch 20 deg (77 px) from the crop
+    centre at the first fast sample, 62 px from its position in
+    the previous crop. The fake tracker searches only within
+    54 px (~14 deg) of its last box centre in the crop (the
+    local-search behaviour the real tracker gets from its
+    previous-box state), so hold-last loses lock there. With the
+    rate-gated velocity term the jump sample extrapolates the
+    pre-jump baseline rate (8 deg/s * 0.5 s = 4 deg), leaving a
+    16 deg offset -- 47 px from the previous patch position,
+    inside the search radius -- and later samples extrapolate the
+    clipped 30 deg/s rate (clamped to 5 deg/step), holding lock
+    with <2 deg error. Removing the velocity term (the V0 mutant)
+    makes this gate fail with lost samples; the ungated variants
+    are falsified by the occlusion/crossing gates. The 0.5 s
+    baseline itself is NOT gated here or anywhere: a 0.05/0.1 s
+    baseline passes this fixture too (smooth pre-jump rate) --
+    see the `predicted_world` comment. At the real 10 Hz stride
+    the same term matters through sync-offset bias during whips
+    (the env-gated real T2 segment); this fixture isolates the
+    prediction mechanism at a stride where it is decisive.
+    """
+    from steadycut.framing.subject_coords import (
+        body_attitudes, yaw_pitch_to_dir)
+    from steadycut.framing.subject_tracker import (
+        TrackSeed, track_subject)
+    from steadycut.testing.synthetic_profile import AXIS
+
+    def ego_rate(t):
+        return 160.0 if 0.5 <= t < 3.0 else 10.0
+
+    def theta_true(t):  # analytic ego yaw (deg), u = t + 0.5 from -0.5
+        u = t + 0.5
+        if u < 1.0:
+            return 10.0 * u
+        if u < 3.5:
+            return 10.0 + 160.0 * (u - 1.0)
+        return 410.0 + 10.0 * (u - 3.5)
+
+    def subj_rate(t):
+        return 40.0 if t >= 1.0 else 8.0
+
+    tt = -0.5 + np.arange(4001) / 1000.0
+    rates = np.array([subj_rate(float(x)) for x in tt])
+    # cumulative yaw from t=0 (tt>=0 segment), trapezoid on the 1 kHz grid
+    cum = np.concatenate([[0.0], np.cumsum(
+        0.5 * (rates[1:] + rates[:-1]) * np.diff(tt))])
+    yaw_at0 = float(np.interp(0.0, tt, cum))
+
+    def subj_yaw(t):
+        return 20.0 + float(np.interp(t, tt, cum)) - yaw_at0
+
+    gyro = np.zeros((len(tt), 3))
+    gyro[:, AXIS.yaw[0]] = AXIS.yaw[1] * np.array(
+        [ego_rate(float(x)) for x in tt])
+    accel = np.column_stack([np.zeros(len(tt)), np.full(len(tt), 9.81),
+                             np.zeros(len(tt))])
+    imu = Telemetry(time_s=tt, gyro=gyro, accel=accel, model="synthetic")
+    t_s, q_w = body_attitudes(tt, gyro, AXIS, sync_offset_ms=0.0)
+    tex = cv2.resize(_texture(), (46, 46), interpolation=cv2.INTER_CUBIC)
+
+    class WhipProvider:
+        body_to_crop = np.eye(3)
+
+        def crop(self, t, centre_yaw_body_deg, centre_pitch_body_deg,
+                 crop_hw, crop_fov_deg):
+            from steadycut.framing.subject_tracker import _crop_ray_grid
+            rays = _crop_ray_grid(crop_hw, crop_fov_deg,
+                                  centre_yaw_body_deg,
+                                  centre_pitch_body_deg)
+            d_w = yaw_pitch_to_dir(subj_yaw(t), SEED_PITCH)
+            d_b = _rot_y(-theta_true(t)) @ d_w
+            ang = np.degrees(np.arccos(np.clip(
+                rays @ d_b, -1, 1)))
+            iy, ix = np.unravel_index(int(np.argmin(ang)), ang.shape)
+            img = np.zeros(crop_hw, np.uint8)
+            h, w = tex.shape
+            y0, y1 = iy - h // 2, iy - h // 2 + h
+            x0, x1 = ix - w // 2, ix - w // 2 + w
+            sy0, sx0 = max(0, -y0), max(0, -x0)
+            dy0, dy1 = max(0, y0), min(crop_hw[0], y1)
+            dx0, dx1 = max(0, x0), min(crop_hw[1], x1)
+            if dy1 > dy0 and dx1 > dx0:
+                img[dy0:dy1, dx0:dx1] = tex[sy0:sy0 + dy1 - dy0,
+                                            sx0:sx0 + dx1 - dx0]
+            return img
+
+    class LocalSearchTracker:
+        """Finds the patch only within 54 px of its last centre."""
+
+        def init(self, crop, box):
+            x, y, w, h = (float(v) for v in box)
+            self._box = (w, h)
+            self._centre = (x + w / 2, y + h / 2)
+
+        def update(self, crop):
+            ys, xs = np.nonzero(np.asarray(crop) > 20)
+            if xs.size == 0:
+                return False, (0, 0, 10, 10)
+            cx, cy = float(xs.mean()), float(ys.mean())
+            if np.hypot(cx - self._centre[0],
+                        cy - self._centre[1]) > 54.0:
+                return False, (0, 0, 10, 10)
+            w, h = self._box
+            self._centre = (cx, cy)
+            return True, (cx - w / 2, cy - h / 2, w, h)
+
+    seed = TrackSeed(t=0.0, world_yaw_deg=subj_yaw(0.0),
+                     world_pitch_deg=SEED_PITCH, size_deg=PATCH_DEG)
+    times = [round(0.5 * k, 10) for k in range(7)]
+    res = track_subject(WhipProvider(), seed, t_s, q_w, times,
+                        tracker_factory=LocalSearchTracker,
+                        rival_match_min=None)
+    assert res.stats.n_lost == 0, (
+        f"whip lost lock at {[s.t for s in res.samples if s.lost][:3]}")
+    errs = []
+    for s in res.samples:
+        gt = yaw_pitch_to_dir(subj_yaw(s.t), SEED_PITCH)
+        got = yaw_pitch_to_dir(s.yaw_deg, s.pitch_deg)
+        errs.append(float(np.degrees(np.arccos(np.clip(gt @ got, -1, 1)))))
+    assert max(errs) < 2.0, f"whip max error {max(errs):.3f} deg"
+
+
 # ---------------------------------------------------------- real footage (b)
 REAL_LRV = os.environ.get("STEADYCUT_T2_REAL_LRV", "")
 REAL_INSV = os.environ.get("STEADYCUT_T2_REAL_INSV", "")
@@ -1548,15 +1683,18 @@ def test_real_lrv_segment_vs_t0_labels(nano_weights, tmp_path):
     # does (measure_sync on this window; -lag when |r| clears the
     # estimator threshold, else 0) and build attitudes with it for
     # BOTH the label conversion and the tracker -- no fitted constant.
-    # The measured offset for this file is +10 ms (lag -10, r -0.584);
-    # every estimator variant (pitch, yaw, differenced, high-passed)
-    # peaks at lag -10.
+    # The measured offset for this file is build-dependent: +10 ms
+    # under the repo venv OpenCV (lag -10, r -0.595) and +20 ms
+    # under the system OpenCV build (lag -20, r -0.425); far_track
+    # is seeded, so the difference is the build, not RNG state.
     # At that offset the gate holds lock (max centre step 5.2 deg,
     # min patch NCC +0.114) because body_attitudes applies the
     # AxisMap signs: without them the integrated attitude is the
     # inverse path, whose crop-prediction error through the ego whip
     # (~2x ego rotation per 100 ms sample) slides the box off the subject
-    # until patch NCC collapses (-0.237 at the loss, t=43.38 s).
+    # until patch NCC collapses (-0.237 at the loss, t=43.38 s). Every
+    # estimator variant (pitch, yaw, differenced, high-passed) peaks
+    # at the same lag.
     from steadycut.core.pipeline import ClipSpec, measure_sync
     seg_start = seg[0]["frame"] / fps
     seg_dur = (seg[-1]["frame"] - seg[0]["frame"]) / fps
@@ -1573,7 +1711,7 @@ def test_real_lrv_segment_vs_t0_labels(nano_weights, tmp_path):
     t_seed = seed_lab["frame"] / fps
     m_b2c = body_to_crop_for_profile(profile)
     d_body = lens_pixel_body_dir(seed_lab["href"][0], seed_lab["href"][1],
-                                 circle, half_fov, m_b2c)
+                                 circle, half_fov, body_to_crop=m_b2c)
     d_world = body_dir_to_world_dir(
         d_body, sample_attitude(t_s, q_w, t_seed))
     from steadycut.framing.subject_coords import dir_to_yaw_pitch
@@ -1601,7 +1739,7 @@ def test_real_lrv_segment_vs_t0_labels(nano_weights, tmp_path):
         if abs(s.t - t_lab) > 1.5 / fps:
             continue
         d_lab_b = lens_pixel_body_dir(lab["href"][0], lab["href"][1],
-                                      circle, half_fov, m_b2c)
+                                      circle, half_fov, body_to_crop=m_b2c)
         d_lab_w = body_dir_to_world_dir(
             d_lab_b, sample_attitude(t_s, q_w, t_lab))
         d_trk = yaw_pitch_to_dir(s.yaw_deg, s.pitch_deg)

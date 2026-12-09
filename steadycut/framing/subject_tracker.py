@@ -48,6 +48,7 @@ media prefix before the seed (see `TrackStats` for the split).
 """
 from __future__ import annotations
 
+import bisect
 import dataclasses
 import json
 import math
@@ -389,13 +390,18 @@ def body_to_crop_for_profile(profile):
     return np.eye(3)
 
 
-def lens_pixel_body_dir(px, py, circle, half_fov_deg, body_to_crop=None):
+def lens_pixel_body_dir(px, py, circle, half_fov_deg, *, body_to_crop):
     """Left-lens pixel -> BODY direction (seed from an LRV pixel).
 
     `circle` is the left lens circle `(cx, cy, r)` in left-half pixel
     coordinates; the equidistant inverse gives the provider-frame
     direction (right = +x, up = +y, axis = +z), which `body_to_crop`
-    (see `body_to_crop_for_profile`) maps back to BODY.
+    (see `body_to_crop_for_profile`) maps back to BODY. Required
+    keyword with no default: identity must be passed explicitly for
+    front-first synthetics -- an identity default here is the
+    seed-side twin of the `DualFisheyeVideoCrops` default removed
+    for the same reason (a rear-first caller that forgets the
+    conversion silently seeds the antipode).
     """
     cx, cy, r = circle
     ox, oy = float(px) - float(cx), float(py) - float(cy)
@@ -403,8 +409,6 @@ def lens_pixel_body_dir(px, py, circle, half_fov_deg, body_to_crop=None):
     inc = rho / float(r) * math.radians(float(half_fov_deg))
     s = math.sin(inc) / rho
     d = np.array([ox * s, -oy * s, math.cos(inc)])
-    if body_to_crop is None:
-        return d
     return np.asarray(body_to_crop, float).T @ d
 
 
@@ -630,9 +634,11 @@ def track_subject(provider, seed, t_stamps, q_w, sample_times, *,
 
     Prediction is the last accepted WORLD direction (recentre on the
     last measurement), plus a rate-gated velocity term: a rate
-    measured over a >=0.4 s accepted baseline extrapolates the crop
-    centre only when it clears 8 deg/s and the ego rate clears
-    100 deg/s (a whip), clamped to +-5 deg per step.
+    measured over a >=0.4 s accepted baseline (0.5 s lookback; a
+    smoothing choice, not a gated invariant -- a 0.05/0.1 s
+    baseline variant passes the same synthetic gates) extrapolates
+    the crop centre only when it clears 8 deg/s and the ego rate
+    clears 100 deg/s (a whip), clamped to +-5 deg per step.
     Per-sample velocity was rejected (jitter feeds back into the
     crop centre during ego-motion spikes, and ungated extrapolation
     delays occlusion detection and crosses merges -- see the
@@ -766,6 +772,7 @@ def track_subject(provider, seed, t_stamps, q_w, sample_times, *,
     template = _seed_template(seed_crop, box)
 
     accepted = [(seed.t, float(seed.world_yaw_deg), float(seed.world_pitch_deg))]
+    accepted_times = [float(seed.t)]
     samples = [TrackSample(t=float(seed.t), yaw_deg=float(seed.world_yaw_deg),
                            pitch_deg=float(seed.world_pitch_deg), conf=1.0,
                            lost=False)]
@@ -783,12 +790,16 @@ def track_subject(provider, seed, t_stamps, q_w, sample_times, *,
         # not jitter) AND the ego rate at the last accepted sample
         # clears 100 deg/s (a whip, where offset error turns subject
         # motion into a lost lock), clamped to +-5 deg per step.
-        t0, y0, p0 = accepted[0]
-        for a in accepted:
-            if a[0] <= _t - 0.5:
-                t0, y0, p0 = a
-            else:
-                break
+        # The 0.5 s lookback is a smoothing choice, not a gated
+        # invariant: a 0.05/0.1 s baseline variant passes the same
+        # gates on smooth synthetic motion (measured), so no
+        # short-baseline failure is claimed for it -- jitter
+        # robustness on real footage is the reason for the longer
+        # baseline, and the falsifiers that matter are the
+        # no-velocity whip gate and the ungated occlusion/crossing
+        # gates in the tests.
+        i = bisect.bisect_right(accepted_times, _t - 0.5) - 1
+        t0, y0, p0 = accepted[i] if i >= 0 else accepted[0]
         dt_base = _t - t0
         if dt_base >= 0.4 and t > _t:
             vy = float(np.clip((y - y0) / dt_base, -30.0, 30.0))
@@ -870,6 +881,7 @@ def track_subject(provider, seed, t_stamps, q_w, sample_times, *,
             wy, wp = dir_to_yaw_pitch(world_dir)
             wy = _unwrap_near(float(wy), accepted[-1][1])
             accepted.append((t, wy, float(wp)))
+            accepted_times.append(float(t))
             last_sig = sig
             samples.append(TrackSample(t=t, yaw_deg=wy,
                                        pitch_deg=float(wp), conf=conf,
