@@ -1,0 +1,752 @@
+"""Stride subject tracker + track format v1.
+
+The hermetic tests cross layers -- synthetic sphere media ->
+sequentially decoded crops -> TrackerNano track -> v1 file ->
+absolute-aim consumption -> rendered clip pixels, with the subject
+judged near the delivered centre. The occlusion falsifier and the
+LRV seam-crossing case are separate synthetic scenes. Real footage
+is env-gated skip-with-reason (never a CI hard dependency).
+
+Ground truth for the sphere scenes is analytic (own RotY + world
+subject path), while tracking goes through subject_coords IMU
+integration at the render sync offset, so a wrong axis/sign in the
+module cannot cancel against itself.
+
+Gate numbers quoted in the commit history for this file were
+measured in the repo venv with opencv-python-headless 5.1.0.95
+(cv2 5.1.0); TrackerNano behaviour is OpenCV-version sensitive, so
+re-measure before quoting them against another version.
+"""
+import json
+import os
+import subprocess
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pytest
+
+from steadycut.ingest.telemetry import Telemetry
+
+PAN_DPS = 10.0
+SHAKE_DEG = 3.0
+SHAKE_HZ = 3.0
+OFFSET_MS = 50.0
+FPS = 30
+DUR = 3.0
+NFRAMES = 90
+SEED_PITCH = 5.0
+PATCH_DEG = 12.0
+OCC = (1.2, 2.7)          # occluder window (media s): 1.5 s > 1 s falsifier
+REPO = Path(__file__).resolve().parents[3]
+
+
+def _theta(t):
+    rel = (t - OFFSET_MS / 1000.0) + 0.5
+    return PAN_DPS * rel + SHAKE_DEG * np.sin(2 * np.pi * SHAKE_HZ * rel)
+
+
+def _rot_y(deg):
+    c, s = np.cos(np.radians(deg)), np.sin(np.radians(deg))
+    return np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]])
+
+
+def _subject_world_yaw(t):
+    return 20.0 + 3.0 * t
+
+
+def _gt_body_dir(t):
+    from steadycut.framing.subject_coords import yaw_pitch_to_dir
+    return _rot_y(-_theta(t)) @ yaw_pitch_to_dir(_subject_world_yaw(t),
+                                                 SEED_PITCH)
+
+
+def _telemetry():
+    hz = 1000.0
+    t = -0.5 + np.arange(int((DUR + 1.0) * hz)) / hz
+    gyro = np.zeros((len(t), 3))
+    # Raw yaw column: sign applied (AXIS yaw=(1,-1)); body_attitudes
+    # applies the sign back, so the integrated attitude is the analytic
+    # pan+shake _theta the scene is generated from.
+    from steadycut.testing.synthetic_profile import AXIS
+    gyro[:, 1] = AXIS.yaw[1] * (
+        PAN_DPS + SHAKE_DEG * 2 * np.pi * SHAKE_HZ * np.cos(
+            2 * np.pi * SHAKE_HZ * (t + 0.5)))
+    accel = np.column_stack([np.zeros(len(t)),
+                             np.full(len(t), 9.81), np.zeros(len(t))])
+    return Telemetry(time_s=t, gyro=gyro, accel=accel, model="synthetic")
+
+
+def _texture():
+    rng = np.random.default_rng(7)
+    small = rng.integers(40, 256, (14, 14)).astype(np.uint8)
+    tex = cv2.resize(small, (68, 68), interpolation=cv2.INTER_CUBIC)
+    return cv2.GaussianBlur(tex, (3, 3), 0)
+
+
+def _sphere_frame(t, tex, occluded=False):
+    cols, rows = 2048, 1024
+    img = np.zeros((rows, cols), np.uint8)
+    d = _gt_body_dir(t)
+    lon = np.degrees(np.arctan2(d[0], d[2]))
+    lat = np.degrees(np.arcsin(d[1]))
+    pw = int(PATCH_DEG / 360.0 * cols)
+    ph = int(PATCH_DEG / 180.0 * rows)
+    cx = int((lon + 180.0) / 360.0 * cols) % cols
+    cy = int((90.0 - lat) / 180.0 * rows)
+    if occluded:
+        ow, oh = pw * 3, ph * 3
+        yy, xx = np.mgrid[0:oh, 0:ow]
+        occ = (((xx // 8) % 2) * 80 + 40).astype(np.uint8)
+        patch = cv2.GaussianBlur(occ, (3, 3), 0)
+    else:
+        patch = cv2.resize(tex, (pw, ph))
+    y0, y1 = cy - patch.shape[0] // 2, cy - patch.shape[0] // 2 + patch.shape[0]
+    x0, x1 = cx - patch.shape[1] // 2, cx - patch.shape[1] // 2 + patch.shape[1]
+    img[y0:y1, x0:x1] = patch
+    return img
+
+
+def _write_video(path, frames, cols, rows):
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "gray",
+         "-s", f"{cols}x{rows}", "-r", str(FPS), "-i", "-",
+         "-c:v", "libx264", "-crf", "0", "-pix_fmt", "yuv420p", str(path)],
+        input=np.stack(frames).tobytes(), check=True)
+
+
+@pytest.fixture(scope="module")
+def nano_weights():
+    from steadycut import models
+    try:
+        return models.ensure("nanotrack")
+    except Exception as exc:            # offline CI without the cache
+        pytest.skip(f"nanotrack weights unavailable: {exc}")
+
+
+@pytest.fixture(scope="module")
+def sphere_scene(tmp_path_factory):
+    """(sphere.mp4, telemetry, texture) for the clean + occluded scenes."""
+    tmp = tmp_path_factory.mktemp("t2sphere")
+    tex = _texture()
+    src = tmp / "sphere.mp4"
+    _write_video(src, [_sphere_frame(k / FPS, tex)
+                       for k in range(NFRAMES + 2)], 2048, 1024)
+    occ_src = tmp / "sphere_occ.mp4"
+    _write_video(occ_src,
+                 [_sphere_frame(k / FPS, tex,
+                                occluded=OCC[0] <= k / FPS < OCC[1])
+                  for k in range(NFRAMES + 2)], 2048, 1024)
+    return src, occ_src, _telemetry(), tex
+
+
+def _attitudes(imu):
+    from steadycut.framing.subject_coords import body_attitudes
+    from steadycut.testing.synthetic_profile import AXIS
+    return body_attitudes(imu.time_s, imu.gyro, AXIS,
+                          sync_offset_ms=OFFSET_MS)
+
+
+def _gt_errors(samples):
+    """Angular error (deg) of accepted samples vs the GT world path."""
+    from steadycut.framing.subject_coords import yaw_pitch_to_dir
+    errs = []
+    for s in samples:
+        if s.lost:
+            continue
+        gt = yaw_pitch_to_dir(_subject_world_yaw(s.t), SEED_PITCH)
+        got = yaw_pitch_to_dir(s.yaw_deg, s.pitch_deg)
+        errs.append(float(np.degrees(np.arccos(np.clip(gt @ got, -1, 1)))))
+    return np.asarray(errs)
+
+
+def _track_sphere(src, imu):
+    from steadycut.framing.subject_tracker import (
+        EquirectVideoCrops, TrackSeed, stride_sample_times, track_subject)
+    t_s, q_w = _attitudes(imu)
+    seed = TrackSeed(t=0.0, world_yaw_deg=_subject_world_yaw(0.0),
+                     world_pitch_deg=SEED_PITCH, size_deg=PATCH_DEG)
+    with EquirectVideoCrops(src) as provider:
+        times = stride_sample_times(0.0, DUR, FPS, hz=10.0)
+        return track_subject(provider, seed, t_s, q_w, times)
+
+
+# ------------------------------------------------------------------ units
+def test_track_format_roundtrip_and_validation(tmp_path):
+    from steadycut.framing.subject_tracker import (
+        TrackSample, load_track, write_track)
+    samples = [TrackSample(0.0, 10.0, 5.0, 1.0, False),
+               TrackSample(0.1, 10.4, 5.1, 0.0, True)]
+    p = write_track(tmp_path / "t.json", samples)
+    assert load_track(p) == samples
+    for mutate in (
+            lambda d: d[0].pop("conf"),
+            lambda d: d[0].update(extra=1),
+            lambda d: d[0].update(conf=1.5),
+            lambda d: d[0].update(lost=0),
+            lambda d: d[1].update(t=0.0),
+            lambda d: d[0].update(yaw="x")):
+        m = json.loads(p.read_text())
+        mutate(m)
+        badp = tmp_path / "bad.json"
+        badp.write_text(json.dumps(m))
+        with pytest.raises(ValueError):
+            load_track(badp)
+
+
+def test_track_to_aim_drops_lost_unwraps_and_spans():
+    from steadycut.framing.subject_tracker import (
+        TrackSample, lost_spans, track_to_aim_anchors)
+    s = [TrackSample(0.0, 170.0, 0.0, 1.0, False),
+         TrackSample(0.1, 175.0, 0.0, 0.0, True),
+         TrackSample(0.2, -175.0, 2.0, 0.9, False),
+         TrackSample(0.3, -170.0, 2.0, 0.0, True),
+         TrackSample(0.4, -165.0, 2.0, 0.0, True)]
+    anchors = track_to_aim_anchors(s)
+    # Clip-relative shift: media-time samples minus the clip start.
+    shifted = track_to_aim_anchors(
+        [TrackSample(t=10.0, yaw_deg=5.0, pitch_deg=1.0, conf=0.9,
+                     lost=False)], start=10.0)
+    assert shifted == [(0.0, 5.0, 1.0)]
+    assert anchors == [(0.0, 170.0, 0.0), (0.2, 185.0, 2.0)]
+    assert lost_spans(s) == [(0.1, 0.1), (0.3, 0.4)]
+    assert track_to_aim_anchors(s[1:2]) == []
+
+
+def test_seed_box_geometry():
+    from steadycut.framing.subject_tracker import seed_box_in_crop
+    x, y, w, h = seed_box_in_crop(12.0, (256, 256), 60.0)
+    fpx = 128.0 / np.tan(np.radians(30.0))
+    assert w == pytest.approx(2 * fpx * np.tan(np.radians(6.0)), abs=1)
+    assert (x, y) == ((256 - w) // 2, (256 - h) // 2)
+    assert seed_box_in_crop(170.0, (256, 256), 60.0)[2] == 252   # clamped
+
+
+def test_cli_flag_and_envelope_key_together():
+    from steadycut.job import ENVELOPE_KEYS
+    from steadycut.steadycut import build_parser
+    ns = build_parser().parse_args(["x.insv"])
+    assert ns.subject_track is None
+    assert "subject_track" in ENVELOPE_KEYS
+    ns2 = build_parser().parse_args(["x.insv", "--subject-track", "t.json"])
+    assert ns2.subject_track == "t.json"
+
+
+def test_apply_subject_track_identity_and_all_lost(tmp_path):
+    """V1 -> aim on identity attitudes: accepted anchors land exact,
+    lost samples carry no anchor (the aim lerps across the gap), and
+    an all-lost track passes through with spans still reported."""
+    from steadycut.framing.subject_tracker import TrackSample, write_track
+    from steadycut.render.reframe import ControlPoint
+    from steadycut.testing.synthetic_profile import AXIS
+    from steadycut.steadycut import apply_subject_track
+    # Zero gyro + constant up accel: WORLD == BODY at every sample, so
+    # the composed slots read the anchors back exactly.
+    tt = np.arange(5000) / 1000.0
+    imu = Telemetry(time_s=tt, gyro=np.zeros((len(tt), 3)),
+                    accel=np.column_stack([np.zeros(len(tt)),
+                                           np.full(len(tt), 9.81),
+                                           np.zeros(len(tt))]),
+                    model="synthetic")
+    pts = [ControlPoint(t=float(t), yaw=999.0, pitch=35.0, roll=3.0)
+           for t in range(5)]
+    track = tmp_path / "subj.json"
+    write_track(track, [TrackSample(1.0, 170.0, 10.0, 1.0, False),
+                        TrackSample(2.0, 180.0, 15.0, 0.0, True),
+                        TrackSample(3.0, -170.0, 20.0, 0.9, False)])
+    out, n, cov, covered, spans = apply_subject_track(
+        pts, track, imu, AXIS, 0.0)
+    assert n == 2 and cov == (1.0, 3.0) and covered == [1, 2, 3]
+    assert spans == [(2.0, 2.0)]
+    assert out[0] is pts[0] and out[4] is pts[4]
+    # Seam: t=2 is the lost sample; the aim lerps 170 -> 190 (the
+    # unwrapped -170) across it, halfway at exactly 180.
+    assert out[1].yaw == pytest.approx(170.0) and out[1].pitch == pytest.approx(10.0)
+    assert out[2].yaw == pytest.approx(180.0) and out[2].pitch == pytest.approx(15.0)
+    assert out[3].yaw == pytest.approx(190.0) and out[3].pitch == pytest.approx(20.0)
+    write_track(track, [TrackSample(1.0, 0.0, 0.0, 0.0, True)])
+    out2, n2, cov2, covered2, spans2 = apply_subject_track(
+        pts, track, imu, AXIS, 0.0)
+    assert (n2, cov2, covered2) == (0, None, [])
+    assert spans2 == [(1.0, 1.0)]
+    assert all(o.yaw == p.yaw for o, p in zip(out2, pts))
+
+
+def test_step_gate_is_live_at_crop_corner():
+    """The centre-step bound is a live corner-sanity gate: a box
+    centre near the crop corner (max offset 39.23 deg for a 60 deg
+    crop) beyond the 35 deg default is lost, while a centre well
+    inside the bound is accepted. Flat patches keep the appearance
+    bound out of this test (constant patch NCC is 0 by convention).
+    """
+    from steadycut.framing.subject_tracker import (
+        TrackSeed, track_subject)
+    t_s = np.arange(0, 200) / 100.0
+    q_w = np.tile(np.array([1.0, 0.0, 0.0, 0.0]), (len(t_s), 1))
+
+    class _FlatProvider:
+        def crop(self, t, yaw_body, pitch_body, crop_hw=(256, 256), fov=60.0):
+            return np.full((256, 256, 3), 128, np.uint8)
+
+    seed = TrackSeed(t=0.0, world_yaw_deg=10.0, world_pitch_deg=0.0,
+                     size_deg=6.0)
+    corner = track_subject(
+        _FlatProvider(), seed, t_s, q_w, [0.0, 0.1],
+        tracker_factory=lambda: _FakeTracker([(0, 0, 20, 20)]))
+    assert corner.samples[1].lost
+    assert corner.samples[1].yaw_deg == 10.0       # hold-last seed
+    inside = track_subject(
+        _FlatProvider(), seed, t_s, q_w, [0.0, 0.1],
+        tracker_factory=lambda: _FakeTracker([(40, 40, 20, 20)]))
+    assert not inside.samples[1].lost
+
+
+class _FakeTracker:
+    """Deterministic tracker: returns scripted boxes, score 0.9."""
+
+    def __init__(self, boxes):
+        self._boxes = list(boxes)
+        self.init_box = None
+
+    def init(self, crop, box):
+        self.init_box = box
+
+    def update(self, crop):
+        return True, self._boxes.pop(0)
+
+    def getTrackingScore(self):
+        return 0.9
+
+
+class _RecordingProvider:
+    """Smooth-gradient crops (every patch correlates); records centres."""
+
+    def __init__(self):
+        yy, xx = np.mgrid[0:256, 0:256]
+        wave = 128 + 50 * np.sin(xx / 31.0) + 50 * np.cos(yy / 27.0)
+        self.img = cv2.cvtColor(wave.astype(np.uint8), cv2.COLOR_GRAY2BGR)
+        self.centres = []
+
+    def crop(self, t, yaw_body, pitch_body, crop_hw=(256, 256), fov=60.0):
+        self.centres.append((t, yaw_body, pitch_body))
+        return self.img.copy()
+
+
+def test_crop_frame_invariant_box_uses_saved_centre():
+    """Crop-frame invariant in product code: the box from sample N converts
+    against the crop centre rendered for sample N, saved before the
+    update -- not against the updated prediction."""
+    from steadycut.framing.subject_coords import rectilinear_pixel_ray
+    from steadycut.framing.subject_tracker import (
+        TrackSeed, seed_box_in_crop, track_subject)
+    t_s = np.arange(0, 200) / 100.0
+    q_w = np.tile(np.array([1.0, 0.0, 0.0, 0.0]), (len(t_s), 1))
+    provider = _RecordingProvider()
+    bw = seed_box_in_crop(6.0, (256, 256), 60.0)[2]
+    off_box = (128 - bw // 2 + 25, 128 - bw // 2, bw, bw)   # centre +25px (~6.4 deg, inside the step gate)
+    centre_box = (128 - bw // 2, 128 - bw // 2, bw, bw)
+    fake = _FakeTracker([off_box, centre_box])
+    seed = TrackSeed(t=0.0, world_yaw_deg=0.0, world_pitch_deg=0.0,
+                     size_deg=6.0)
+    res = track_subject(provider, seed, t_s, q_w, [0.0, 0.1, 0.2],
+                        tracker_factory=lambda: fake)
+    s1 = res.samples[1]
+    # Expected: box centre rayed in the crop centred at BODY (0, 0).
+    ray = rectilinear_pixel_ray(off_box[0] + off_box[2] / 2, off_box[1] + off_box[3] / 2,
+                                256, 256, 60.0, 0.0, 0.0)
+    expected_yaw = float(np.degrees(np.arctan2(ray[0], ray[2])))
+    assert s1.yaw_deg == pytest.approx(expected_yaw, abs=1e-9)
+    assert not s1.lost
+    # The wrong-frame conversion (against the new prediction == the
+    # measured direction itself) would read ~0 offset from s1; the
+    # recorded crop centres show sample 2 centred on s1, which is
+    # where centre_box then lands.
+    assert provider.centres[1][1:] == pytest.approx((0.0, 0.0), abs=1e-9)
+    # sample 2's centre is the last accepted direction s1 (identity
+    # attitudes: BODY == WORLD, no velocity term by design)
+    assert provider.centres[2][1] == pytest.approx(s1.yaw_deg, abs=1e-9)
+
+
+def test_lost_stays_lost_and_holds_last():
+    from steadycut.framing.subject_tracker import (
+        TrackSeed, track_subject)
+    t_s = np.arange(0, 200) / 100.0
+    q_w = np.tile(np.array([1.0, 0.0, 0.0, 0.0]), (len(t_s), 1))
+
+    class FailAtSecond(_FakeTracker):
+        def __init__(self):
+            super().__init__([])
+            self.calls = 0
+
+        def update(self, crop):
+            self.calls += 1
+            if self.calls == 2:
+                return False, (0, 0, 10, 10)
+            return True, (128 - 23, 128 - 23, 46, 46)
+
+    seed = TrackSeed(t=0.0, world_yaw_deg=10.0, world_pitch_deg=0.0,
+                     size_deg=6.0)
+    res = track_subject(_RecordingProvider(), seed, t_s, q_w,
+                        [0.0, 0.1, 0.2, 0.3],
+                        tracker_factory=FailAtSecond)
+    s = res.samples
+    assert not s[1].lost and s[2].lost and s[3].lost
+    assert s[2].yaw_deg == s[1].yaw_deg and s[3].yaw_deg == s[1].yaw_deg
+    assert res.stats.n_lost == 2
+    from steadycut.framing.subject_tracker import track_to_aim_anchors
+    assert [a[0] for a in track_to_aim_anchors(s)] == [0.0, 0.1]
+
+
+# ------------------------------------------------------------- stack: clean
+def _base_pts(sphere_scene):
+    from steadycut.core.pipeline import build_gyro_path
+    from steadycut.ingest import telemetry as tele_mod
+    from steadycut.testing.synthetic_profile import make_spec
+    src, _occ, imu, _tex = sphere_scene
+    orig = tele_mod.read_telemetry
+    tele_mod.read_telemetry = lambda path, profile=None: imu
+    try:
+        base = build_gyro_path(make_spec(src, DUR),
+                               stamp_offset_ms=OFFSET_MS)
+    finally:
+        tele_mod.read_telemetry = orig
+    return base
+
+
+def _rendered(tmp, src, pts, name):
+    from steadycut.render.reframe import render
+    out = tmp / name
+    render(src, out, pts, size=(960, 720), input_projection="equirect",
+           input_fov=360.0, dual_stream=False, start=0.0,
+           duration=DUR, preset="ultrafast")
+    return out
+
+
+def _judge_centre(rendered_path, tex):
+    """Angular offset of the subject patch from the output centre.
+
+    Judges every 5th frame. The match bar (0.45) sits below the
+    rendered template correlation measured on this scene (~0.49-0.51
+    in every judged frame, aimed and no-aim alike -- the render
+    itself caps the correlation), so the bar cannot coin-flip frames
+    in or out; the error bounds asserted on the matched frames are
+    unchanged. Frame count (>= 10 matched) is asserted by callers.
+    """
+    from steadycut.testing import synthetic_scene as scn
+    tmpl = cv2.resize(tex, (58, 58))
+    errs = []
+    for k in range(5, NFRAMES, 5):
+        frame = scn.read_frame(rendered_path, k)
+        gray = frame if frame.ndim == 2 else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        res = cv2.matchTemplate(gray, tmpl, cv2.TM_CCOEFF_NORMED)
+        _minv, maxv, _minl, maxl = cv2.minMaxLoc(res)
+        if maxv < 0.45:
+            continue
+        px = maxl[0] + 29.0
+        py = maxl[1] + 29.0
+        ray = np.array([(px - 480.0) / (480.0 / np.tan(np.radians(60.0))),
+                        -(py - 360.0) / (360.0 / np.tan(np.radians(45.0))),
+                        1.0])
+        ray /= np.linalg.norm(ray)
+        errs.append(float(np.degrees(np.arccos(np.clip(ray[2], -1, 1)))))
+    return np.asarray(errs)
+
+
+@pytest.fixture(scope="module")
+def clean_stack(sphere_scene, nano_weights, tmp_path_factory):
+    src, _occ, imu, tex = sphere_scene
+    tmp = tmp_path_factory.mktemp("t2stack")
+    res = _track_sphere(src, imu)
+    from steadycut.framing.subject_tracker import write_track
+    from steadycut.steadycut import apply_subject_track
+    from steadycut.testing.synthetic_profile import AXIS
+    track_path = write_track(tmp / "track.json", res.samples)
+    base = _base_pts(sphere_scene)
+    pts_aimed, n, cov, _covered, spans = apply_subject_track(
+        base, track_path, imu, AXIS, OFFSET_MS)
+    assert n > 20 and spans == []
+    rendered = _rendered(tmp, src, pts_aimed, "aimed.mp4")
+    rendered_noaim = _rendered(tmp, src, base, "noaim.mp4")
+    return res, rendered, rendered_noaim, tex
+
+
+def test_stack_tracker_recovers_world_path(clean_stack):
+    res, _r, _rn, _tex = clean_stack
+    errs = _gt_errors(res.samples)
+    print(f"\nstack track: median err {np.median(errs):.3f} deg "
+          f"max {errs.max():.3f} n={len(errs)}; "
+          f"ms/sample med {res.stats.sample_ms_median:.1f} "
+          f"p90 {res.stats.sample_ms_p90:.1f}; wall "
+          f"{res.stats.wall_s:.2f}s / span {res.stats.span_s:.2f}s "
+          f"= {res.stats.wall_ratio:.3f}x "
+          f"(span-only {res.stats.span_wall_ratio:.3f}x, seed "
+          f"{res.stats.seed_ms:.0f} ms incl prefix "
+          f"{res.stats.prefix_s:.2f}s media / "
+          f"{res.stats.seed_prefix_ms:.0f} ms)")
+    assert res.stats.n_lost == 0
+    assert np.median(errs) < 2.0 and errs.max() < 5.0
+
+
+def test_stack_subject_lands_near_aim_in_rendered_pixels(clean_stack):
+    _res, rendered, rendered_noaim, tex = clean_stack
+    centre = _judge_centre(rendered, tex)
+    print(f"\nrendered centre errs deg: {np.round(centre, 3)}")
+    assert len(centre) >= 10
+    assert np.median(centre) < 1.0 and centre.max() < 2.0
+    # Aim-visible falsifier: the same render without the subject
+    # track must miss the centre by a wide margin.
+    noaim = _judge_centre(rendered_noaim, tex)
+    print(f"no-aim centre errs deg: {np.round(noaim, 3)}")
+    assert len(noaim) >= 10 and np.median(noaim) > 2.0
+
+
+# ------------------------------------------------------- falsifier: occlusion
+def test_occlusion_reports_lost_no_wander(sphere_scene, nano_weights):
+    src, occ_src, imu, _tex = sphere_scene
+    res = _track_sphere(occ_src, imu)
+    s = res.samples
+    errs = _gt_errors([x for x in s if x.t < OCC[0]])
+    assert len(errs) and np.median(errs) < 2.0
+    first_lost = next(x.t for x in s if x.lost)
+    print(f"\nocclusion: first lost at t={first_lost:.2f} "
+          f"(occluder from {OCC[0]}), n_lost={res.stats.n_lost}; "
+          f"ms/sample med {res.stats.sample_ms_median:.1f}")
+    # Lost within one stride of full occlusion, and stays lost for
+    # the whole >1 s occlusion (never wandered onto the occluder).
+    assert first_lost <= OCC[0] + 0.15
+    assert all(x.lost for x in s if OCC[0] + 0.3 <= x.t < OCC[1])
+    assert res.stats.n_lost >= 10
+    # Hold-last: lost samples keep the last accepted direction
+    # exactly, they do not drift toward the occluder centre.
+    last_acc = [x for x in s if not x.lost][-1]
+    assert all(x.yaw_deg == last_acc.yaw_deg and x.pitch_deg == last_acc.pitch_deg
+               for x in s if x.lost)
+    # No identity switch after the occlusion: nothing accepted again.
+    assert all(x.lost for x in s if x.t > first_lost)
+
+
+# --------------------------------------------------------- falsifier: seam
+def _dual_frame(t, sphere_tex):
+    """Dual-fisheye frame from the sphere convention (test-local maps).
+
+    Independent of the provider: each lens pixel inverts equidistant
+    about its circle (front: dir=(ox, -oy, +) normalised by inc;
+    back: (-ox, -oy, -)), then samples the sphere scene at that BODY
+    direction (camera static in this scene, BODY == WORLD).
+    """
+    from steadycut.framing.subject_coords import yaw_pitch_to_dir
+    cols, rows = 2048, 1024
+    # Lit background (32, not black): fit_lens_circle finds the rim as
+    # the first dark pixel from inside, as on real LRV content.
+    sphere = np.full((rows, cols), 32, np.uint8)
+    yaw = 70.0 + 40.0 * (t / DUR)
+    d = yaw_pitch_to_dir(yaw, 0.0)
+    lon = np.degrees(np.arctan2(d[0], d[2]))
+    cx = int((lon + 180.0) / 360.0 * cols) % cols
+    cy = rows // 2
+    pw, ph = 68, 68
+    patch = cv2.resize(sphere_tex, (pw, ph))
+    sphere[cy - ph // 2:cy + ph // 2, cx - pw // 2:cx + pw // 2] = patch
+
+    half = 832
+    C, R = half // 2, half // 2 - 16
+    ys, xs = np.mgrid[0:half, 0:half].astype(float)
+    ox, oy = xs - C, ys - C
+    rho = np.hypot(ox, oy)
+    frames = []
+    # Fixture geometry matches the provider's lens defaults
+    # (LRV_HALF_FOV_DEG): the generator inverts equidistant about
+    # each lens circle with that lens's half-FOV, so generator and
+    # provider agree by construction rather than by per-test tuning.
+    from steadycut.framing.subject_tracker import LRV_HALF_FOV_DEG
+    for back in (False, True):
+        inc = rho / R * np.radians(LRV_HALF_FOV_DEG[back])
+        s = np.where(rho > 1e-9, np.sin(inc) / np.maximum(rho, 1e-9), 0.0)
+        dx = (-ox if back else ox) * s
+        dy = -oy * s
+        dz = np.where(back, -np.cos(inc), np.cos(inc))
+        az = np.degrees(np.arctan2(dx, dz))
+        el = np.arcsin(np.clip(dy, -1, 1))
+        # Same sphere-x convention as the patch placement above:
+        # x = (lon + 180) / 360 * cols (sphere layout).
+        mx = (((az + 180.0) % 360.0) / 360.0 * cols).astype(np.float32)
+        my = ((0.5 - el / np.pi) * rows).astype(np.float32)
+        lens = cv2.remap(sphere, mx, my, cv2.INTER_LINEAR,
+                         borderMode=cv2.BORDER_REPLICATE)
+        lens[rho > R] = 0
+        frames.append(lens)
+    return np.hstack(frames)
+
+
+def test_lrv_seam_crossing_keeps_lock(nano_weights, tmp_path):
+    from steadycut.framing.subject_coords import yaw_pitch_to_dir
+    from steadycut.framing.subject_tracker import (
+        DualFisheyeVideoCrops, TrackSeed, stride_sample_times, track_subject)
+    tex = _texture()
+    src = tmp_path / "dual.mp4"
+    _write_video(src, [_dual_frame(k / FPS, tex)
+                       for k in range(NFRAMES + 2)], 1664, 832)
+    hz = 1000.0
+    t_ = np.arange(int((DUR + 1) * hz)) / hz
+    imu = Telemetry(time_s=t_, gyro=np.zeros((len(t_), 3)),
+                    accel=np.column_stack([np.zeros(len(t_)),
+                                           np.full(len(t_), 9.81),
+                                           np.zeros(len(t_))]),
+                    model="synthetic")
+    from steadycut.framing.subject_coords import body_attitudes
+    from steadycut.testing.synthetic_profile import AXIS
+    t_s, q_w = body_attitudes(imu.time_s, imu.gyro, AXIS)
+    seed = TrackSeed(t=0.0, world_yaw_deg=70.0, world_pitch_deg=0.0,
+                     size_deg=PATCH_DEG)
+    with DualFisheyeVideoCrops(src) as provider:
+        times = stride_sample_times(0.0, DUR, FPS, hz=10.0)
+        res = track_subject(provider, seed, t_s, q_w, times)
+    errs, steps = [], []
+    prev = None
+    for s in res.samples:
+        gt = yaw_pitch_to_dir(70.0 + 40.0 * (s.t / DUR), 0.0)
+        got = yaw_pitch_to_dir(s.yaw_deg, s.pitch_deg)
+        errs.append(float(np.degrees(np.arccos(np.clip(gt @ got, -1, 1)))))
+        if prev is not None:
+            steps.append(abs(s.yaw_deg - prev))
+        prev = s.yaw_deg
+    print(f"\nseam: median err {np.median(errs):.3f} deg max "
+          f"{max(errs):.3f}; max yaw step {max(steps):.3f} deg; "
+          f"lost {res.stats.n_lost}")
+    assert res.stats.n_lost == 0
+    assert np.median(errs) < 2.0 and max(errs) < 5.0
+    assert max(steps) < 5.0
+
+
+# ---------------------------------------------------------- real footage (b)
+REAL_LRV = os.environ.get("STEADYCUT_T2_REAL_LRV", "")
+REAL_INSV = os.environ.get("STEADYCUT_T2_REAL_INSV", "")
+REAL_LABELS = os.environ.get(
+    "STEADYCUT_T2_LABELS",
+    str(REPO / "experiments" / "subject_tracking_labels.json"))
+
+
+def _helmet_body_dir(href, circle, half_fov_deg):
+    cx, cy, r = circle
+    ox, oy = href[0] - cx, href[1] - cy
+    rho = max(float(np.hypot(ox, oy)), 1e-9)
+    inc = rho / r * np.radians(half_fov_deg)
+    s = np.sin(inc) / rho
+    return np.array([ox * s, -oy * s, np.cos(inc)])
+
+
+@pytest.mark.skipif(not REAL_LRV,
+                    reason="real LRV segment is env-gated: set "
+                           "STEADYCUT_T2_REAL_LRV (+STEADYCUT_T2_REAL_INSV) "
+                           "for the label drift check")
+def test_real_lrv_segment_vs_t0_labels(nano_weights, tmp_path):
+    from steadycut.framing.subject_coords import (
+        body_attitudes, body_dir_to_world_dir, sample_attitude,
+        yaw_pitch_to_dir)
+    from steadycut.framing.subject_tracker import (
+        DualFisheyeVideoCrops, TrackSeed, track_subject)
+    from steadycut.ingest.cameras.factory import fit_lens_circle
+    from steadycut.ingest.telemetry import read_telemetry
+    from steadycut.ingest.cameras import registry
+    lrv, insv = Path(REAL_LRV), Path(REAL_INSV)
+    if not (lrv.exists() and insv.exists()):
+        pytest.skip(f"real media missing: {lrv} / {insv}")
+    if not Path(REAL_LABELS).exists():
+        pytest.skip(f"labels missing: {REAL_LABELS}")
+    labels = [l for l in json.loads(Path(REAL_LABELS).read_text())
+              if l.get("visible") and l.get("href")]
+    labels = sorted(labels, key=lambda l: l["frame"])
+    # First continuous segment only (bench split at the t=65 gap).
+    seg = [labels[0]]
+    for lab in labels[1:]:
+        if lab["frame"] - seg[-1]["frame"] > 45:
+            break
+        seg.append(lab)
+    ident = registry.identify(str(insv))
+    profile = ident.get("profile")
+    if profile is None or getattr(profile, "axis_map", None) is None:
+        pytest.skip(f"no measured axis map for {insv}: {ident.get('status')}")
+    imu = read_telemetry(str(insv), profile=profile)
+    cap = cv2.VideoCapture(str(lrv))
+    ok, frame0 = cap.read()
+    fps_cap = float(cap.get(cv2.CAP_PROP_FPS))
+    cap.release()
+    if not ok:
+        pytest.skip(f"cannot decode first LRV frame: {lrv}")
+    hw = frame0.shape[1] // 2
+    fit = fit_lens_circle(frame0[:, :hw])
+    circle = (fit["cx"], fit["cy"], fit["r"])
+    half_fov = 91.065                     # makernotes front-lens value
+    fps = fps_cap or 29.97                # label frames are source frames
+    # Producer == render sync: derive the offset exactly as the CLI
+    # does (measure_sync on this window; -lag when |r| clears the
+    # estimator threshold, else 0) and build attitudes with it for
+    # BOTH the label conversion and the tracker -- no fitted constant.
+    # The measured offset for this file is +10 ms (lag -10, r -0.584);
+    # every estimator variant (pitch, yaw, differenced, high-passed)
+    # peaks at lag -10.
+    # At that offset the gate holds lock (max centre step 5.2 deg,
+    # min patch NCC +0.114) because body_attitudes applies the
+    # AxisMap signs: without them the integrated attitude is the
+    # inverse path, whose crop-prediction error through the ego whip
+    # (~2x ego rotation per 100 ms sample) slides the box off the subject
+    # until patch NCC collapses (-0.237 at the loss, t=43.38 s).
+    from steadycut.core.pipeline import ClipSpec, measure_sync
+    seg_start = seg[0]["frame"] / fps
+    seg_dur = (seg[-1]["frame"] - seg[0]["frame"]) / fps
+    sync = measure_sync(ClipSpec(source=str(insv), start=seg_start,
+                                 duration=seg_dur, profile=profile),
+                        workdir=tmp_path / "sync", track_stride=1)
+    sync_offset_ms = (0.0 if abs(sync.r_best) < sync.r_thresh
+                      else -float(sync.lag_ms))
+    print(f"\nreal LRV sync: lag {sync.lag_ms:+.0f} ms r {sync.r_best:+.3f} "
+          f"(thresh {sync.r_thresh:.3f}) -> offset {sync_offset_ms:+.0f} ms")
+    t_s, q_w = body_attitudes(imu.time_s, imu.gyro, profile.axis_map,
+                              sync_offset_ms=sync_offset_ms)
+    seed_lab = seg[0]
+    t_seed = seed_lab["frame"] / fps
+    d_body = _helmet_body_dir(seed_lab["href"], circle, half_fov)
+    d_world = body_dir_to_world_dir(
+        d_body, sample_attitude(t_s, q_w, t_seed))
+    from steadycut.framing.subject_coords import dir_to_yaw_pitch
+    sy, sp = dir_to_yaw_pitch(d_world)
+    f_eq = circle[2] / np.radians(half_fov)
+    side_px = 1.15 * np.sqrt(seed_lab["helmet_area"])
+    size_deg = float(np.degrees(2 * np.arctan((side_px / 2) / f_eq)))
+    seed = TrackSeed(t=t_seed, world_yaw_deg=float(sy),
+                     world_pitch_deg=float(sp), size_deg=size_deg)
+    stride = max(1, int(round(fps / 10.0)))
+    times = [f / fps for f in range(seed_lab["frame"],
+                                    seg[-1]["frame"] + 1, stride)]
+    with DualFisheyeVideoCrops(lrv) as provider:
+        # Provider stamps frame i at i/fps; align its fps to the labels'.
+        provider.fps = fps
+        res = track_subject(provider, seed, t_s, q_w, times)
+    assert res.stats.n_lost == 0, (
+        f"real segment lost lock at "
+        f"{[s.t for s in res.samples if s.lost][:3]}")
+    by_time = [(s.t, s) for s in res.samples]
+    errs = []
+    for lab in seg:
+        t_lab = lab["frame"] / fps
+        _t, s = min(by_time, key=lambda ts: abs(ts[0] - t_lab))
+        if abs(s.t - t_lab) > 1.5 / fps:
+            continue
+        d_lab_b = _helmet_body_dir(lab["href"], circle, half_fov)
+        d_lab_w = body_dir_to_world_dir(
+            d_lab_b, sample_attitude(t_s, q_w, t_lab))
+        d_trk = yaw_pitch_to_dir(s.yaw_deg, s.pitch_deg)
+        errs.append(float(np.degrees(np.arccos(
+            np.clip(float(d_lab_w @ d_trk), -1, 1)))))
+    errs = np.asarray(errs)
+    print(f"\nreal LRV: n={len(errs)} median {np.median(errs):.3f} deg "
+          f"max {errs.max():.3f}; ms/sample med "
+          f"{res.stats.sample_ms_median:.1f} p90 "
+          f"{res.stats.sample_ms_p90:.1f}; wall ratio "
+          f"{res.stats.wall_ratio:.3f}x (span-only "
+          f"{res.stats.span_wall_ratio:.3f}x, seed "
+          f"{res.stats.seed_ms:.0f} ms incl prefix "
+          f"{res.stats.prefix_s:.2f}s media / "
+          f"{res.stats.seed_prefix_ms:.0f} ms)")
+    # Label-error gate class: raw median 0.80 deg, LF < 2 deg.
+    assert np.median(errs) < 2.0

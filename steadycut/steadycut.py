@@ -126,6 +126,18 @@ def build_parser() -> argparse.ArgumentParser:
                          "tilt from the accel median over the first "
                          "30 s of the file) and the static level shift "
                          "is skipped there")
+    ap.add_argument("--subject-track", default=None, metavar="JSON",
+                    help="subject track format v1 [{t, yaw, pitch, conf, "
+                         "lost}, ...] in WORLD frame (see "
+                         "--absolute-aim-track for WORLD): accepted samples "
+                         "become the absolute aim anchors (same composition "
+                         "and levelling); lost samples carry no anchor and "
+                         "the aim interpolates between the bracketing "
+                         "accepted anchors across a lost span, including "
+                         "long spans -- hold-last gap policy is not "
+                         "implemented. Written by the stride tracker "
+                         "(framing.subject_tracker). Refused together with "
+                         "--absolute-aim-track (one aim source).")
     return ap
 
 
@@ -225,6 +237,25 @@ def apply_absolute_aim_track(pts, track_path, imu, axis_map, offset_ms,
         apply_absolute_aim, body_attitudes)
     anchors = sorted((float(t), float(y), float(p))
                      for t, y, p in json.load(open(track_path)))
+    return _apply_world_aim_anchors(pts, anchors, imu, axis_map,
+                                    offset_ms, start=start)
+
+
+def _apply_world_aim_anchors(pts, anchors, imu, axis_map, offset_ms,
+                             start=0.0):
+    """Clip-relative WORLD aim anchors -> per-point slot override.
+
+    Shared by `--absolute-aim-track` (anchors read from its JSON) and
+    `--subject-track` (accepted v1 samples converted by
+    `subject_tracker.track_to_aim_anchors`): one composition, one
+    gravity sourcing, one coverage definition. `anchors` are
+    (t, yaw_deg, pitch_deg) on the pts clock (clip-relative).
+    Returns (new_pts, n_anchors, coverage, covered_indices) exactly as
+    `apply_absolute_aim_track` does.
+    """
+    from steadycut.framing.subject_coords import (
+        apply_absolute_aim, body_attitudes)
+    anchors = sorted((float(t), float(y), float(p)) for t, y, p in anchors)
     if not anchors:
         return list(pts), 0, None, []
     t_stamps, q_w = body_attitudes(imu.time_s, imu.gyro, axis_map,
@@ -254,6 +285,32 @@ def apply_absolute_aim_track(pts, track_path, imu, axis_map, offset_ms,
         gravity_up_world=gravity_up_world)
     return (out, len(anchors),
             (anchors[0][0], anchors[-1][0]), covered)
+
+
+def apply_subject_track(pts, track_path, imu, axis_map, offset_ms,
+                        start=0.0):
+    """Subject track format v1 -> absolute aim.
+
+    Accepted samples become WORLD aim anchors via
+    `subject_tracker.track_to_aim_anchors` (lost samples carry no
+    anchor, so across a lost span the aim interpolates between the
+    bracketing accepted anchors -- including long spans; hold-last
+    gap policy is not implemented here). Composition, gravity
+    levelling and coverage are exactly `_apply_world_aim_anchors`.
+    Returns (new_pts, n_anchors, coverage, covered_indices,
+    lost_spans) with `coverage` and `lost_spans` on the pts clock
+    (clip-relative); an all-lost or empty track passes the points
+    through with zero anchors, no coverage, and its lost spans still
+    reported.
+    """
+    from steadycut.framing.subject_tracker import (
+        load_track, lost_spans, track_to_aim_anchors)
+    samples = load_track(track_path)
+    spans = [(a - start, b - start) for a, b in lost_spans(samples)]
+    anchors = track_to_aim_anchors(samples, start=start)
+    out, n, cov, covered = _apply_world_aim_anchors(
+        pts, anchors, imu, axis_map, offset_ms, start=start)
+    return out, n, cov, covered, spans
 
 
 def apply_level_shift_outside_coverage(pts, shift_deg, covered=None):
@@ -897,7 +954,37 @@ def main(argv=None) -> int:
             pts, n_anchors = apply_yaw_bias_track(pts, a.yaw_bias_track)
             cert["yaw_bias_track"] = a.yaw_bias_track
             print(f"CLI| yaw bias track {n_anchors} anchors")
-        if a.absolute_aim_track:
+        if a.subject_track and a.absolute_aim_track:
+            raise ValueError(
+                "--subject-track and --absolute-aim-track are both aim "
+                "sources: pass one (a subject track file already carries "
+                "its accepted anchors in the absolute-aim form)")
+        if a.subject_track:
+            am = (spec.profile.axis_map
+                  if spec.profile is not None else None)
+            if am is None:
+                raise ValueError(
+                    "subject track needs a measured axis map "
+                    "(subject coordinates integrate the IMU attitude)")
+            from steadycut.ingest.telemetry import read_telemetry as _rt3
+            imu_subj = _rt3(str(spec.source), profile=spec.profile)
+            (pts, n_anchors, aim_coverage, aim_covered,
+             subj_lost_spans) = apply_subject_track(
+                pts, a.subject_track, imu_subj, am, offset_ms,
+                start=spec.start)
+            cert["subject_track"] = a.subject_track
+            cert["subject_track_anchors"] = n_anchors
+            cert["subject_track_lost_spans_s"] = [
+                [s0, s1] for s0, s1 in subj_lost_spans]
+            cert["subject_track_gap_policy"] = (
+                "interpolate_between_bracketing_accepted_anchors")
+            if aim_coverage is not None:
+                cert["absolute_aim_coverage_s"] = [aim_coverage[0],
+                                                   aim_coverage[1]]
+                cert["absolute_aim_gravity_levelled_in_coverage"] = True
+            print(f"CLI| subject track {n_anchors} anchors "
+                  f"({len(subj_lost_spans)} lost spans, world aim)")
+        elif a.absolute_aim_track:
             am = (spec.profile.axis_map
                   if spec.profile is not None else None)
             if am is None:

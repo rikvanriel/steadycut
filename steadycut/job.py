@@ -24,7 +24,7 @@ ENVELOPE_VERSION = 1
 ENVELOPE_KEYS = (
     "source start dur out tall framing pitch no_2d no_level stitch preset "
     "repair repair_spans camera corner yaw_corner image_only yaw_bias "
-    "pitch_aim level_vqf yaw_bias_track absolute_aim_track"
+    "pitch_aim level_vqf yaw_bias_track absolute_aim_track subject_track"
 ).split()
 
 

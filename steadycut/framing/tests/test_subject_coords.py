@@ -71,11 +71,15 @@ def _telemetry():
     hz = 1000.0
     t = -0.5 + np.arange(int((DUR + 1.0) * hz)) / hz
     gyro = np.zeros((len(t), 3))
-    # raw yaw column (AXIS yaw=(1,-1)): pan + analytic shake derivative,
-    # so the shake is in the attitude build_gyro_path integrates, not
-    # merely added to rendered slots afterwards
-    gyro[:, 1] = PAN_DPS + SHAKE_DEG * 2 * np.pi * SHAKE_HZ * np.cos(
-        2 * np.pi * SHAKE_HZ * (t + 0.5))
+    # raw yaw column (AXIS yaw=(1,-1)): the sign is applied here so the
+    # column carries what a raw sensor would -- body yaw rate is
+    # sign * raw, and body_attitudes applies the sign. Pan + analytic
+    # shake derivative, so the shake is in the attitude build_gyro_path
+    # integrates, not merely added to rendered slots afterwards
+    from steadycut.testing.synthetic_profile import AXIS
+    gyro[:, 1] = AXIS.yaw[1] * (
+        PAN_DPS + SHAKE_DEG * 2 * np.pi * SHAKE_HZ * np.cos(
+            2 * np.pi * SHAKE_HZ * (t + 0.5)))
     accel = np.column_stack([np.zeros(len(t)),
                              np.full(len(t), 9.81), np.zeros(len(t))])
     return Telemetry(time_s=t, gyro=gyro, accel=accel, model="synthetic")
@@ -212,8 +216,9 @@ def test_absolute_aim_cancels_real_gyro_shake():
     hz = 1000.0
     t = np.arange(int(6 * hz)) / hz
     gyro = np.zeros((len(t), 3))
-    gyro[:, 1] = PAN_DPS + SHAKE_DEG * 2 * np.pi * SHAKE_HZ * np.cos(
-        2 * np.pi * SHAKE_HZ * t)
+    gyro[:, 1] = AXIS.yaw[1] * (
+        PAN_DPS + SHAKE_DEG * 2 * np.pi * SHAKE_HZ * np.cos(
+            2 * np.pi * SHAKE_HZ * t))
     t_s, q_w = body_attitudes(t, gyro, AXIS)
     pts = [ControlPoint(t=float(tt), yaw=999.0, pitch=-12.0 + 35.0,
                         roll=0.0)

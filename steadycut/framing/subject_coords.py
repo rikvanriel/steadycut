@@ -127,7 +127,15 @@ def body_attitudes(time_s, gyro, axis_map, sync_offset_ms=0.0):
 
     Reuses `correction_axes`' reordering and `orientation.integrate`
     (no parallel gyro stack): gyro columns (pitch, yaw, roll) by the
-    camera's axis map, integrated in body axes. Stamps shift by
+    camera's axis map, each multiplied by its measured sign, integrated
+    in body axes. The signs are part of the attitude, not of a later
+    correction: `correction_axes` can defer them onto its output rotvec
+    because it only needs a relative rotation, but an absolute
+    BODY->WORLD attitude integrated without them is the inverse path --
+    on real X4 footage (all signs -1) that threw the predicted centre
+    ~25 deg per sample through the ego whip at t~42.5 s while the
+    label residual still looked fine (both sides shared the inverted
+    attitude). Stamps shift by
     +sync_offset_ms/1000 exactly as `build_gyro_path` shifts them, so
     media time t reads the sample stamped t-offset in the raw stamps.
     Returns (shifted_stamps, q_w (N, 4) wxyz).
@@ -138,7 +146,9 @@ def body_attitudes(time_s, gyro, axis_map, sync_offset_ms=0.0):
             "registry's axis map, the same one correction_axes requires")
     t = np.asarray(time_s, float)
     g = np.asarray(gyro, float)
-    body = g[:, [axis_map.pitch[0], axis_map.yaw[0], axis_map.roll[0]]]
+    body = g[:, [axis_map.pitch[0], axis_map.yaw[0], axis_map.roll[0]]] \
+        * np.array([axis_map.pitch[1], axis_map.yaw[1],
+                    axis_map.roll[1]], float)
     q_w = _O.integrate(t, body)
     return t + sync_offset_ms / 1000.0, q_w
 
