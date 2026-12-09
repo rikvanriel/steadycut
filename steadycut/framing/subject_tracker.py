@@ -48,6 +48,21 @@ for an identity switch. Bridged samples are usable aim anchors
 (`track_to_aim_anchors` includes them) but are never presented as
 measured lock: `bridged_spans` and `TrackStats.n_bridged` report them
 separately, and the cert carries `subject_track_bridged_spans_s`.
+Coasting (opt-in, online): with `coast_max_s` passed to
+`track_subject`, an appearance failure while the crop straddles the
+provider's stitch meridian does not end the track: the sample is
+provisionally emitted at the predicted WORLD direction
+(`predicted_world`, reduced `COAST_CONF`, `coasted=True`), the Nano
+template is frozen (no carried update; each coast step re-detects by
+one-shot re-init from the frozen last-accepted crop/box), and the
+track re-acquires -- tracker re-initialised at the detected box --
+once the re-detection passes the lost gates against the frozen
+reference for `COAST_CONFIRM_STEPS` consecutive coast steps. A coast
+episode is provisional until that relock: on cap expiry (or run end)
+its samples convert to lost, exactly like a span bridging refuses.
+Coast entry needs a provider that names its frame (`body_to_crop`);
+a provider without one (equirectangular: no torn meridian) never
+coasts, so an occlusion there stays lost.
 Unbounded spans and spans wider than the cap stay lost. There is no
 derived default cap: `bridge_lost_spans` requires the caller to pass
 one, and no duration measured on X4 ski footage (file006) supports a 1-2 deg claim
@@ -83,16 +98,26 @@ from steadycut.framing.subject_coords import (
     body_dir_to_world_dir, dir_to_yaw_pitch, rectilinear_pixel_ray,
     sample_attitude, world_to_body_dir, yaw_pitch_to_dir)
 
-TRACK_FORMAT_KEYS = ("t", "yaw", "pitch", "conf", "lost", "bridged")
-# Legacy v1 rows (before bridged samples existed) carry no "bridged"
-# key and load with bridged=False; the strict loader accepts exactly
-# one of these two key sets per row.
+TRACK_FORMAT_KEYS = ("t", "yaw", "pitch", "conf", "lost", "bridged",
+                     "coasted")
+# Bridged-era rows carry no "coasted" key and load with
+# coasted=False; legacy v1 rows (before bridged samples existed)
+# carry neither flag key. The strict loader accepts exactly one of
+# these key sets per row.
+PREV_TRACK_FORMAT_KEYS = ("t", "yaw", "pitch", "conf", "lost", "bridged")
 LEGACY_TRACK_FORMAT_KEYS = ("t", "yaw", "pitch", "conf", "lost")
 # Confidence ceiling for bridged samples: a fixed reduced value, not
 # a tracker score (no measurement exists at a bridged sample). It
 # only has to sit below accepted confidences so a consumer keying on
 # conf alone still ranks measured lock above interpolation.
 BRIDGED_CONF = 0.5
+# Confidence ceiling for coasted samples: fixed reduced value below
+# BRIDGED_CONF (a coasted direction is a forward prediction with no
+# bracketing measurement, so it ranks below slerp between brackets).
+COAST_CONF = 0.25
+# Consecutive passing one-shot re-detections (against the frozen
+# last-accepted reference) required to relock out of a coast episode.
+COAST_CONFIRM_STEPS = 3
 DEFAULT_CROP_HW = (256, 256)
 DEFAULT_CROP_FOV_DEG = 60.0
 # Makernotes per-lens half-FOVs for the X4 (insta360_x4.py module note:
@@ -155,6 +180,14 @@ class TrackSample:
     conf is the fixed `BRIDGED_CONF` ceiling. Consumers that report
     lock quality must surface bridged spans separately
     (`bridged_spans`), never as measured lock.
+
+    A coasted sample (`coasted=True`, always `lost=False`) is likewise
+    not a measurement: its direction is the tracker's forward
+    prediction (`track_subject` with `coast_max_s`) while the crop
+    straddled the stitch meridian, its conf is the fixed `COAST_CONF`
+    ceiling, and it survives only when the episode relocks (an
+    unrelocked episode converts to lost). `coasted_spans` reports
+    them separately, never as measured lock.
     """
     t: float
     yaw_deg: float
@@ -162,16 +195,24 @@ class TrackSample:
     conf: float
     lost: bool
     bridged: bool = False
+    coasted: bool = False
 
     def __post_init__(self):
         if self.bridged and self.lost:
             raise ValueError(
                 f"bridged sample cannot also be lost: {self!r}")
+        if self.coasted and self.lost:
+            raise ValueError(
+                f"coasted sample cannot also be lost: {self!r}")
+        if self.bridged and self.coasted:
+            raise ValueError(
+                f"sample cannot be both bridged and coasted: {self!r}")
 
     def to_dict(self):
         return {"t": float(self.t), "yaw": float(self.yaw_deg),
                 "pitch": float(self.pitch_deg), "conf": float(self.conf),
-                "lost": bool(self.lost), "bridged": bool(self.bridged)}
+                "lost": bool(self.lost), "bridged": bool(self.bridged),
+                "coasted": bool(self.coasted)}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -201,6 +242,8 @@ class TrackStats:
     sample_ms: tuple = ()        # per-sample wall ms (pooled by re-seed runs)
     n_bridged: int = 0           # slerp-bridged samples (not measured lock)
     bridged_spans: tuple = ()    # ((first_t, last_t), ...) bridged runs
+    n_coasted: int = 0           # predicted samples through a coast (not measured)
+    coasted_spans: tuple = ()    # ((first_t, last_t), ...) coasted runs
 
     @property
     def wall_ratio(self):
@@ -220,9 +263,9 @@ class TrackResult:
 
 def write_track(path, samples) -> Path:
     """Write track format v1: a JSON list of {t, yaw, pitch, conf, lost,
-    bridged}. `bridged` is written on every row so the flag survives a
-    round-trip: dropping it on write would silently upgrade bridged
-    spans to measured lock on reload."""
+    bridged, coasted}. Both flags are written on every row so they
+    survive a round-trip: dropping one on write would silently
+    upgrade a bridged/coasted span to measured lock on reload."""
     path = Path(path)
     path.write_text(json.dumps([s.to_dict() for s in samples], indent=1))
     return path
@@ -231,11 +274,13 @@ def write_track(path, samples) -> Path:
 def load_track(path) -> list:
     """Load and strictly validate track format v1.
 
-    Exactly the v1 keys (`TRACK_FORMAT_KEYS`, or the legacy 5-key set
-    without `bridged`, read as bridged=False), finite numbers, conf
-    in [0, 1], lost/bridged real bools, no bridged+lost row, times
-    strictly increasing: a malformed or stale-format file refuses
-    here instead of aiming the render at garbage.
+    Exactly the v1 keys (`TRACK_FORMAT_KEYS`, or the bridged-era
+    6-key set without `coasted`, or the legacy 5-key set without
+    either flag, both read as False), finite numbers, conf in
+    [0, 1], lost/bridged/coasted real bools, no bridged+lost,
+    coasted+lost or bridged+coasted row, times strictly increasing:
+    a malformed or stale-format file refuses here instead of aiming
+    the render at garbage.
     """
     data = json.loads(Path(path).read_text())
     if not isinstance(data, list):
@@ -243,19 +288,27 @@ def load_track(path) -> list:
     out, prev_t = [], None
     for i, row in enumerate(data):
         if not isinstance(row, dict) or set(row) not in (set(TRACK_FORMAT_KEYS),
+                                                         set(PREV_TRACK_FORMAT_KEYS),
                                                          set(LEGACY_TRACK_FORMAT_KEYS)):
             raise ValueError(
                 f"subject track {path} sample {i}: keys must be exactly "
-                f"{sorted(TRACK_FORMAT_KEYS)} (or legacy {sorted(LEGACY_TRACK_FORMAT_KEYS)}), got {sorted(row) if isinstance(row, dict) else type(row).__name__}")
+                f"{sorted(TRACK_FORMAT_KEYS)} (or bridged-era {sorted(PREV_TRACK_FORMAT_KEYS)} or legacy {sorted(LEGACY_TRACK_FORMAT_KEYS)}), got {sorted(row) if isinstance(row, dict) else type(row).__name__}")
         t, yaw, pitch, conf, lost = (row["t"], row["yaw"], row["pitch"],
                                      row["conf"], row["lost"])
         bridged = row.get("bridged", False)
+        coasted = row.get("coasted", False)
         if type(lost) is not bool:
             raise ValueError(f"subject track sample {i}: lost must be bool, got {lost!r}")
         if type(bridged) is not bool:
             raise ValueError(f"subject track sample {i}: bridged must be bool, got {bridged!r}")
+        if type(coasted) is not bool:
+            raise ValueError(f"subject track sample {i}: coasted must be bool, got {coasted!r}")
         if bridged and lost:
             raise ValueError(f"subject track sample {i}: bridged and lost both set")
+        if coasted and lost:
+            raise ValueError(f"subject track sample {i}: coasted and lost both set")
+        if bridged and coasted:
+            raise ValueError(f"subject track sample {i}: bridged and coasted both set")
         vals = (t, yaw, pitch, conf)
         if any(isinstance(v, bool) or not isinstance(v, (int, float))
                or not math.isfinite(float(v)) for v in vals):
@@ -267,7 +320,8 @@ def load_track(path) -> list:
         prev_t = float(t)
         out.append(TrackSample(t=float(t), yaw_deg=float(yaw),
                                pitch_deg=float(pitch), conf=float(conf),
-                               lost=bool(lost), bridged=bool(bridged)))
+                               lost=bool(lost), bridged=bool(bridged),
+                               coasted=bool(coasted)))
     return out
 
 
@@ -275,10 +329,11 @@ def track_to_aim_anchors(samples, start=0.0):
     """V1 samples -> absolute-aim anchors [(t, yaw_deg, pitch_deg)].
 
     Lost samples carry no anchor (their angles are hold-last
-    placeholders); accepted and bridged samples do (bridged
-    directions are sphere-slerp interpolations, see
-    `bridge_lost_spans`). Accepted yaw is unwrapped along the
-    accepted series so a seam-crossing track interpolates the short
+    placeholders); accepted, bridged and coasted samples do
+    (bridged directions are sphere-slerp interpolations, see
+    `bridge_lost_spans`; coasted directions are forward predictions
+    validated by the episode's relock). Accepted yaw is unwrapped
+    along the accepted series so a seam-crossing track interpolates the short
     way in the aim. Anchor times are clip-relative (v1 media time
     minus `start`, the clip start on the media clock), matching the
     absolute-aim track contract `_apply_world_aim_anchors` consumes.
@@ -328,6 +383,11 @@ def bridged_spans(samples):
     return _runs(samples, lambda s: s.bridged)
 
 
+def coasted_spans(samples):
+    """[(first_coasted_t, last_coasted_t), ...] runs of coasted samples."""
+    return _runs(samples, lambda s: s.coasted)
+
+
 def _slerp_dir(a, b, frac):
     """Great-circle interpolation between unit directions `a` and `b`.
 
@@ -370,7 +430,10 @@ def bridge_lost_spans(samples, max_gap_s):
     directions at its time fraction, marked `bridged=True`,
     `lost=False`, conf=`BRIDGED_CONF`. Leading/trailing lost runs
     (unbounded: no measurement on one side) and runs wider than the
-    cap stay lost, unchanged. The input list is not mutated.
+    cap stay lost, unchanged. Coasted samples are not lost, so a
+    relocked coast span is untouched (its bracket may itself be a
+    coasted, predicted direction when a lost run abuts an episode).
+    The input list is not mutated.
 
     `max_gap_s` is required -- there is no default, because no
     duration measured on real footage supports one. On X4 ski footage (file006),
@@ -822,7 +885,8 @@ def track_subject(provider, seed, t_stamps, q_w, sample_times, *,
                   max_step_deg=35.0, appearance_min=-0.15,
                   rival_match_min: float | None = 0.70,
                   rival_tie_margin=0.25,
-                  rival_max_dist_w=1.5, rival_saddle_min=0.5):
+                  rival_max_dist_w=1.5, rival_saddle_min=0.5,
+                  coast_max_s=None):
     """Track the seeded subject over `sample_times` (ascending, >= seed.t).
 
     Prediction is the last accepted WORLD direction (recentre on the
@@ -930,10 +994,42 @@ def track_subject(provider, seed, t_stamps, q_w, sample_times, *,
     must render the rectilinear crop centred on that BODY direction at
     media time t; requests are in increasing t (streaming providers
     decode forward only).
+
+    Coasting (`coast_max_s`, default None = disabled, behaviour
+    unchanged): a lost-gate failure while the crop straddles the
+    provider's stitch meridian (crop centre within the crop's
+    half-diagonal angle of the provider-frame z=0 rim plane; requires
+    `provider.body_to_crop`) opens a coast episode instead of ending
+    the track. Samples are emitted at `predicted_world(t)` --
+    accepted frozen at episode entry, so hold or the rate-gated
+    velocity term above, saturating at its +-5 deg clamp -- marked
+    `coasted=True` at `COAST_CONF`. The Nano template is frozen: no
+    carried update runs during the episode; each coast step
+    re-detects by one-shot re-init of the tracker from the frozen
+    last-accepted crop/box and a single update on the predicted crop,
+    gated exactly like a tracked sample but against the frozen
+    last-accepted patch signature. `COAST_CONFIRM_STEPS` consecutive
+    passing re-detections relock: the tracker is re-initialised at
+    the detected box (reacquire with the post-crossing appearance)
+    and normal tracking resumes; the episode's provisional samples
+    stay coasted. Without a relock within `coast_max_s` the episode
+    converts to lost (hold-last angles, conf 0) and the track is
+    terminally lost, as is a run that ends mid-episode. A later
+    straddling failure after a relock opens a fresh episode against
+    the then-last accepted patch. An occluder that merely looks like
+    the subject cannot relock on the frozen signature alone -- it
+    must also pass the score/step/rival gates -- and providers that
+    do not name their frame never coast, so the occlusion paths
+    measured above stay lost there by construction.
     """
     times = [float(t) for t in sample_times]
     if not times or any(b <= a for a, b in zip(times, times[1:])):
         raise ValueError("sample_times must be strictly increasing")
+    if coast_max_s is not None and not (
+            math.isfinite(float(coast_max_s)) and float(coast_max_s) > 0):
+        raise ValueError(
+            f"coast_max_s must be positive and finite or None, got {coast_max_s!r}")
+    coast_max_s = None if coast_max_s is None else float(coast_max_s)
     if times[0] < seed.t - 1e-9:
         raise ValueError(f"sample_times start {times[0]} before seed t={seed.t}")
     tracker = (tracker_factory() if tracker_factory is not None
@@ -971,6 +1067,10 @@ def track_subject(provider, seed, t_stamps, q_w, sample_times, *,
                            lost=False)]
     lost = False
     sample_ms = []
+    last_crop, last_box = seed_crop, box
+    coast = None   # active episode dict; provisional samples in `samples`
+    _half_diag_deg = float(np.degrees(np.arctan(
+        math.sqrt(2.0) * math.tan(math.radians(crop_fov_deg) / 2.0))))
 
     def predicted_world(t):
         _t, y, p = accepted[-1]
@@ -1014,6 +1114,53 @@ def track_subject(provider, seed, t_stamps, q_w, sample_times, *,
                     p = p + float(np.clip(vp * step, -5.0, 5.0))
         return y, p
 
+    def _measure_world(tbox, crop_dir_body, t):
+        """Box centre -> WORLD yaw/pitch + centre-step angle (deg)."""
+        bx, by, bw, bh = (float(v) for v in tbox)
+        # The crop was rendered in the provider frame (centre
+        # converted by the provider); measure the box ray there
+        # and rotate it back to BODY (orthogonal: inverse = T).
+        _m = np.asarray(getattr(provider, "body_to_crop", np.eye(3)),
+                        float)
+        _cyaw, _cpitch = dir_to_yaw_pitch(_m @ crop_dir_body)
+        _ray_prov = rectilinear_pixel_ray(
+            bx + bw / 2, by + bh / 2, crop_hw[1], crop_hw[0],
+            crop_fov_deg, float(_cyaw), float(_cpitch))
+        _centre_body = _ray_prov @ _m
+        _world = body_dir_to_world_dir(
+            _centre_body, sample_attitude(t_stamps, q_w, t))
+        _wy, _wp = dir_to_yaw_pitch(_world)
+        return (float(_unwrap_near(float(_wy), accepted[-1][1])),
+                float(_wp),
+                _angle_between_deg(_centre_body, crop_dir_body))
+
+    def _rival_lost(crop, tbox):
+        if rival_match_min is None:
+            return False
+        rival = _rival_template_match(crop, template, tbox)
+        if rival is None:
+            return False
+        rival_score, own_peak, rival_dist_w, saddle_drop = rival
+        return (rival_score >= rival_match_min
+                and rival_score >= own_peak - rival_tie_margin
+                and rival_dist_w <= rival_max_dist_w
+                and saddle_drop >= rival_saddle_min)
+
+    def _straddles_meridian(crop_dir_body):
+        _m = getattr(provider, "body_to_crop", None)
+        if _m is None:
+            return False
+        _z = abs(float((np.asarray(_m, float) @ crop_dir_body)[2]))
+        return float(np.degrees(np.arcsin(min(_z, 1.0)))) <= _half_diag_deg
+
+    def _expire_coast():
+        _hy, _hp = accepted[-1][1], accepted[-1][2]
+        for _idx in coast["indices"]:
+            _sm = samples[_idx]
+            samples[_idx] = TrackSample(t=_sm.t, yaw_deg=_hy,
+                                        pitch_deg=_hp, conf=0.0,
+                                        lost=True)
+
     for t in times:
         if t <= seed.t + 1e-9:
             continue                      # the seed sample covers seed.t
@@ -1032,54 +1179,95 @@ def track_subject(provider, seed, t_stamps, q_w, sample_times, *,
                                        lost=True))
             sample_ms.append((time.perf_counter() - t_start) * 1000.0)
             continue
+        if coast is not None:
+            if t - coast["start_t"] > coast_max_s:
+                _expire_coast()
+                coast = None
+                lost = True
+                samples.append(TrackSample(t=t, yaw_deg=hold_yaw,
+                                           pitch_deg=hold_pitch, conf=0.0,
+                                           lost=True))
+                sample_ms.append((time.perf_counter() - t_start) * 1000.0)
+                continue
+            # Frozen-template re-detection: re-init from the frozen
+            # last-accepted crop/box and one update; no template or
+            # search state is carried between coast steps.
+            tracker.init(coast["crop"], coast["box"])
+            ok, tbox = tracker.update(crop)
+            score = _tracking_score(tracker)
+            sig = _patch_signature(crop, tbox) if ok else None
+            passes = False
+            wy = wp = None
+            if (ok and score >= conf_min and sig is not None
+                    and _ncc(sig, coast["sig"]) >= appearance_min):
+                wy, wp, _off = _measure_world(tbox, crop_dir_body, t)
+                if _off <= max_step_deg and not _rival_lost(crop, tbox):
+                    passes = True
+            if passes:
+                coast["streak"] += 1
+                if coast["streak"] >= COAST_CONFIRM_STEPS:
+                    # Reacquire with the post-crossing appearance.
+                    tracker.init(crop, tbox)
+                    last_sig = sig
+                    last_crop, last_box = crop, tbox
+                    accepted.append((t, wy, wp))
+                    accepted_times.append(float(t))
+                    samples.append(TrackSample(
+                        t=t, yaw_deg=wy, pitch_deg=wp,
+                        conf=float(np.clip(score, 0.0, 1.0)), lost=False))
+                    coast = None
+                    sample_ms.append(
+                        (time.perf_counter() - t_start) * 1000.0)
+                    continue
+            else:
+                coast["streak"] = 0
+            samples.append(TrackSample(t=t, yaw_deg=pred_yaw_w,
+                                       pitch_deg=pred_pitch_w,
+                                       conf=COAST_CONF, lost=False,
+                                       coasted=True))
+            coast["indices"].append(len(samples) - 1)
+            sample_ms.append((time.perf_counter() - t_start) * 1000.0)
+            continue
         ok, tbox = tracker.update(crop)
         score = _tracking_score(tracker)
         conf = float(np.clip(score, 0.0, 1.0)) if ok else 0.0
         sig = _patch_signature(crop, tbox) if ok else None
         reason_lost = (not ok or score < conf_min or sig is None
                        or _ncc(sig, last_sig) < appearance_min)
-        centre_body_dir = None
+        wy = wp = None
         if not reason_lost:
-            bx, by, bw, bh = (float(v) for v in tbox)
-            # The crop was rendered in the provider frame (centre
-            # converted by the provider); measure the box ray there
-            # and rotate it back to BODY (orthogonal: inverse = T).
-            _m = np.asarray(getattr(provider, "body_to_crop", np.eye(3)),
-                            float)
-            _cyaw, _cpitch = dir_to_yaw_pitch(_m @ crop_dir_body)
-            _ray_prov = rectilinear_pixel_ray(
-                bx + bw / 2, by + bh / 2, crop_hw[1], crop_hw[0],
-                crop_fov_deg, float(_cyaw), float(_cpitch))
-            centre_body_dir = _ray_prov @ _m
-            if _angle_between_deg(centre_body_dir, crop_dir_body) > max_step_deg:
+            wy, wp, _off = _measure_world(tbox, crop_dir_body, t)
+            if _off > max_step_deg:
                 reason_lost = True
-        if not reason_lost and rival_match_min is not None:
-            rival = _rival_template_match(crop, template, tbox)
-            if rival is not None:
-                rival_score, own_peak, rival_dist_w, saddle_drop = rival
-                if (rival_score >= rival_match_min
-                        and rival_score >= own_peak - rival_tie_margin
-                        and rival_dist_w <= rival_max_dist_w
-                        and saddle_drop >= rival_saddle_min):
-                    reason_lost = True
+        if not reason_lost and _rival_lost(crop, tbox):
+            reason_lost = True
         if reason_lost:
-            lost = True
-            samples.append(TrackSample(t=t, yaw_deg=hold_yaw,
-                                       pitch_deg=hold_pitch, conf=conf,
-                                       lost=True))
+            if coast_max_s is not None and _straddles_meridian(
+                    crop_dir_body):
+                coast = {"start_t": float(t), "indices": [len(samples)],
+                         "sig": last_sig, "crop": last_crop,
+                         "box": last_box, "streak": 0}
+                samples.append(TrackSample(t=t, yaw_deg=pred_yaw_w,
+                                           pitch_deg=pred_pitch_w,
+                                           conf=COAST_CONF, lost=False,
+                                           coasted=True))
+            else:
+                lost = True
+                samples.append(TrackSample(t=t, yaw_deg=hold_yaw,
+                                           pitch_deg=hold_pitch, conf=conf,
+                                           lost=True))
         else:
-            # Box centre (in the saved crop frame) -> BODY ray -> WORLD.
-            world_dir = body_dir_to_world_dir(
-                centre_body_dir, sample_attitude(t_stamps, q_w, t))
-            wy, wp = dir_to_yaw_pitch(world_dir)
-            wy = _unwrap_near(float(wy), accepted[-1][1])
-            accepted.append((t, wy, float(wp)))
+            accepted.append((t, wy, wp))
             accepted_times.append(float(t))
             last_sig = sig
+            last_crop, last_box = crop, tbox
             samples.append(TrackSample(t=t, yaw_deg=wy,
-                                       pitch_deg=float(wp), conf=conf,
+                                       pitch_deg=wp, conf=conf,
                                        lost=False))
         sample_ms.append((time.perf_counter() - t_start) * 1000.0)
+    if coast is not None:
+        _expire_coast()
+        coast = None
 
     wall_s = time.perf_counter() - wall0
     span_s = samples[-1].t - seed.t if len(samples) > 1 else 0.0
@@ -1093,7 +1281,9 @@ def track_subject(provider, seed, t_stamps, q_w, sample_times, *,
         wall_s=wall_s, span_s=float(span_s),
         prefix_s=float(seed.t - provider_t0),
         seed_prefix_ms=float(seed_prefix_ms),
-        sample_ms=tuple(float(v) for v in sample_ms))
+        sample_ms=tuple(float(v) for v in sample_ms),
+        n_coasted=sum(1 for s in samples if s.coasted),
+        coasted_spans=tuple(coasted_spans(samples)))
     return TrackResult(samples=samples, stats=stats)
 
 
@@ -1148,7 +1338,8 @@ def join_track_segments(segments, sample_times=None, *, bridge_max_gap_s=None):
     # cannot join as continuous lock even when both sides accepted.
     for seg in segs[:-1]:
         if not seg[-1].lost:
-            seg[-1] = dataclasses.replace(seg[-1], conf=0.0, lost=True)
+            seg[-1] = dataclasses.replace(seg[-1], conf=0.0, lost=True,
+                                          bridged=False, coasted=False)
     joined = [s for seg in segs for s in seg]
     if sample_times is None:
         result = joined
@@ -1264,5 +1455,7 @@ def track_subject_with_reseeds(provider, seeds, t_stamps, q_w,
         seed_prefix_ms=float(sum(r.stats.seed_prefix_ms for r in results)),
         sample_ms=pooled,
         n_bridged=sum(1 for s in joined if s.bridged),
-        bridged_spans=tuple(bridged_spans(joined)))
+        bridged_spans=tuple(bridged_spans(joined)),
+        n_coasted=sum(1 for s in joined if s.coasted),
+        coasted_spans=tuple(coasted_spans(joined)))
     return TrackResult(samples=joined, stats=stats)

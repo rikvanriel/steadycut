@@ -232,6 +232,78 @@ def test_bridged_samples_join_segments_lost_breaks_and_report_honestly():
     assert not r.bridged[:30].any() and not r.bridged[41:].any()
 
 
+def test_coasted_samples_join_segments_lost_breaks_and_report_honestly():
+    """Stack (R2): coasted samples (predicted dirs through a
+    meridian-straddle coast episode, `TrackSample(coasted=True)`)
+    fed through `solve_wander_from_samples`. A coasted run joins
+    the segments into one (aim exists across it) but is reported as
+    coasted, not measured lock; the same run left lost breaks the
+    segments. Coasted+lost and bridged+coasted inputs refuse. Before
+    the coasted flag was threaded through wander, coasted samples
+    counted as accepted lock with no separate count/span -- this
+    test fails on that."""
+    from steadycut.framing.subject_tracker import TrackSample
+
+    n = 61
+    sy = np.linspace(0.0, 12.0, n)
+
+    def make(flags):
+        out = []
+        for i in range(n):
+            kind = flags[i]
+            out.append(TrackSample(
+                i / 10.0, float(sy[i]), 0.0,
+                0.25 if kind == "coasted" else 0.0 if kind == "lost" else 0.9,
+                kind == "lost", coasted=(kind == "coasted")))
+        return out
+
+    kinds = ["measured"] * n
+    for i in range(30, 41):
+        kinds[i] = "coasted"
+    r = solve_wander_from_samples(make(kinds))
+    assert [len(x) for x in r.segments()] == [61]
+    assert np.isfinite(r.aim_yaw_deg).all()
+    assert r.report["samples"] == 61
+    assert r.report["accepted"] == 61
+    assert r.report["measured"] == 50
+    assert r.report["bridged"] == 0
+    assert r.report["coasted"] == 11
+    assert r.report["coasted_spans"] == [(3.0, 4.0)]
+    assert r.report["lost"] == 0
+    assert r.report["lost_spans"] == []
+    assert r.coasted[30:41].all()
+    assert not r.coasted[:30].any() and not r.coasted[41:].any()
+
+    kinds_lost = ["measured"] * n
+    for i in range(30, 41):
+        kinds_lost[i] = "lost"
+    r2 = solve_wander_from_samples(make(kinds_lost))
+    assert [len(x) for x in r2.segments()] == [30, 20]
+    assert np.isnan(r2.aim_yaw_deg[30:41]).all()
+    assert r2.report["coasted"] == 0
+    assert r2.report["coasted_spans"] == []
+    assert r2.report["measured"] == 50
+    assert not r2.coasted.any()
+
+    # Contradictory flags refuse before any solve. TrackSample itself
+    # refuses both constructions; the wander layer must also refuse
+    # duck-typed equivalents that bypass it.
+    class _Duck:
+        def __init__(self, t, yaw, lost, bridged=False, coasted=False):
+            self.t, self.yaw_deg, self.pitch_deg = t, yaw, 0.0
+            self.lost, self.bridged, self.coasted = lost, bridged, coasted
+
+    duck_coast_lost = [_Duck(i / 10.0, float(sy[i]), 30 <= i <= 40,
+                             coasted=(30 <= i <= 40)) for i in range(n)]
+    with pytest.raises(ValueError, match="coasted"):
+        solve_wander_from_samples(duck_coast_lost)
+    duck_both = [_Duck(i / 10.0, float(sy[i]), False,
+                       bridged=(30 <= i <= 40),
+                       coasted=(35 <= i <= 40)) for i in range(n)]
+    with pytest.raises(ValueError, match="bridged and coasted"):
+        solve_wander_from_samples(duck_both)
+
+
 def test_seam_crossing_unwrapped_aim():
     sy = np.linspace(170, 230, 121)
     wrapped = np.where(sy > 180, sy - 360, sy)

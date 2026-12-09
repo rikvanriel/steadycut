@@ -184,14 +184,23 @@ def test_track_format_roundtrip_and_validation(tmp_path):
         TrackSample, load_track, write_track)
     samples = [TrackSample(0.0, 10.0, 5.0, 1.0, False),
                TrackSample(0.1, 10.4, 5.1, 0.0, True),
-               TrackSample(0.2, 10.8, 5.2, 0.5, False, bridged=True)]
+               TrackSample(0.2, 10.8, 5.2, 0.5, False, bridged=True),
+               TrackSample(0.3, 11.2, 5.3, 0.25, False, coasted=True)]
     p = write_track(tmp_path / "t.json", samples)
     assert load_track(p) == samples
-    # Legacy 5-key rows (pre-bridged files) load with bridged=False.
+    # Bridged-era 6-key rows (pre-coasted files) load with
+    # coasted=False; legacy 5-key rows (pre-bridged files) likewise
+    # load with bridged=False.
+    prev = tmp_path / "prev.json"
+    prev.write_text(json.dumps(
+        [{k: v for k, v in x.to_dict().items() if k != "coasted"}
+         for x in samples[:3]]))
+    assert load_track(prev) == samples[:3]
     legacy = tmp_path / "legacy.json"
     legacy.write_text(json.dumps(
-        [{k: v for k, v in s.to_dict().items() if k != "bridged"}
-         for s in samples[:2]]))
+        [{k: v for k, v in x.to_dict().items()
+          if k not in ("bridged", "coasted")}
+         for x in samples[:2]]))
     assert load_track(legacy) == samples[:2]
     for mutate in (
             lambda d: d[0].pop("conf"),
@@ -199,7 +208,10 @@ def test_track_format_roundtrip_and_validation(tmp_path):
             lambda d: d[0].update(conf=1.5),
             lambda d: d[0].update(lost=0),
             lambda d: d[0].update(bridged=0),
+            lambda d: d[0].update(coasted=0),
             lambda d: d[2].update(lost=True),
+            lambda d: d[3].update(lost=True),
+            lambda d: d[3].update(bridged=True),
             lambda d: d[1].update(t=0.0),
             lambda d: d[0].update(yaw="x")):
         m = json.loads(p.read_text())
@@ -210,6 +222,10 @@ def test_track_format_roundtrip_and_validation(tmp_path):
             load_track(badp)
     with pytest.raises(ValueError):
         TrackSample(0.0, 0.0, 0.0, 0.5, True, bridged=True)
+    with pytest.raises(ValueError):
+        TrackSample(0.0, 0.0, 0.0, 0.25, True, coasted=True)
+    with pytest.raises(ValueError):
+        TrackSample(0.0, 0.0, 0.0, 0.5, False, bridged=True, coasted=True)
 
 
 def test_track_to_aim_drops_lost_unwraps_and_spans():
@@ -1944,6 +1960,159 @@ def test_torn_meridian_patch_bridges_between_locks():
     assert max(err(x) for x in acc) < 2.0
 
 
+def test_torn_meridian_coast_relocks_after_crossing():
+    """Coast through the torn meridian: same synthetic traverse as
+    the bridge gate, single seed, no re-seed. While the patch is
+    doubled the tracker fails ON the meridian, so samples coast at
+    the predicted (held) direction with the frozen template; once
+    the patch is single again the one-shot re-detection passes
+    `COAST_CONFIRM_STEPS` times and the track relocks on the true
+    subject with no lost samples. With a cap shorter than the tear
+    the episode expires instead: provisional coasted samples convert
+    to lost and nothing is resurrected."""
+    from steadycut.framing.subject_coords import (
+        body_attitudes, yaw_pitch_to_dir)
+    from steadycut.framing.subject_tracker import (
+        COAST_CONF, TrackSeed, coasted_spans, lost_spans, track_subject)
+    from steadycut.testing.synthetic_profile import AXIS
+
+    def subj_yaw(t):
+        return 80.0 + 10.0 * t
+
+    def torn(t):
+        return abs(subj_yaw(t) - 90.0) < 6.0
+
+    tt = np.arange(0, 4001) / 1000.0
+    t_s, q_w = body_attitudes(tt, np.zeros((len(tt), 3)), AXIS)
+    tex = cv2.resize(_texture(), (46, 46), interpolation=cv2.INTER_CUBIC)
+
+    class TornProvider:
+        body_to_crop = np.eye(3)
+
+        def crop(self, t, centre_yaw_body_deg, centre_pitch_body_deg,
+                 crop_hw, crop_fov_deg):
+            from steadycut.framing.subject_tracker import _crop_ray_grid
+            rays = _crop_ray_grid(crop_hw, crop_fov_deg,
+                                  centre_yaw_body_deg,
+                                  centre_pitch_body_deg)
+            img = np.zeros(crop_hw, np.uint8)
+            h, w = tex.shape
+            offsets = (-32, 32) if torn(float(t)) else (0,)
+            for off in offsets:
+                d_b = yaw_pitch_to_dir(subj_yaw(float(t)) + off * 0.26, 0.0)
+                ang = np.degrees(np.arccos(np.clip(rays @ d_b, -1, 1)))
+                iy, ix = np.unravel_index(int(np.argmin(ang)), ang.shape)
+                y0, y1 = iy - h // 2, iy - h // 2 + h
+                x0, x1 = ix - w // 2, ix - w // 2 + w
+                sy0, sx0 = max(0, -y0), max(0, -x0)
+                dy0, dy1 = max(0, y0), min(crop_hw[0], y1)
+                dx0, dx1 = max(0, x0), min(crop_hw[1], x1)
+                if dy1 > dy0 and dx1 > dx0:
+                    img[dy0:dy1, dx0:dx1] = tex[sy0:sy0 + dy1 - dy0,
+                                                sx0:sx0 + dx1 - dx0]
+            return img
+
+    class BlobTracker:
+        """Succeeds on a single patch blob; fails on a doubled one
+        (two separated blobs), simulating appearance collapse at the
+        torn meridian. Returns the blob-centre box otherwise."""
+
+        def init(self, crop, box):
+            x, y, w, h = (float(v) for v in box)
+            self._box = (w, h)
+            self._centre = (x + w / 2, y + h / 2)
+
+        def update(self, crop):
+            mask = (np.asarray(crop) > 20).astype(np.uint8)
+            n, _lab, stats, cent = cv2.connectedComponentsWithStats(
+                mask, connectivity=8)
+            blobs = [i for i in range(1, n)
+                     if stats[i, cv2.CC_STAT_AREA] >= 100]
+            if len(blobs) != 1:
+                return False, (0, 0, 10, 10)
+            cx, cy = (float(cent[blobs[0]][0]), float(cent[blobs[0]][1]))
+            w, h = self._box
+            self._centre = (cx, cy)
+            return True, (cx - w / 2, cy - h / 2, w, h)
+
+        def getTrackingScore(self):
+            return 0.99
+
+    seed = TrackSeed(t=0.0, world_yaw_deg=subj_yaw(0.0),
+                     world_pitch_deg=0.0, size_deg=PATCH_DEG)
+    times = [round(0.1 * k, 10) for k in range(31)]
+
+    def err(x):
+        gt = yaw_pitch_to_dir(subj_yaw(x.t), 0.0)
+        got = yaw_pitch_to_dir(x.yaw_deg, x.pitch_deg)
+        return float(np.degrees(np.arccos(np.clip(gt @ got, -1, 1))))
+
+    res = track_subject(TornProvider(), seed, t_s, q_w, times,
+                        tracker_factory=BlobTracker, rival_match_min=None,
+                        coast_max_s=5.0)
+    coasted = [x for x in res.samples if x.coasted]
+    errs = [err(x) for x in coasted]
+    measured_errs = [err(x) for x in res.samples
+                     if not x.lost and not x.coasted]
+    print(f"\ntorn coast: spans {coasted_spans(res.samples)} "
+          f"n={len(coasted)} err p95={np.percentile(errs, 95):.2f} "
+          f"measured max err={max(measured_errs):.3f}")
+    # Relocked after the tear with no lost samples anywhere.
+    assert lost_spans(res.samples) == []
+    assert res.stats.n_coasted == len(coasted) > 0
+    assert tuple(coasted_spans(res.samples)) == res.stats.coasted_spans
+    assert all(x.conf == COAST_CONF for x in coasted)
+    # Coasted span covers the tear and ends by relock (~1.9 s);
+    # measured samples (incl. post-relock) stay on ground truth.
+    assert coasted_spans(res.samples)[0][0] < 1.0
+    assert coasted_spans(res.samples)[0][1] < 2.5
+    assert max(measured_errs) < 2.0
+    # Held prediction during a 1.1 s tear at 10 deg/s: error grows
+    # linearly to ~11 deg; reported, not hidden (p95 bound here).
+    assert np.percentile(errs, 95) < 15.0
+    after = [x for x in res.samples if x.t >= 2.0]
+    assert after and all(not x.lost and not x.coasted for x in after)
+
+    # Cap below the tear width: re-detection never confirms in time,
+    # so the provisional episode converts to lost (no resurrection).
+    short = track_subject(TornProvider(), seed, t_s, q_w, times,
+                          tracker_factory=BlobTracker,
+                          rival_match_min=None, coast_max_s=0.5)
+    print(f"\ntorn coast cap 0.5: lost spans {lost_spans(short.samples)} "
+          f"n_coasted={short.stats.n_coasted}")
+    assert short.stats.n_coasted == 0
+    assert coasted_spans(short.samples) == []
+    assert lost_spans(short.samples)
+    assert all(x.lost for x in short.samples if x.t > 1.0)
+
+
+def test_occlusion_with_coast_enabled_stays_lost(sphere_scene, nano_weights):
+    """Coast must not resurrect an occlusion: the equirect provider
+    names no frame (no torn meridian to straddle), so even with
+    `coast_max_s` passed no coast episode opens and the occluder run
+    stays lost exactly as without coasting."""
+    from steadycut.framing.subject_tracker import (
+        EquirectVideoCrops, TrackSeed, coasted_spans, stride_sample_times,
+        track_subject)
+    _src, occ_src, imu, _tex = sphere_scene
+    t_s, q_w = _attitudes(imu)
+    seed = TrackSeed(t=0.0, world_yaw_deg=_subject_world_yaw(0.0),
+                     world_pitch_deg=SEED_PITCH, size_deg=PATCH_DEG)
+    with EquirectVideoCrops(occ_src) as provider:
+        assert getattr(provider, "body_to_crop", None) is None
+        times = stride_sample_times(0.0, DUR, FPS, hz=10.0)
+        res = track_subject(provider, seed, t_s, q_w, times,
+                            coast_max_s=5.0)
+    s = res.samples
+    first_lost = next(x.t for x in s if x.lost)
+    print(f"\nocclusion+coast: first lost t={first_lost:.2f} "
+          f"n_coasted={res.stats.n_coasted} n_lost={res.stats.n_lost}")
+    assert res.stats.n_coasted == 0
+    assert coasted_spans(s) == []
+    assert first_lost <= OCC[0] + 0.15
+    assert all(x.lost for x in s if x.t > first_lost)
+
+
 # ---------------------------------------------------------- real footage (b)
 REAL_LRV = os.environ.get("STEADYCUT_T2_REAL_LRV", "")
 REAL_INSV = os.environ.get("STEADYCUT_T2_REAL_INSV", "")
@@ -2186,3 +2355,151 @@ def test_real_file006_seam_gap_refused_by_bridge_cap(nano_weights):
     assert b >= 539.0, seam
     # The 540 re-seed locks (samples just after it accepted).
     assert any(not x.lost for x in res.samples if 540.0 <= x.t < 545.0)
+
+
+@pytest.mark.skipif(not (FILE006_LRV and FILE006_INSV),
+                    reason="X4 ski coast gate is env-gated: set "
+                           "STEADYCUT_FILE006_LRV + STEADYCUT_FILE006_INSV")
+def test_real_file006_coast_relocks_after_seam(nano_weights):
+    """Real X4 ski file006 coast gate: single seed at 480 with
+    `coast_max_s=3.0`, the track must relock after the stitch-seam
+    traverse instead of staying lost to the end of the grid.
+
+    Measured on the repo venv (OpenCV 5.1.0, telemetry-parser
+    0.3.x per the pyproject pin): the 10 Hz appearance gate fails
+    at the seam (lock end 515.55 s, crop straddling the meridian),
+    coast episodes at the predicted direction carry the track
+    through, and accepted samples resume repeatedly (coasted spans
+    starting 515.55 s) until a later non-straddle failure ends the
+    track (529.16 s) -- coasting covers meridian straddles only, by
+    design, so that later loss is the pre-existing behaviour, not a
+    coast failure. The gate asserts the invariant (a coasted span
+    in the seam window followed by accepted samples), not a
+    build-specific lock time.
+
+    Reference errors are REPORTED (printed), with overlap counts:
+    the B540-seed forward reference (540-570 s) and the 30 Hz
+    locked reference (seed 480, coast off). On this footage the
+    coasted track ends before 540 s and the 30 Hz reference ends
+    before the first coasted sample, so both overlaps are empty
+    (n=0) today -- printed, not hidden. If a future change carries
+    the track into the B540 window, its p95 agreement there is
+    gated (<5 deg): reaching 540 s on the wrong subject must fail.
+
+    Build note: "both cv2 builds" measured identical OpenCV
+    5.1.0; the observed system-python divergence (lock end
+    527.46 s, seed direction 85 deg off) traces to
+    telemetry-parser 0.4.0 installed system-wide -- outside the
+    pyproject pin (<0.4) -- whose normalised_imu returns IMU axes
+    cyclically permuted, rotating every attitude-derived
+    direction. That is a pre-existing environment divergence,
+    unrelated to coasting; this gate is meaningful under the
+    pinned dependencies (the repo venv). Seed pixels and the
+    +60 ms sync offset are the measured file006 values (subject
+    px at t=480 and t=540 in the right lens)."""
+    import math as _math
+
+    from steadycut.framing.subject_coords import (
+        body_attitudes, body_dir_to_world_dir, dir_to_yaw_pitch,
+        sample_attitude, yaw_pitch_to_dir)
+    from steadycut.framing.subject_tracker import (
+        COAST_CONF, DualFisheyeVideoCrops, TrackSeed,
+        body_to_crop_for_profile, coasted_spans, stride_sample_times,
+        track_subject)
+    from steadycut.ingest.cameras.factory import fit_lens_circle
+    from steadycut.ingest.telemetry import read_telemetry
+    from steadycut.ingest.cameras import registry
+
+    ident = registry.identify(FILE006_INSV)
+    profile = ident.get("profile")
+    assert profile is not None
+    imu = read_telemetry(FILE006_INSV, profile=profile)
+    cap = cv2.VideoCapture(FILE006_LRV)
+    ok, frame0 = cap.read()
+    fps = float(cap.get(cv2.CAP_PROP_FPS)) or 29.97
+    cap.release()
+    assert ok
+    hw = frame0.shape[1] // 2
+    fit_r = fit_lens_circle(frame0[:, hw:])
+    cx, cy, r = fit_r["cx"], fit_r["cy"], fit_r["r"]
+    m = body_to_crop_for_profile(profile)
+    t_s, q_w = body_attitudes(imu.time_s, imu.gyro, profile.axis_map,
+                              sync_offset_ms=60.0)
+
+    def seed_from_px(t, px, py):
+        ox, oy = float(px) - cx, float(py) - cy
+        rho = max(float(np.hypot(ox, oy)), 1e-9)
+        inc = rho / r * _math.radians(90.300)
+        s = _math.sin(inc) / rho
+        d_prov = np.array([-ox * s, -oy * s, -_math.cos(inc)])
+        d_world = body_dir_to_world_dir(m.T @ d_prov,
+                                        sample_attitude(t_s, q_w, t))
+        sy, sp = dir_to_yaw_pitch(d_world)
+        return TrackSeed(t=float(t), world_yaw_deg=float(sy),
+                         world_pitch_deg=float(sp), size_deg=20.0)
+
+    def angle_deg(a, b):
+        da = yaw_pitch_to_dir(a.yaw_deg, a.pitch_deg)
+        db = yaw_pitch_to_dir(b.yaw_deg, b.pitch_deg)
+        return float(np.degrees(np.arccos(np.clip(da @ db, -1, 1))))
+
+    def overlap_p95(samples, ref_samples):
+        errs = []
+        refs = [(x.t, x) for x in ref_samples if not x.lost]
+        for x in samples:
+            if x.lost:
+                continue
+            near = min(refs, key=lambda tx: abs(tx[0] - x.t), default=None)
+            if near is not None and abs(near[0] - x.t) <= 0.06:
+                errs.append(angle_deg(x, near[1]))
+        if not errs:
+            return 0, None
+        return len(errs), float(np.percentile(errs, 95))
+
+    seed480 = seed_from_px(480.0, 112.0, 453.0)
+    times = stride_sample_times(480.0, 570.0, fps, hz=10.0)
+    with DualFisheyeVideoCrops(FILE006_LRV, t0=0.0, body_to_crop=m) as prov:
+        prov.fps = fps
+        res = track_subject(prov, seed480, t_s, q_w, times,
+                            coast_max_s=3.0)
+    spans = coasted_spans(res.samples)
+    print(f"\nX4 ski file006 coast: spans {spans}, n_coasted="
+          f"{res.stats.n_coasted}, n_lost={res.stats.n_lost}, "
+          f"stats spans {res.stats.coasted_spans}")
+    assert res.stats.n_coasted > 0
+    assert tuple(spans) == res.stats.coasted_spans
+    assert all(x.conf == COAST_CONF for x in res.samples if x.coasted)
+    seam = [sp for sp in spans if 513.0 <= sp[0] <= 530.0]
+    assert seam, spans
+    # Relock: accepted (measured) samples resume after the first
+    # seam coast span -- the track does not stay lost.
+    after = [x for x in res.samples
+             if x.t > seam[0][1] and not x.lost and not x.coasted]
+    assert after, spans
+    print(f"X4 ski file006 coast: first relock at {after[0].t:.2f} s, "
+          f"last accepted at {after[-1].t:.2f} s")
+
+    # B540-seed reference (forward, coast off).
+    seed540 = seed_from_px(540.0, 503.0, 662.0)
+    times540 = stride_sample_times(540.0, 570.0, fps, hz=10.0)
+    with DualFisheyeVideoCrops(FILE006_LRV, t0=0.0, body_to_crop=m) as prov:
+        prov.fps = fps
+        ref540 = track_subject(prov, seed540, t_s, q_w, times540)
+    n540, p95_540 = overlap_p95(
+        [x for x in res.samples if x.t >= 540.0], ref540.samples)
+    print(f"X4 ski file006 coast vs B540 reference: overlap n={n540}, "
+          f"p95={p95_540}")
+    assert n540 == 0 or (p95_540 is not None and p95_540 < 5.0)
+
+    # 30 Hz locked reference (seed 480, coast off), reported over
+    # the coasted span.
+    times30 = stride_sample_times(480.0, 535.0, fps, hz=30.0)
+    with DualFisheyeVideoCrops(FILE006_LRV, t0=0.0, body_to_crop=m) as prov:
+        prov.fps = fps
+        ref30 = track_subject(prov, seed480, t_s, q_w, times30)
+    n30, p95_30 = overlap_p95(
+        [x for x in res.samples if x.coasted], ref30.samples)
+    print(f"X4 ski file006 coasted vs 30Hz reference: overlap n={n30}, "
+          f"p95={p95_30} (30Hz locked to "
+          f"{max((x.t for x in ref30.samples if not x.lost), default=None)})")
+    assert n30 == 0 or p95_30 is not None

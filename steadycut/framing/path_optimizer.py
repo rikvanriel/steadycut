@@ -473,6 +473,7 @@ class WanderConstraints:
     iters: int = 800       # Adam budget; the warm start does the travel
     step_deg: float = 0.5
     bridged: np.ndarray | None = None  # accepted-but-not-measured (slerp) samples
+    coasted: np.ndarray | None = None  # accepted-but-not-measured (predicted) samples
 
 
 @dataclass
@@ -483,11 +484,13 @@ class WanderResult:
     exists across a gap); `segment_id` is -1 there and otherwise the
     index of the accepted run the sample belongs to.  Subject yaw is
     unwrapped per segment.  `accepted` includes bridged samples
-    (slerp interpolations, `bridged=True`): they join segments and
-    carry an aim, but they are not measured lock -- `wander_metrics`
-    reports them separately (`measured`/`bridged`/`bridged_spans`).
-    Hand-built results may omit `bridged` (empty default), which
-    metrics read as no bridged samples.
+    (slerp interpolations, `bridged=True`) and coasted samples
+    (forward predictions through a meridian straddle,
+    `coasted=True`): they join segments and carry an aim, but they
+    are not measured lock -- `wander_metrics` reports them
+    separately (`measured`/`bridged`/`coasted` and spans).
+    Hand-built results may omit `bridged`/`coasted` (empty
+    defaults), which metrics read as no such samples.
     """
 
     times: np.ndarray
@@ -506,6 +509,7 @@ class WanderResult:
     wall_s: float = 0.0
     report: dict = field(default_factory=dict)
     bridged: np.ndarray = field(default_factory=lambda: np.zeros(0, bool))
+    coasted: np.ndarray = field(default_factory=lambda: np.zeros(0, bool))
 
     def segments(self):
         """Per-segment aim anchors [(t, yaw_deg, pitch_deg), ...].
@@ -538,6 +542,7 @@ def _validate_wander(c: WanderConstraints):
                           and np.all(np.isfinite(sp[acc]))):
         raise ValueError("accepted subject angles must be finite")
     bridged = getattr(c, "bridged", None)
+    b = None
     if bridged is not None:
         b = np.asarray(bridged, bool)
         if len(b) != len(t):
@@ -545,6 +550,16 @@ def _validate_wander(c: WanderConstraints):
         if np.any(b & ~acc):
             raise ValueError("bridged samples must be accepted "
                              "(not lost): bridged+lost is a contradiction")
+    coasted = getattr(c, "coasted", None)
+    if coasted is not None:
+        co = np.asarray(coasted, bool)
+        if len(co) != len(t):
+            raise ValueError("wander coasted must align with the samples")
+        if np.any(co & ~acc):
+            raise ValueError("coasted samples must be accepted "
+                             "(not lost): coasted+lost is a contradiction")
+        if b is not None and np.any(co & b):
+            raise ValueError("a sample cannot be both bridged and coasted")
     if not np.all(np.isfinite(t)):
         raise ValueError("wander times must be finite")
     if not (0.0 < float(c.h_fov_deg) < 180.0):
@@ -565,16 +580,20 @@ def _validate_wander(c: WanderConstraints):
     return t, sy, sp, acc
 
 
-def _bridged_of(c, n):
-    """Bridged flags aligned with the samples (all False when unset).
+def _flag_of(c, name, n):
+    """`name` flags aligned with the samples (all False when unset).
 
     Assumes `_validate_wander` has already checked alignment and the
-    bridged=>accepted invariant when `c.bridged` is given.
+    flag=>accepted invariant when the flag is given.
     """
-    b = getattr(c, "bridged", None)
+    b = getattr(c, name, None)
     if b is None:
         return np.zeros(n, bool)
     return np.asarray(b, bool)
+
+
+def _bridged_of(c, n):
+    return _flag_of(c, "bridged", n)
 
 
 def _segments_of(acc):
@@ -999,7 +1018,8 @@ def solve_wander(c: WanderConstraints) -> WanderResult:
         slew_deg_s=float(c.slew_deg_s),
         hard_margin_frac=float(c.hard_margin_frac),
         wall_s=_time.perf_counter() - t0,
-        bridged=_bridged_of(c, n))
+        bridged=_bridged_of(c, n),
+        coasted=_flag_of(c, "coasted", n))
     # One metrics pass, after wall_s is final (its controller_wall
     # fields describe the solve, not the metric arithmetic).
     res.report = wander_metrics(res)
@@ -1011,23 +1031,32 @@ def solve_wander_from_samples(samples, start=0.0, **kw) -> WanderResult:
 
     Times are shifted by `start` (the clip start on the media clock),
     matching `track_to_aim_anchors`; lost samples break segments.
-    Samples carrying `bridged=True` (T3 v1 bridged spans; absent on
-    duck-typed samples, read as False) are accepted -- they join
-    segments -- but are reported separately in the result/report
-    (`bridged`, `report["bridged"]`/`["bridged_spans"]`/`["measured"]`),
+    Samples carrying `bridged=True` (T3 v1 bridged spans) or
+    `coasted=True` (predicted spans through a meridian straddle;
+    both absent on duck-typed samples, read as False) are accepted
+    -- they join segments -- but are reported separately in the
+    result/report (`bridged`/`coasted`,
+    `report["bridged"]`/`["coasted"]` and spans, `["measured"]`),
     never as measured lock. Extra keywords are `WanderConstraints`
-    fields (`bridged` in `kw` conflicts with the sample flags and is
-    refused by the dataclass duplicate-keyword error).
+    fields (`bridged`/`coasted` in `kw` conflict with the sample
+    flags and are refused by the dataclass duplicate-keyword error).
     """
     samples = list(samples)
     if any(getattr(s, "bridged", False) and s.lost for s in samples):
         raise ValueError("bridged sample cannot also be lost")
+    if any(getattr(s, "coasted", False) and s.lost for s in samples):
+        raise ValueError("coasted sample cannot also be lost")
+    if any(getattr(s, "bridged", False) and getattr(s, "coasted", False)
+           for s in samples):
+        raise ValueError("a sample cannot be both bridged and coasted")
     c = WanderConstraints(
         times=np.array([float(s.t) - float(start) for s in samples]),
         subject_yaw_deg=np.array([float(s.yaw_deg) for s in samples]),
         subject_pitch_deg=np.array([float(s.pitch_deg) for s in samples]),
         accepted=np.array([not s.lost for s in samples], dtype=bool),
         bridged=np.array([bool(getattr(s, "bridged", False))
+                          for s in samples], dtype=bool),
+        coasted=np.array([bool(getattr(s, "coasted", False))
                           for s in samples], dtype=bool),
         **kw)
     return solve_wander(c)
@@ -1098,9 +1127,10 @@ def wander_metrics(res: WanderResult) -> dict:
     only; occupancy is compared against the implied target, not
     gated to a peaked Gaussian the flat band deliberately lacks.
     `accepted` counts every sample carrying an aim (measured lock
-    plus bridged slerp interpolations); `measured` is accepted minus
-    bridged, and bridged samples are reported by count and span so
-    they are never passed off as measured lock.
+    plus bridged slerp interpolations plus coasted predictions);
+    `measured` is accepted minus bridged minus coasted, and
+    bridged/coasted samples are reported by count and span so they
+    are never passed off as measured lock.
     """
     acc = np.asarray(res.accepted, bool)
     n = int(len(acc))
@@ -1113,19 +1143,35 @@ def wander_metrics(res: WanderResult) -> dict:
     if np.any(bridged_arr & ~acc):
         raise ValueError("bridged samples must be accepted "
                          "(not lost): bridged+lost is a contradiction")
+    coasted_arr = np.asarray(getattr(res, "coasted", np.zeros(0, bool)), bool)
+    if coasted_arr.size == 0:
+        coasted_arr = np.zeros(n, bool)
+    elif coasted_arr.size != n:
+        raise ValueError("wander result coasted must align with the samples")
+    if np.any(coasted_arr & ~acc):
+        raise ValueError("coasted samples must be accepted "
+                         "(not lost): coasted+lost is a contradiction")
+    if np.any(coasted_arr & bridged_arr):
+        raise ValueError("a sample cannot be both bridged and coasted")
     n_bridged = int(bridged_arr.sum())
-    bridged_spans = []
-    _b_start = None
-    for i in range(n):
-        if bridged_arr[i] and _b_start is None:
-            _b_start = i
-        elif not bridged_arr[i] and _b_start is not None:
-            bridged_spans.append((float(res.times[_b_start]),
-                                  float(res.times[i - 1])))
-            _b_start = None
-    if _b_start is not None:
-        bridged_spans.append((float(res.times[_b_start]),
-                              float(res.times[n - 1])))
+    n_coasted = int(coasted_arr.sum())
+
+    def _flag_spans(arr):
+        spans, _start = [], None
+        for i in range(n):
+            if arr[i] and _start is None:
+                _start = i
+            elif not arr[i] and _start is not None:
+                spans.append((float(res.times[_start]),
+                              float(res.times[i - 1])))
+                _start = None
+        if _start is not None:
+            spans.append((float(res.times[_start]),
+                          float(res.times[n - 1])))
+        return spans
+
+    bridged_spans = _flag_spans(bridged_arr)
+    coasted_spans = _flag_spans(coasted_arr)
     spans = []
     for sid in sorted(set(int(s) for s in res.segment_id if s >= 0)):
         m = res.segment_id == sid
@@ -1153,9 +1199,11 @@ def wander_metrics(res: WanderResult) -> dict:
     return {
         "samples": n,
         "accepted": n_acc,
-        "measured": n_acc - n_bridged,
+        "measured": n_acc - n_bridged - n_coasted,
         "bridged": n_bridged,
         "bridged_spans": bridged_spans,
+        "coasted": n_coasted,
+        "coasted_spans": coasted_spans,
         "lost": n - n_acc,
         "lost_pct": float(100.0 * (n - n_acc) / n) if n else 0.0,
         "lost_spans": lost_spans,

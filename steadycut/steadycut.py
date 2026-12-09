@@ -1063,11 +1063,17 @@ def main(argv=None) -> int:
             cert["subject_track_lost_spans_s"] = [
                 [s0, s1] for s0, s1 in subj_lost_spans]
             from steadycut.framing.subject_tracker import (
-                bridged_spans as _bridged_spans, load_track as _load_track)
+                bridged_spans as _bridged_spans,
+                coasted_spans as _coasted_spans,
+                load_track as _load_track)
+            _subj_track = _load_track(a.subject_track)
             _subj_bridged = [
                 [b0 - spec.start, b1 - spec.start]
-                for b0, b1 in _bridged_spans(_load_track(a.subject_track))]
+                for b0, b1 in _bridged_spans(_subj_track)]
             cert["subject_track_bridged_spans_s"] = _subj_bridged
+            cert["subject_track_coasted_spans_s"] = [
+                [c0 - spec.start, c1 - spec.start]
+                for c0, c1 in _coasted_spans(_subj_track)]
             cert["subject_track_gap_policy"] = (
                 "slerp_bridge_within_cap_else_interpolate_between_bracketing_accepted_anchors"
                 if _subj_bridged else
@@ -1078,7 +1084,8 @@ def main(argv=None) -> int:
                 cert["absolute_aim_gravity_levelled_in_coverage"] = True
             print(f"CLI| subject track {n_anchors} anchors "
                   f"({len(subj_lost_spans)} lost spans, "
-                  f"{len(_subj_bridged)} bridged spans, world aim)")
+                  f"{len(_subj_bridged)} bridged spans, "
+                  f"{len(cert['subject_track_coasted_spans_s'])} coasted spans, world aim)")
         elif a.absolute_aim_track:
             am = (spec.profile.axis_map
                   if spec.profile is not None else None)
