@@ -191,47 +191,23 @@ def apply_absolute_aim_track(pts, track_path, imu, axis_map, offset_ms,
 
     Gravity: inside coverage each point's roll also carries that
     point's gravity tilt (`apply_absolute_aim`), from gravity-up in
-    WORLD built directly from the accel median over the first 30 s
-    of the file: reorder the median to body (right, up, forward)
-    components `(gx, gy, gz)` (the columns `level.tilt_from_gravity`
-    reads), then `up = normalize(-gx, gy, gz)`. The x sign is the
-    roll sign `measure_shift` settles -- at zero pitch tilt this is
-    the earlier `(sin theta, cos theta, 0)` with theta the
-    `measure_shift` reading on the same median -- and the y/z signs
-    are the pitch fixture's, so the vector form is exact for a
-    combined pitch+roll tilt whenever the median stands for the
-    WORLD-origin attitude (see the caveat below). Reconstructing
-    the up from the two scalar tilts instead,
-    `view_matrix(0, -pitch_tilt, roll_tilt).T @ (0, 1, 0) =
-    (sin r, cos p cos r, sin p cos r)`, is exact only when pitch or
-    roll is zero: the correct components are
-    `(cos p sin r, cos p cos r, sin p)`, and the difference left
-    1.87 deg of gravity tilt for roll 20 / pitch 15, up to
-    16.86 deg for roll 30 / pitch 30 and up to 26.61 deg for
-    roll 66 / pitch 10 across aim yaw 0/30/45/90 at aim pitch 0/30
-    (gate: `test_apply_absolute_aim_track_gravity_combined_pitch_roll`).
-    Dropping the pitch component entirely (theta-only) left
-    10.73/13.80/15.00/17.19 deg at aim 45/0, 45/30, 90/0, 90/30 for
-    a 15 deg pitched origin (gate:
-    `test_apply_absolute_aim_track_gravity_pitched_origin`). That is the
-    same theta the POV static shift adds on-axis, so the covered
-    segment meets the shifted outside segment without the
-    mount-roll snap a WORLD-only composition would leave at the
-    coverage edges.
-
-    Source caveat, stated plainly: the vector above is the MEDIAN
-    accel over the first 30 s of the file, NOT the attitude at
-    the first IMU sample where WORLD is anchored. If the head
-    moves inside that window the median is a window attitude,
-    not the origin attitude, and the levelling is only as good
-    as that approximation. (A median of accel expressed in WORLD
-    over the coverage window would not have this mismatch; that
-    is follow-up work, not done here.) The raw accel vector is
-    NOT used unchanged as the world up: for a mount
-    `measure_shift` reads as +theta its body-frame x component
-    has the opposite sign to the world-frame up the probe
-    convention names, so only x is negated -- using the vector
-    raw would double the tilt instead of removing it.
+    WORLD built from the accel over the coverage window expressed
+    in WORLD per sample (`_coverage_gravity_up_world`): reorder
+    each sample to body (right, up, forward) components
+    `(gx, gy, gz)` (the columns `level.tilt_from_gravity`
+    reads), take `(-gx, gy, gz)`, rotate by that sample's attitude,
+    and median. The x sign is the roll sign `measure_shift` settles
+    -- at zero pitch tilt this is the earlier `(sin theta, cos theta, 0)`
+    with theta the `measure_shift` reading on the same median -- and
+    the y/z signs are the pitch fixture's. Expressing the median in
+    WORLD matters whenever the head moves inside the window: a
+    raw accel median over the first 30 s of the file, treated as
+    the WORLD-origin attitude, is only exact when that
+    median stands for the origin attitude, which real head motion
+    breaks (measured on X4 ski footage: the two ups differ by
+    54 deg and absolute-aim renders levelled to the raw median sit
+    ~35 deg rolled). The raw-median form remains the fallback when
+    the coverage window holds no usable sample.
     """
     from steadycut.framing.subject_coords import (
         apply_absolute_aim, body_attitudes)
@@ -239,6 +215,51 @@ def apply_absolute_aim_track(pts, track_path, imu, axis_map, offset_ms,
                      for t, y, p in json.load(open(track_path)))
     return _apply_world_aim_anchors(pts, anchors, imu, axis_map,
                                     offset_ms, start=start)
+
+
+def _coverage_gravity_up_world(imu, cols, q_w, anchors, start):
+    """Gravity-up in WORLD from accel expressed in WORLD per sample.
+
+    Each accel sample in the coverage window (anchor span, absolute
+    media times) is reordered to the settled body convention
+    `(-gx, gy, gz)` (`level.tilt_from_gravity`'s frame, the one
+    `measure_shift` levelling is validated in), rotated to WORLD by
+    that sample's own attitude, and the component-wise median over
+    the window is the world up. Expressing the median in WORLD is
+    the point: the first-30-s raw median stands for the WORLD-origin
+    attitude only when the head barely moves in that window -- on
+    real footage it does not (X4 ski footage: raw-median up is
+    ~54 deg from the world-expressed median, and absolute-aim
+    renders levelled to it sit ~35 deg rolled while the base path
+    levels). Returns None (caller falls back to the raw median)
+    when the window holds no usable sample or the rotated vectors
+    cancel (median norm < 0.5: rotating-head fixtures whose raw
+    accel is constant in BODY by construction).
+    """
+    from steadycut.framing.subject_coords import body_dir_to_world_dir
+    times = np.asarray(imu.time_s, float)
+    lo = anchors[0][0] + start
+    hi = anchors[-1][0] + start
+    sel = np.flatnonzero((times >= lo) & (times <= hi))
+    if sel.size < 2:
+        return None
+    step = max(1, sel.size // 4000)
+    sel = sel[::step]
+    acc = np.asarray(imu.accel, float)[sel]
+    if not np.all(np.isfinite(acc)):
+        return None
+    v = np.column_stack([-acc[:, cols[0]], acc[:, cols[1]],
+                         acc[:, cols[2]]])
+    n = np.linalg.norm(v, axis=1, keepdims=True)
+    if not np.all(n > 0):
+        return None
+    v = v / n
+    w = body_dir_to_world_dir(v, q_w[sel])
+    med = np.median(w, axis=0)
+    norm = float(np.linalg.norm(med))
+    if norm < 0.5 or not np.isfinite(norm):
+        return None
+    return med / norm
 
 
 def _apply_world_aim_anchors(pts, anchors, imu, axis_map, offset_ms,
@@ -277,8 +298,12 @@ def _apply_world_aim_anchors(pts, anchors, imu, axis_map, offset_ms,
             "first 30 s of the file")
     cols = [axis_map.pitch[0], axis_map.yaw[0], axis_map.roll[0]]
     gx, gy, gz = (float(g_median[c]) for c in cols)
-    gravity_up_world = np.array([-gx, gy, gz])
-    gravity_up_world /= float(np.linalg.norm(gravity_up_world))
+    fallback_up = np.array([-gx, gy, gz])
+    fallback_up /= float(np.linalg.norm(fallback_up))
+    gravity_up_world = _coverage_gravity_up_world(
+        imu, cols, q_w, anchors, start)
+    if gravity_up_world is None:
+        gravity_up_world = fallback_up
     out, covered = apply_absolute_aim(
         pts, [(t + start, y, p) for t, y, p in anchors],
         t_stamps, q_w, time_offset=start,

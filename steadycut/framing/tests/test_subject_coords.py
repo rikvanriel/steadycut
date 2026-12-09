@@ -569,6 +569,68 @@ def test_apply_absolute_aim_track_gravity_pitched_origin(tmp_path):
                 f"unexpectedly passes the pitched-origin gate")
 
 
+def test_apply_absolute_aim_track_gravity_rotating_head(tmp_path):
+    """Head rotating inside the window: WORLD-expressed accel median.
+
+    Body pitches at a constant rate throughout (80 deg over the
+    4 s window) while accel is synthesised per sample from one
+    fixed WORLD up, inverted through the settled body convention
+    (-gx, gy, gz). The raw accel median over the window is a
+    mid-swing body attitude read as WORLD (the pre-fix sourcing):
+    it differs from the true up by tens of degrees, and renders
+    levelled to it sit rolled by that much. Per-sample WORLD
+    expression recovers the true up exactly (zero gyro integration
+    error: constant rate), so covered points keep the true up on
+    camera up within tolerance at several aim yaws/pitches. At the
+    pre-fix sourcing this fails by >20 deg.
+    """
+    from types import SimpleNamespace
+
+    from steadycut.framing.subject_coords import (
+        body_attitudes, sample_attitude, view_matrix,
+        world_to_body_dir)
+    from steadycut.steadycut import apply_absolute_aim_track
+    from steadycut.testing.synthetic_profile import AXIS
+
+    def _dir(pitch_deg, roll_deg):
+        p, r = np.radians(pitch_deg), np.radians(roll_deg)
+        return np.array([np.cos(p) * np.sin(r), np.cos(p) * np.cos(r),
+                         np.sin(p)])
+    t = np.arange(0.0, 4.0, 0.005)
+    gyro = np.zeros((len(t), 3))
+    # AXIS pitch = (2, -1): body pitch rate = -raw col2, so raw
+    # col2 = -20 deg/s gives body pitch rate +20 deg/s about x
+    # (body_attitudes/integrate take degrees/second).
+    gyro[:, AXIS.pitch[0]] = -20.0
+    t_stamps, q_w = body_attitudes(t, gyro, AXIS)
+    up_true = _dir(15.0, 20.0)  # (cos p sin r, cos p cos r, sin p)
+    body = (world_to_body_dir(np.tile(up_true, (len(t), 1)), q_w)
+            * 9.81)
+    acc = np.zeros((len(t), 3))
+    # invert levelconv body (-gx, gy, gz) = body * 9.81
+    acc[:, AXIS.pitch[0]] = -body[:, 0]
+    acc[:, AXIS.yaw[0]] = body[:, 1]
+    acc[:, AXIS.roll[0]] = body[:, 2]
+    imu = SimpleNamespace(time_s=t, gyro=gyro, accel=acc,
+                          battery=None)
+    pts = [ControlPoint(tt, 0.0, 0.0, 0.0) for tt in
+           (0.5, 1.5, 2.5, 3.5)]
+    for yaw, pitch in ((0.0, 0.0), (45.0, 0.0), (45.0, 30.0),
+                       (-90.0, 10.0), (120.0, -20.0)):
+        tp = tmp_path / "anchors.json"
+        tp.write_text(json.dumps(
+            [[0.0, yaw, pitch], [4.0, yaw, pitch]]))
+        out, _n, _cov, _covered = apply_absolute_aim_track(
+            list(pts), str(tp), imu, AXIS, 0.0)
+        for pt in out:
+            tc = pt.t
+            q = sample_attitude(t_stamps, q_w, tc)
+            uc = view_matrix(pt.yaw, pt.pitch, pt.roll) @ \
+                world_to_body_dir(up_true, q)
+            tilt = float(np.degrees(np.arctan2(uc[0], uc[1])))
+            assert abs(tilt) < 1.0, (yaw, pitch, tc, tilt)
+
+
 def test_apply_absolute_aim_track_gravity_combined_pitch_roll(tmp_path):
     """CLI sourcing, combined pitch+roll: the up must come from the
     accel vector, not from scalar tilts.
