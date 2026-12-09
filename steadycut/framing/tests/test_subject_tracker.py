@@ -1261,21 +1261,146 @@ def test_lrv_seam_crossing_keeps_lock(nano_weights, tmp_path):
     assert max(steps) < 5.0
 
 
+def test_body_to_crop_for_profile():
+    from types import SimpleNamespace
+
+    from steadycut.framing.subject_tracker import body_to_crop_for_profile
+    from steadycut.testing.synthetic_profile import SYNTH_PROFILE
+    m = body_to_crop_for_profile(SYNTH_PROFILE)
+    assert np.allclose(m, np.diag([-1.0, 1.0, -1.0]))
+    front = SimpleNamespace(lens=SimpleNamespace(
+        projection="dfisheye", stack_order="front_first"))
+    assert np.allclose(body_to_crop_for_profile(front), np.eye(3))
+    eq = SimpleNamespace(lens=SimpleNamespace(
+        projection="equirect", stack_order="rear_first"))
+    assert np.allclose(body_to_crop_for_profile(eq), np.eye(3))
+
+
+def test_lens_pixel_body_dir_rear_first():
+    from steadycut.framing.subject_tracker import (
+        body_to_crop_for_profile, lens_pixel_body_dir)
+    from steadycut.testing.synthetic_profile import SYNTH_PROFILE
+    m = body_to_crop_for_profile(SYNTH_PROFILE)
+    centre = lens_pixel_body_dir(416, 416, (416, 416, 416), 91.065, m)
+    assert np.allclose(centre, [0, 0, -1], atol=1e-9)
+    plain = lens_pixel_body_dir(416, 416, (416, 416, 416), 91.065)
+    assert np.allclose(plain, [0, 0, 1], atol=1e-9)
+
+
+def test_dual_fisheye_rear_first_track_aim_renders_subject_centre(
+        nano_weights, tmp_path):
+    """Rear-first X4 frame order: LRV-left (stream1) is the sphere-back lens.
+
+    The LRV dual frame is the usual fixture (left half = provider
+    front lens, subject at provider yaw 70 -> 110); on a rear-first
+    body that lens is stream1, which the dfisheye stack feeds as the
+    BACK input, so the subject's BODY yaw is provider yaw + 180. The
+    provider is given the profile-derived BODY->provider rotation;
+    tracking must then recover the subject in BODY yaw (-110 -> -70)
+    and the aim must render the patch at the frame centre through
+    the dfisheye stack [stream1, stream0]. At 9e62d303 (no provider
+    frame conversion) this fails: crop centres are requested in the
+    wrong frame and the tracked subject sits opposite.
+    """
+    from steadycut.framing.subject_coords import yaw_pitch_to_dir
+    from steadycut.framing.subject_tracker import (
+        DualFisheyeVideoCrops, TrackSeed, body_to_crop_for_profile,
+        stride_sample_times, track_subject, write_track)
+    from steadycut.testing.synthetic_profile import SYNTH_PROFILE
+
+    tex = _texture()
+    src = tmp_path / "dual.mp4"
+    _write_video(src, [_dual_frame(k / FPS, tex)
+                       for k in range(NFRAMES + 2)], 1664, 832)
+    hz = 1000.0
+    t_ = np.arange(int((DUR + 1) * hz)) / hz
+    imu = Telemetry(time_s=t_, gyro=np.zeros((len(t_), 3)),
+                    accel=np.column_stack([np.full(len(t_), 9.81),
+                                           np.zeros(len(t_)),
+                                           np.zeros(len(t_))]),
+                    model="synthetic")
+    from steadycut.framing.subject_coords import body_attitudes
+    from steadycut.testing.synthetic_profile import AXIS
+    t_s, q_w = body_attitudes(imu.time_s, imu.gyro, AXIS)
+    seed = TrackSeed(t=0.0, world_yaw_deg=-110.0, world_pitch_deg=0.0,
+                     size_deg=PATCH_DEG)
+    m = body_to_crop_for_profile(SYNTH_PROFILE)
+    with DualFisheyeVideoCrops(src, body_to_crop=m) as provider:
+        times = stride_sample_times(0.0, DUR, FPS, hz=10.0)
+        res = track_subject(provider, seed, t_s, q_w, times)
+    errs = []
+    for s in res.samples:
+        gt = yaw_pitch_to_dir(-110.0 + 40.0 * (s.t / DUR), 0.0)
+        got = yaw_pitch_to_dir(s.yaw_deg, s.pitch_deg)
+        errs.append(float(np.degrees(np.arccos(np.clip(gt @ got, -1, 1)))))
+    assert res.stats.n_lost == 0
+    assert np.median(errs) < 2.0 and max(errs) < 5.0
+
+    track_path = write_track(tmp_path / "track.json", res.samples)
+    from steadycut.steadycut import apply_subject_track
+    from steadycut.render.reframe import ControlPoint
+    base = [ControlPoint(t=0.0, yaw=0.0, pitch=0.0, roll=0.0, fov=120.0),
+            ControlPoint(t=DUR, yaw=0.0, pitch=0.0, roll=0.0, fov=120.0)]
+    aim, n_anchors, _, _, _ = apply_subject_track(base, track_path, imu,
+                                                  AXIS, 0.0)
+    assert n_anchors > 0
+    # Gate away from the provider-yaw-90 stitch seam (t=1.5 would put
+    # the patch meridian-split across both lenses).
+    t_mid = 0.75
+    pt = min(aim, key=lambda p: abs(p.t - t_mid))
+
+    # INSV-like dual stream: stream0 = back lens, stream1 = front lens
+    # (rear-first stack [1, 0] into the dfisheye filter).
+    f_mid = _dual_frame(t_mid, tex)
+    back_png, front_png = tmp_path / "back.png", tmp_path / "front.png"
+    cv2.imwrite(str(back_png), f_mid[:, 832:])
+    cv2.imwrite(str(front_png), f_mid[:, :832])
+    insv = tmp_path / "dual_stream.mp4"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-y",
+         "-loop", "1", "-framerate", str(FPS), "-i", str(back_png),
+         "-loop", "1", "-framerate", str(FPS), "-i", str(front_png),
+         "-map", "0:v", "-map", "1:v", "-t", "1",
+         "-c:v", "libx264", "-crf", "0", "-pix_fmt", "yuv420p",
+         str(insv)], check=True)
+    from steadycut.core.pipeline import ClipSpec, render_path
+    from steadycut.render.stitch import StitchSpec
+    spec = ClipSpec(source=str(insv), start=0.0, duration=1.0,
+                    framing_pitch=0.0, fov=120.0, size=(960, 720),
+                    profile=SYNTH_PROFILE,
+                    stitch=StitchSpec(method="legacy"))
+    const = [ControlPoint(t=0.0, yaw=pt.yaw, pitch=pt.pitch,
+                          roll=pt.roll, fov=120.0),
+             ControlPoint(t=1.0, yaw=pt.yaw, pitch=pt.pitch,
+                          roll=pt.roll, fov=120.0)]
+    out_mp4 = tmp_path / "gate.mp4"
+    render_path(spec, const, str(out_mp4))
+    png = tmp_path / "gate.png"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", "0.5",
+                    "-i", str(out_mp4), "-frames:v", "1", str(png)],
+                   check=True)
+    frame = cv2.imread(str(png), cv2.IMREAD_GRAYSCALE)
+    assert frame is not None and frame.shape == (720, 960)
+    # Background is flat 31 grey; the patch texture is bright random.
+    mask = (frame > 70).astype(np.uint8)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE,
+                            np.ones((5, 5), np.uint8))
+    n_cc, _, stats, cents = cv2.connectedComponentsWithStats(mask, 8)
+    assert n_cc > 1
+    big = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    area = int(stats[big, cv2.CC_STAT_AREA])
+    cx, cy = [float(v) for v in cents[big]]
+    print(f"\nrear-first gate: patch area {area} at ({cx:.0f}, {cy:.0f})")
+    assert area > 500
+    assert abs(cx - 480) < 70 and abs(cy - 360) < 70
+
+
 # ---------------------------------------------------------- real footage (b)
 REAL_LRV = os.environ.get("STEADYCUT_T2_REAL_LRV", "")
 REAL_INSV = os.environ.get("STEADYCUT_T2_REAL_INSV", "")
 REAL_LABELS = os.environ.get(
     "STEADYCUT_T2_LABELS",
     str(REPO / "experiments" / "subject_tracking_labels.json"))
-
-
-def _helmet_body_dir(href, circle, half_fov_deg):
-    cx, cy, r = circle
-    ox, oy = href[0] - cx, href[1] - cy
-    rho = max(float(np.hypot(ox, oy)), 1e-9)
-    inc = rho / r * np.radians(half_fov_deg)
-    s = np.sin(inc) / rho
-    return np.array([ox * s, -oy * s, np.cos(inc)])
 
 
 @pytest.mark.skipif(not REAL_LRV,
@@ -1287,7 +1412,8 @@ def test_real_lrv_segment_vs_t0_labels(nano_weights, tmp_path):
         body_attitudes, body_dir_to_world_dir, sample_attitude,
         yaw_pitch_to_dir)
     from steadycut.framing.subject_tracker import (
-        DualFisheyeVideoCrops, TrackSeed, track_subject)
+        DualFisheyeVideoCrops, TrackSeed, body_to_crop_for_profile,
+        lens_pixel_body_dir, track_subject)
     from steadycut.ingest.cameras.factory import fit_lens_circle
     from steadycut.ingest.telemetry import read_telemetry
     from steadycut.ingest.cameras import registry
@@ -1348,7 +1474,9 @@ def test_real_lrv_segment_vs_t0_labels(nano_weights, tmp_path):
                               sync_offset_ms=sync_offset_ms)
     seed_lab = seg[0]
     t_seed = seed_lab["frame"] / fps
-    d_body = _helmet_body_dir(seed_lab["href"], circle, half_fov)
+    m_b2c = body_to_crop_for_profile(profile)
+    d_body = lens_pixel_body_dir(seed_lab["href"][0], seed_lab["href"][1],
+                                 circle, half_fov, m_b2c)
     d_world = body_dir_to_world_dir(
         d_body, sample_attitude(t_s, q_w, t_seed))
     from steadycut.framing.subject_coords import dir_to_yaw_pitch
@@ -1361,7 +1489,7 @@ def test_real_lrv_segment_vs_t0_labels(nano_weights, tmp_path):
     stride = max(1, int(round(fps / 10.0)))
     times = [f / fps for f in range(seed_lab["frame"],
                                     seg[-1]["frame"] + 1, stride)]
-    with DualFisheyeVideoCrops(lrv) as provider:
+    with DualFisheyeVideoCrops(lrv, body_to_crop=m_b2c) as provider:
         # Provider stamps frame i at i/fps; align its fps to the labels'.
         provider.fps = fps
         res = track_subject(provider, seed, t_s, q_w, times)
@@ -1375,7 +1503,8 @@ def test_real_lrv_segment_vs_t0_labels(nano_weights, tmp_path):
         _t, s = min(by_time, key=lambda ts: abs(ts[0] - t_lab))
         if abs(s.t - t_lab) > 1.5 / fps:
             continue
-        d_lab_b = _helmet_body_dir(lab["href"], circle, half_fov)
+        d_lab_b = lens_pixel_body_dir(lab["href"][0], lab["href"][1],
+                                      circle, half_fov, m_b2c)
         d_lab_w = body_dir_to_world_dir(
             d_lab_b, sample_attitude(t_s, q_w, t_lab))
         d_trk = yaw_pitch_to_dir(s.yaw_deg, s.pitch_deg)

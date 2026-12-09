@@ -359,27 +359,91 @@ class EquirectVideoCrops(_SequentialVideoCrops):
                          borderMode=cv2.BORDER_WRAP)
 
 
+def body_to_crop_for_profile(profile):
+    """BODY -> provider-frame signed permutation for a camera profile.
+
+    BODY is the attitude frame of `subject_coords.body_attitudes` (the
+    measured axis map aligns it with the rendered sphere: `calibration.
+    discover` fits the map against sphere-render motion). The provider
+    frame is the LRV lens frame: +z along the LEFT lens axis, +x along
+    that lens's pixel-right, +y up-in-lens (Insta360 LRV left half is
+    the second INSV stream).
+
+    Measured on a synthetic dual-stream split rendered through the
+    dfisheye path and confirmed on real X4 flag pixels: vf_v360's
+    dfisheye faces sphere +z toward the SECOND stacked input. With
+    the rear-first stack [stream1, stream0] that is stream0 -- the
+    opposite lens from the LRV-left/provider +z -- and sphere +x is
+    provider -x: the frames differ by diag(-1, 1, -1) (180 deg about
+    the up axis). Front-first stacks and every non-dfisheye profile
+    keep the frames aligned (identity). Returns a (3, 3) float array;
+    orthogonal, so its transpose is its inverse.
+    """
+    lens = getattr(profile, "lens", None)
+    proj = getattr(lens, "projection", None) or getattr(profile,
+                                                        "projection", None)
+    stack = getattr(lens, "stack_order", None) or getattr(profile,
+                                                          "stack_order", None)
+    if proj == "dfisheye" and stack == "rear_first":
+        return np.diag([-1.0, 1.0, -1.0])
+    return np.eye(3)
+
+
+def lens_pixel_body_dir(px, py, circle, half_fov_deg, body_to_crop=None):
+    """Left-lens pixel -> BODY direction (seed from an LRV pixel).
+
+    `circle` is the left lens circle `(cx, cy, r)` in left-half pixel
+    coordinates; the equidistant inverse gives the provider-frame
+    direction (right = +x, up = +y, axis = +z), which `body_to_crop`
+    (see `body_to_crop_for_profile`) maps back to BODY.
+    """
+    cx, cy, r = circle
+    ox, oy = float(px) - float(cx), float(py) - float(cy)
+    rho = max(float(np.hypot(ox, oy)), 1e-9)
+    inc = rho / float(r) * math.radians(float(half_fov_deg))
+    s = math.sin(inc) / rho
+    d = np.array([ox * s, -oy * s, math.cos(inc)])
+    if body_to_crop is None:
+        return d
+    return np.asarray(body_to_crop, float).T @ d
+
+
 class DualFisheyeVideoCrops(_SequentialVideoCrops):
     """Rectilinear crops from a dual-fisheye (LRV) frame, both lenses.
 
     The frame is two square lens images side by side.
     Each lens is equidistant about its own circle (fitted on the first
     frame via `factory.fit_lens_circle`, or supplied as `(cx, cy, r)`
-    per half). Lens axes follow `render.sphere_maps.lens_to_sphere`:
-    front lens pixel right = +BODY x, down = -BODY up, axis +BODY z;
-    back lens pixel right = -BODY x, down = -BODY up, axis -BODY z.
-    A crop pixel renders from the front lens when its BODY z >= 0 and
-    from the back lens otherwise, so a crop straddling the +-90 deg
-    stitch meridian (the front/back seam) renders continuously from
-    both halves instead of clipping at one lens rim.
+    per half). Lens axes follow `render.sphere_maps.lens_to_sphere`
+    in the PROVIDER frame: left lens pixel right = +x, down = -y,
+    axis +z; right lens pixel right = -x, down = -y, axis -z. Centre
+    arguments are BODY directions (the attitude frame); they are
+    converted to the provider frame by `body_to_crop` (identity when
+    the frames coincide, `body_to_crop_for_profile` otherwise) --
+    assuming they coincide on a rear-first X4 puts the crop centre
+    diametrically opposite the requested BODY direction.
+    A crop pixel renders from the left lens when its provider z >= 0
+    and from the right lens otherwise, so a crop straddling the +-90
+    deg stitch meridian (the front/back seam) renders continuously
+    from both halves instead of clipping at one lens rim.
     """
 
     def __init__(self, path, t0=0.0, lens_circles=None,
-                 half_fov_deg=LRV_HALF_FOV_DEG):
+                 half_fov_deg=LRV_HALF_FOV_DEG, body_to_crop=None):
         super().__init__(path, t0=t0)
         self._lens_circles = lens_circles
         self._half_fov_rad = tuple(math.radians(float(v))
                                    for v in half_fov_deg)
+        if body_to_crop is None:
+            self.body_to_crop = np.eye(3)
+        else:
+            m = np.asarray(body_to_crop, float)
+            if m.shape != (3, 3) or not np.allclose(m @ m.T, np.eye(3),
+                                                    atol=1e-6):
+                raise ValueError(
+                    "body_to_crop must be an orthogonal 3x3 signed "
+                    f"permutation, got shape {m.shape}")
+            self.body_to_crop = m
 
     def _circles(self, frame):
         if self._lens_circles is None:
@@ -398,11 +462,16 @@ class DualFisheyeVideoCrops(_SequentialVideoCrops):
 
     def crop(self, t, centre_yaw_body_deg, centre_pitch_body_deg,
              crop_hw=DEFAULT_CROP_HW, crop_fov_deg=DEFAULT_CROP_FOV_DEG):
+        # Centre arrives in BODY; lens sampling is in the provider
+        # frame, so convert before building rays (identity-safe).
+        d_body = yaw_pitch_to_dir(float(centre_yaw_body_deg),
+                                  float(centre_pitch_body_deg))
+        cyaw, cpitch = dir_to_yaw_pitch(self.body_to_crop @ d_body)
         frame = self._advance(float(t))
         circles = self._circles(frame)
         hw = frame.shape[1] // 2
         rays = _crop_ray_grid(crop_hw, crop_fov_deg,
-                              centre_yaw_body_deg, centre_pitch_body_deg)
+                              float(cyaw), float(cpitch))
         x, y, z = rays[..., 0], rays[..., 1], rays[..., 2]
         mx = np.empty(z.shape, np.float32)
         my = np.empty(z.shape, np.float32)
@@ -705,12 +774,11 @@ def track_subject(provider, seed, t_stamps, q_w, sample_times, *,
             continue                      # the seed sample covers seed.t
         t_start = time.perf_counter()
         pred_yaw_w, pred_pitch_w = predicted_world(t)
-        # Crop centre for THIS sample, in BODY at t. Saved now and used
-        # for the box conversion below, whatever the prediction becomes
-        # after this update (crop-frame invariant).
+        # Crop centre for THIS sample, in BODY at t (the provider
+        # converts it to its own frame; the box ray below converts
+        # back, so both stay in BODY at t).
         crop_yb, crop_pb, crop_dir_body = body_yaw_pitch(
             pred_yaw_w, pred_pitch_w, t)
-        crop_centre_body = (crop_yb, crop_pb)
         crop = provider.crop(t, crop_yb, crop_pb, crop_hw, crop_fov_deg)
         hold_yaw, hold_pitch = accepted[-1][1], accepted[-1][2]
         if lost:
@@ -728,9 +796,16 @@ def track_subject(provider, seed, t_stamps, q_w, sample_times, *,
         centre_body_dir = None
         if not reason_lost:
             bx, by, bw, bh = (float(v) for v in tbox)
-            centre_body_dir = rectilinear_pixel_ray(
+            # The crop was rendered in the provider frame (centre
+            # converted by the provider); measure the box ray there
+            # and rotate it back to BODY (orthogonal: inverse = T).
+            _m = np.asarray(getattr(provider, "body_to_crop", np.eye(3)),
+                            float)
+            _cyaw, _cpitch = dir_to_yaw_pitch(_m @ crop_dir_body)
+            _ray_prov = rectilinear_pixel_ray(
                 bx + bw / 2, by + bh / 2, crop_hw[1], crop_hw[0],
-                crop_fov_deg, crop_centre_body[0], crop_centre_body[1])
+                crop_fov_deg, float(_cyaw), float(_cpitch))
+            centre_body_dir = _ray_prov @ _m
             if _angle_between_deg(centre_body_dir, crop_dir_body) > max_step_deg:
                 reason_lost = True
         if not reason_lost and rival_match_min is not None:
