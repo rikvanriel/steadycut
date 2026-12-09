@@ -106,6 +106,27 @@ MODELS: dict[str, Model] = {
                       38414848),
         ),
     ),
+    "nanotrack": Model(
+        name="nanotrack",
+        # Licence: the SiamTrackers/NanoTrack code and weights are
+        # AGPL-3.0. Download-only via ensure(): not vendored in this
+        # repo and not redistributed by it.
+        needed_by="third-person subject tracking (steadycut.framing.subject_coords consumers)",
+        files=(
+            # Content shas read off the verified local copies; rev is the
+            # SiamTrackers master commit those bytes came from.
+            ModelFile("github:HonglinChu/SiamTrackers",
+                      "248663fde6bf7c40190cf10ee396d5662919ecd3",
+                      "NanoTrack/models/nanotrackv2/nanotrack_backbone_sim.onnx",
+                      "530bdd0cd00f19afab79a863e71ba71e3312395a5dc9151af675082bdaaa2fc4",
+                      1056849),
+            ModelFile("github:HonglinChu/SiamTrackers",
+                      "248663fde6bf7c40190cf10ee396d5662919ecd3",
+                      "NanoTrack/models/nanotrackv2/nanotrack_head_sim.onnx",
+                      "0d8c0637be849f092cc7236cae02e55c8b9455ebe37ba50601d6115db4247cd9",
+                      726198),
+        ),
+    ),
 }
 
 
@@ -127,6 +148,9 @@ def _url(f: ModelFile) -> str:
         raise ModelUnavailable(
             f"no remote for {f.path}: copy it to "
             f"{models_dir()}/ first")
+    if f.repo.startswith("github:"):
+        # "github:owner/name": a raw file at a pinned commit rev.
+        return f"https://raw.githubusercontent.com/{f.repo[7:]}/{f.rev}/{f.path}"
     if f.repo.startswith("file://"):
         # Air-gapped setups and the offline test suite: a file transport is
         # real transport, verified the same way.

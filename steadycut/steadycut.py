@@ -110,6 +110,22 @@ def build_parser() -> argparse.ArgumentParser:
                          "where the head spins faster than any leash can "
                          "follow (e.g. filming through a turn). Overrides "
                          "--yaw-bias where it covers.")
+    ap.add_argument("--absolute-aim-track", default=None, metavar="JSON",
+                    help="absolute aim [[t, yaw_deg, pitch_deg], ...] in "
+                         "WORLD frame (subject tracking): WORLD is the "
+                         "body frame at the first IMU sample, integrated "
+                         "gyro-only over the whole file. The aim is "
+                         "interpolated between anchors and the full "
+                         "target rotation (roll 0 in WORLD) is composed "
+                         "through the raw IMU attitude at each output "
+                         "point (render sync offset), overriding "
+                         "yaw/pitch/roll where covered on every base path "
+                         "(legacy and travel-holder alike); the base "
+                         "path serves outside coverage. Inside coverage "
+                         "each point is gravity-levelled (pitch and roll "
+                         "tilt from the accel median over the first "
+                         "30 s of the file) and the static level shift "
+                         "is skipped there")
     return ap
 
 
@@ -135,6 +151,133 @@ def apply_yaw_bias_track(pts, track_path):
     return ([dataclasses.replace(p, yaw=float(p.yaw)
                                  + lerp_bias_anchors(anchors, p.t))
              for p in pts], len(anchors))
+
+
+def apply_absolute_aim_track(pts, track_path, imu, axis_map, offset_ms,
+                             start=0.0):
+    """Absolute world aim track -> per-point slot override (subject_coords).
+
+    Anchors are [[t, yaw_deg, pitch_deg], ...] in WORLD frame (body at
+    the first IMU sample, gyro-only over the whole file -- see
+    `body_attitudes`) at clip-relative times (the pts clock, like
+    --yaw-bias-track). The aim interpolates in WORLD between anchors
+    and the full target rotation is composed through the raw attitude
+    at each covered point (IMU integrated by `body_attitudes` at the
+    render sync offset -- the same offset build_gyro_path used); no
+    base-path delta is read, so legacy and travel-holder
+    (`pitch_tau_s`) paths compose the same way. Covered yaw/pitch/roll
+    are all replaced; see `apply_absolute_aim` for how levelling
+    composes with that (level-vqf runs before and is replaced inside
+    coverage -- the cert records that span there too; the static
+    shift skips the covered indices via
+    `apply_level_shift_outside_coverage`). Returns (new_pts,
+    n_anchors, coverage, covered_indices); coverage is (first, last)
+    anchor time on the pts clock (clip-relative, as passed), and
+    points outside it are unchanged. An empty anchor list passes the
+    points through with zero anchors, no coverage and no covered
+    indices (the pre-coverage behaviour), rather than refusing.
+
+    Gravity: inside coverage each point's roll also carries that
+    point's gravity tilt (`apply_absolute_aim`), from gravity-up in
+    WORLD built directly from the accel median over the first 30 s
+    of the file: reorder the median to body (right, up, forward)
+    components `(gx, gy, gz)` (the columns `level.tilt_from_gravity`
+    reads), then `up = normalize(-gx, gy, gz)`. The x sign is the
+    roll sign `measure_shift` settles -- at zero pitch tilt this is
+    the earlier `(sin theta, cos theta, 0)` with theta the
+    `measure_shift` reading on the same median -- and the y/z signs
+    are the pitch fixture's, so the vector form is exact for a
+    combined pitch+roll tilt whenever the median stands for the
+    WORLD-origin attitude (see the caveat below). Reconstructing
+    the up from the two scalar tilts instead,
+    `view_matrix(0, -pitch_tilt, roll_tilt).T @ (0, 1, 0) =
+    (sin r, cos p cos r, sin p cos r)`, is exact only when pitch or
+    roll is zero: the correct components are
+    `(cos p sin r, cos p cos r, sin p)`, and the difference left
+    1.87 deg of gravity tilt for roll 20 / pitch 15, up to
+    16.86 deg for roll 30 / pitch 30 and up to 26.61 deg for
+    roll 66 / pitch 10 across aim yaw 0/30/45/90 at aim pitch 0/30
+    (gate: `test_apply_absolute_aim_track_gravity_combined_pitch_roll`).
+    Dropping the pitch component entirely (theta-only) left
+    10.73/13.80/15.00/17.19 deg at aim 45/0, 45/30, 90/0, 90/30 for
+    a 15 deg pitched origin (gate:
+    `test_apply_absolute_aim_track_gravity_pitched_origin`). That is the
+    same theta the POV static shift adds on-axis, so the covered
+    segment meets the shifted outside segment without the
+    mount-roll snap a WORLD-only composition would leave at the
+    coverage edges.
+
+    Source caveat, stated plainly: the vector above is the MEDIAN
+    accel over the first 30 s of the file, NOT the attitude at
+    the first IMU sample where WORLD is anchored. If the head
+    moves inside that window the median is a window attitude,
+    not the origin attitude, and the levelling is only as good
+    as that approximation. (A median of accel expressed in WORLD
+    over the coverage window would not have this mismatch; that
+    is follow-up work, not done here.) The raw accel vector is
+    NOT used unchanged as the world up: for a mount
+    `measure_shift` reads as +theta its body-frame x component
+    has the opposite sign to the world-frame up the probe
+    convention names, so only x is negated -- using the vector
+    raw would double the tilt instead of removing it.
+    """
+    from steadycut.framing.subject_coords import (
+        apply_absolute_aim, body_attitudes)
+    anchors = sorted((float(t), float(y), float(p))
+                     for t, y, p in json.load(open(track_path)))
+    if not anchors:
+        return list(pts), 0, None, []
+    t_stamps, q_w = body_attitudes(imu.time_s, imu.gyro, axis_map,
+                                   sync_offset_ms=offset_ms)
+    times = np.asarray(imu.time_s, float)
+    t0 = float(times[0])
+    m = (times >= t0) & (times < t0 + 30.0)
+    if not m.any():
+        raise ValueError(
+            "absolute aim track needs gravity levelling inside "
+            "coverage but no accel sample was measured in the "
+            "first 30 s of the file")
+    g_median = np.median(np.asarray(imu.accel, float)[m], axis=0)
+    if not np.all(np.isfinite(g_median)) or \
+            float(np.linalg.norm(g_median)) <= 0.0:
+        raise ValueError(
+            "absolute aim track needs gravity levelling inside "
+            "coverage but no accel sample was measured in the "
+            "first 30 s of the file")
+    cols = [axis_map.pitch[0], axis_map.yaw[0], axis_map.roll[0]]
+    gx, gy, gz = (float(g_median[c]) for c in cols)
+    gravity_up_world = np.array([-gx, gy, gz])
+    gravity_up_world /= float(np.linalg.norm(gravity_up_world))
+    out, covered = apply_absolute_aim(
+        pts, [(t + start, y, p) for t, y, p in anchors],
+        t_stamps, q_w, time_offset=start,
+        gravity_up_world=gravity_up_world)
+    return (out, len(anchors),
+            (anchors[0][0], anchors[-1][0]), covered)
+
+
+def apply_level_shift_outside_coverage(pts, shift_deg, covered=None):
+    """Static level shift, skipped at covered indices.
+
+    `apply_shift` adds a constant to the roll slot, which the render
+    applies about the VIEW axis. Inside absolute-aim coverage the
+    roll slot is already gravity-levelled per point (the composed
+    aim rotation plus that point's gravity tilt), so adding the
+    constant there would rotate the horizon by the full shift at
+    every aim yaw. The covered points are therefore skipped and the
+    shift applies unchanged everywhere else, exactly as
+    `apply_shift` does. `covered` is the index collection returned
+    by `apply_absolute_aim` (one coverage definition shared with the
+    aim), or None when nothing is covered.
+    """
+    import dataclasses
+    if covered is None:
+        return [dataclasses.replace(p, roll=p.roll + shift_deg)
+                for p in pts]
+    skip = set(covered)
+    return [p if i in skip
+            else dataclasses.replace(p, roll=p.roll + shift_deg)
+            for i, p in enumerate(pts)]
 
 
 def launch_gui(source: str | None = None,
@@ -754,6 +897,37 @@ def main(argv=None) -> int:
             pts, n_anchors = apply_yaw_bias_track(pts, a.yaw_bias_track)
             cert["yaw_bias_track"] = a.yaw_bias_track
             print(f"CLI| yaw bias track {n_anchors} anchors")
+        if a.absolute_aim_track:
+            am = (spec.profile.axis_map
+                  if spec.profile is not None else None)
+            if am is None:
+                raise ValueError(
+                    "absolute aim track needs a measured axis map "
+                    "(subject coordinates integrate the IMU attitude)")
+            from steadycut.ingest.telemetry import read_telemetry as _rt2
+            imu_aim = _rt2(str(spec.source), profile=spec.profile)
+            pts, n_anchors, aim_coverage, aim_covered = (
+                apply_absolute_aim_track(
+                    pts, a.absolute_aim_track, imu_aim, am, offset_ms,
+                    start=spec.start))
+            cert["absolute_aim_track"] = a.absolute_aim_track
+            cert["absolute_aim_anchors"] = n_anchors
+            if aim_coverage is not None:
+                cert["absolute_aim_coverage_s"] = [aim_coverage[0],
+                                                   aim_coverage[1]]
+                cert["absolute_aim_gravity_levelled_in_coverage"] = True
+            print(f"CLI| absolute aim track {n_anchors} anchors "
+                  f"(world, per-point raw conversion)")
+        else:
+            aim_coverage = None
+            aim_covered = None
+        # level-vqf shifts ran before the aim and are replaced inside
+        # coverage; the cert must not claim them there.
+        if aim_coverage is not None and "level_vqf" in cert \
+           and cert["level_vqf"].get("applied"):
+            cert["level_vqf"]["replaced_in_absolute_aim_coverage"] = True
+            cert["level_vqf"]["absolute_aim_coverage_s"] = [
+                aim_coverage[0], aim_coverage[1]]
         # B2 fix: --level-vqf REPLACES the static shift (its shifts are
         # absolute, same formula). On refusal the static path applies as
         # the safe default; the cert records which leveller ran.
@@ -766,14 +940,25 @@ def main(argv=None) -> int:
                              "reason": "replaced by level_vqf"}
         else:
             from steadycut.ingest.telemetry import read_telemetry
-            from steadycut.stabilization.level import apply_shift, measure_shift
+            from steadycut.stabilization.level import measure_shift
             axis_map = spec.profile.axis_map if spec.profile is not None else None
             imu = read_telemetry(str(spec.source), profile=spec.profile)
             lv = measure_shift(imu, spec.start, spec.duration, axis_map)
-            pts = apply_shift(pts, lv["shift_deg"])
+            # Inside absolute-aim coverage the roll slot is already
+            # gravity-levelled per point; the static shift (a view-axis
+            # roll addition) is skipped at those indices -- see
+            # apply_level_shift_outside_coverage.
+            pts = apply_level_shift_outside_coverage(
+                pts, lv["shift_deg"], aim_covered)
             cert["level"] = {"applied": True, **lv}
+            if aim_coverage is not None:
+                cert["level"]["skipped_in_absolute_aim_coverage"] = True
+                cert["level"]["absolute_aim_coverage_s"] = [
+                    aim_coverage[0], aim_coverage[1]]
             print(f"CLI| level shift {lv['shift_deg']:+.1f}deg "
-                  f"(|g| {lv['g_norm']:.2f}, {lv['span_s']:.0f}s)")
+                  f"(|g| {lv['g_norm']:.2f}, {lv['span_s']:.0f}s)"
+                  + (" (skipped inside absolute-aim coverage)"
+                     if aim_coverage is not None else ""))
         # The output is claimed before the first byte is rendered: gyro and
         # 2D stages write a staged file under the lock, then publish()
         # moves it into place, so two renders never publish one file and
