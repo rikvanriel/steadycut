@@ -15,6 +15,13 @@ def test_parser_leaves_window_to_main_or_job(monkeypatch) -> None:
     assert main(["f.insv", "--check"]) == 2  # --check needs a window
 
 
+def test_parser_stitch_default_is_blend() -> None:
+    # The delivered default is the working seam; legacy is explicit-only.
+    assert build_parser().parse_args([]).stitch == "blend"
+    assert build_parser().parse_args(
+        ["f.insv", "--stitch", "legacy"]).stitch == "legacy"
+
+
 def test_bare_invocation_opens_the_gui(monkeypatch) -> None:
     import steadycut.steadycut as S
     launched = []

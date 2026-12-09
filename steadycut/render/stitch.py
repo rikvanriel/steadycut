@@ -48,10 +48,17 @@ def cache_dir() -> Path:
 @dataclass(frozen=True)
 class StitchSpec:
     """How the sphere is assembled. method="blend" is production."""
-    # "legacy" is the default for cost reasons: the blend path bakes both
-    # 2880^2 lens tracks per window (~20 min measured on a 6 s window at
-    # 10 cores), so it is opt-in until that bake is optimized.
-    method: str = "legacy"
+    # "blend" is the default: the legacy single-pass seam (hard edge +
+    # rim-blue line) is the wrong pixels to ship by accident. Measured
+    # 2026-12-09 on the delivery host (960x720 out, 2048x1024 sphere):
+    # the lens bake is 5.4 s / 8.5 s for 3 s / 6 s windows and a full
+    # blend render 14.8 s per 6 s window vs 4.2 s legacy (~3.5x warm;
+    # the first window also pays the one-off cached tone fit). A
+    # "~20 min per 6 s window" figure predates the setpts/fps bake fix
+    # and is ~80x off the measured wall. Explicit method="legacy"
+    # remains at measurement/preview call sites that cannot see the
+    # seam and render many windows (sync scan, pitch ladder, proxy).
+    method: str = "blend"
     lens_fov_a: float = LENS_FOV_A
     lens_fov_b: float = LENS_FOV_B
     lens_centers: tuple | None = None  # ((cx0,cy0),(cx1,cy1)) optical centers

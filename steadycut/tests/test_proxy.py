@@ -411,9 +411,11 @@ def test_render_exact_frames_video_only_dry_run(monkeypatch):
     assert "-an" in args
     assert not any(a.startswith("0:a") for a in args)
     assert "-c:a" not in args
-    # Defaults are byte-identical to before: audio mapped, slack cap.
+    # Defaults on the explicit legacy graph (this test pins frames/audio
+    # mapping, not stitch): audio mapped, slack cap.
+    from steadycut.render.stitch import StitchSpec
     args = render("src.mp4", "out.mp4", path, duration=30.0, start=0.0,
-                  dry_run=True)
+                  dry_run=True, stitch=StitchSpec(method="legacy"))
     assert "0:a:0?" in args and "-c:a" in args and "-an" not in args
 
 

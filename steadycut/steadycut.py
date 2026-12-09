@@ -45,13 +45,12 @@ def build_parser() -> argparse.ArgumentParser:
                     help="skip the bounded 2D residual pass")
     ap.add_argument("--no-level", action="store_true",
                     help="skip gravity levelling (keep the raw mount roll)")
-    ap.add_argument("--stitch", default="legacy", choices=("blend", "legacy"),
-                    help="sphere assembly. legacy = single-pass dfisheye "
-                    "(default, fast). blend = two-pass + per-clip gain + "
-                    "blue deflare: removes the seam's tone step and blue cast "
-                    "(step 22->10 abs, fringe 35->19) but bakes both 2880^2 "
-                    "lens tracks first, ~20 min per 6 s window as measured -- "
-                    "opt in until the bake is optimized")
+    ap.add_argument("--stitch", default="blend", choices=("blend", "legacy"),
+                    help="sphere assembly. blend = two-pass + per-clip gain + "
+                    "blue deflare (default): removes the seam's tone step and "
+                    "blue cast (step 22->10 abs, fringe 35->19), measured "
+                    "~3.5x legacy wall per window. legacy = single-pass "
+                    "dfisheye, fast opt-in with the hard seam + rim-blue line")
     ap.add_argument("--preset", default="medium",
                     help="x264 preset for the final encode")
     ap.add_argument("--repair", action="store_true",
@@ -632,8 +631,7 @@ def main(argv=None) -> int:
         print(f"CLI| corner {corner} Hz"
               + (" (policy default)" if a.corner is None else ""))
     from steadycut.render.stitch import StitchSpec
-    stitch = (StitchSpec(method="blend") if a.stitch == "blend"
-              else StitchSpec(method="legacy"))
+    stitch = StitchSpec(method=a.stitch)
     fresh_fit = None
     if a.stitch == "blend":
         import dataclasses

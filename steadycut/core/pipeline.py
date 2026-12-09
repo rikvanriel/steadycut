@@ -43,6 +43,9 @@ class ClipSpec:
     `stitch` is input assembly (which lens pixels land where), not correction:
     it rides here so raw baselines and delivered clips render the same sphere
     and the delivered-vs-raw gate compares stabilization, not stitching.
+    None inherits the StitchSpec default (blend, the working seam); callers
+    that only measure (sync scan, pitch ladder) or preview whole files
+    (proxy) pass StitchSpec(method="legacy") explicitly at the call site.
     """
     source: str | Path
     source: str | Path
@@ -216,7 +219,8 @@ def measure_sync(spec: ClipSpec, lags_ms=range(-200, 61, 10),
     duration = spec.duration + spec.start - start + pad_s
     # The scan renders a constant-framing baseline and tracks FAR-FIELD motion
     # to correlate against gyro: sphere assembly is irrelevant to that, and
-    # the blend stitch is ~10x the cost of the legacy one at full sphere size.
+    # the blend bake (~1.4 s per second of window, measured) would be paid
+    # on a 20 s+ padded scan it cannot see.
     # Force legacy here so sync measurement does not pay for stitching it
     # cannot see. (Delivered-vs-raw gates still render the spec's own stitch.)
     from steadycut.render.stitch import StitchSpec as _SS

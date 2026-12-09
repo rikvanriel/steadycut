@@ -85,6 +85,13 @@ def test_literal_argv_omits_defaults_but_keeps_window(tmp_path):
     text = " ".join(argv)
     assert "--framing" not in text and "--pitch" not in text
     assert "--tall" not in text and "--no-2d" not in text
+    # stitch default is blend (matches the CLI parser), so it is omitted;
+    # an explicit legacy choice must be spelled out.
+    assert "--stitch" not in text
+    assert _state().stitch == "blend"
+    legacy_text = " ".join(B.literal_argv(
+        _state(source=str(src), stitch="legacy")))
+    assert "--stitch legacy" in legacy_text
     assert "--start" in text and "--dur" in text
     assert str(src) in text
 

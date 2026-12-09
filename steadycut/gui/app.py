@@ -90,8 +90,11 @@ class LoaderThread(QThread):
             profile = ident.get("profile")
             camera = {"model": ident.get("model"),
                       "serial": ident.get("serial")}
+            # Proxy segments are built legacy (backend.PROXY_STITCH);
+            # the manifest names the built pixels, not the panel's
+            # delivered-render stitch (self.stitch).
             manifest = B.current_proxy_manifest(self.source, camera,
-                                                self.stitch)
+                                                B.PROXY_STITCH)
             self._camera = camera
             self._ident = ident
             self._profile = ident.get("profile")
@@ -100,7 +103,7 @@ class LoaderThread(QThread):
             assert self._camera is not None, "proxy rebuild needs a camera"
             camera = self._camera
             manifest = B.current_proxy_manifest(self.source, camera,
-                                                self.stitch)
+                                                B.PROXY_STITCH)
             profile = self.profile
             total = self._total_attr
         self.note.emit("resolving proxy store …")
@@ -224,7 +227,7 @@ class Main(QMainWindow):
         self.aspect.currentIndexChanged.connect(self._on_aspect)
         form.addRow("aspect", self.aspect)
         self.stitch = QComboBox()
-        self.stitch.addItems(["legacy", "blend"])
+        self.stitch.addItems(["blend", "legacy"])
         self.stitch.currentTextChanged.connect(self._on_stitch)
         form.addRow("stitch", self.stitch)
         self.preset = QComboBox()

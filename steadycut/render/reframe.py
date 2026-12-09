@@ -398,11 +398,13 @@ def render(
     if stitch is None:
         from steadycut.render.stitch import StitchSpec
         stitch = StitchSpec()
-    # Default is the legacy single-pass path: the blend stitch is real but its
-    # lens bake costs ~20 min per 6 s window (measured), so it is opt-in until
-    # that is optimized. See steadycut.render.stitch for the scoreboard.
+    # Default is the blend path (StitchSpec default): the legacy
+    # single-pass seam ships a hard edge + rim-blue line. Measured
+    # blend cost is ~3.5x legacy per window, not the ~20 min/6 s
+    # figure (see steadycut.render.stitch). Callers that render many
+    # windows and cannot see the seam pass method="legacy" explicitly.
     use_blend = dual and proj == "dfisheye" and getattr(
-        stitch, "method", "legacy") == "blend"
+        stitch, "method", "blend") == "blend"
     if use_blend:
         from steadycut.render.stitch import measure_gain, sphere_filtergraph
         if stitch.gain is not None:

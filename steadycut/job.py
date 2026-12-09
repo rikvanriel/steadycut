@@ -244,9 +244,15 @@ def build_proxy(source, start: float, dur: float, dst,
     scrub tooling.
     """
     from steadycut.core.pipeline import ClipSpec, render_constant
+    from steadycut.render.stitch import StitchSpec
+    # Scrub preview for whole files, built segment by segment: explicit
+    # legacy keeps cold-open segment builds at seconds instead of paying
+    # the blend bake per segment. Delivered renders blend (the default);
+    # the proxy manifest names this method (gui.backend.PROXY_STITCH) so
+    # the preview's identity matches its pixels.
     spec = ClipSpec(source=source, start=start, duration=dur,
                     framing_pitch=pitch, fov=120.0, size=size,
-                    profile=None, stitch=None)
+                    profile=None, stitch=StitchSpec(method="legacy"))
     dual_stream = not str(source).lower().endswith(".lrv")
     return render_constant(spec, dst, preset="ultrafast", frames=nframes,
                            include_audio=not video_only,
