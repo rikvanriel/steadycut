@@ -4,7 +4,11 @@ The hermetic tests cross layers -- synthetic sphere media ->
 sequentially decoded crops -> TrackerNano track -> v1 file ->
 absolute-aim consumption -> rendered clip pixels, with the subject
 judged near the delivered centre. The occlusion falsifier and the
-LRV seam-crossing case are separate synthetic scenes. Real footage
+LRV seam-crossing case are separate synthetic scenes. The T3
+crossing falsifier adds a same-appearance two-skier scene: the
+segment goes lost at the crossing approach, a manual re-seed on
+the correct skier rejoins it with the gap reported lost, and the
+joined track renders the re-seeded skier centred. Real footage
 is env-gated skip-with-reason (never a CI hard dependency).
 
 Ground truth for the sphere scenes is analytic (own RotY + world
@@ -38,6 +42,9 @@ NFRAMES = 90
 SEED_PITCH = 5.0
 PATCH_DEG = 12.0
 OCC = (1.2, 2.7)          # occluder window (media s): 1.5 s > 1 s falsifier
+CROSS_DUR = 4.0
+CROSS_TCROSS = 2.0       # same-appearance crossing instant (media s)
+RESEED_T = 3.0           # manual re-seed time in the crossing stack scene
 REPO = Path(__file__).resolve().parents[3]
 
 
@@ -61,9 +68,9 @@ def _gt_body_dir(t):
                                                  SEED_PITCH)
 
 
-def _telemetry():
+def _telemetry(dur=DUR):
     hz = 1000.0
-    t = -0.5 + np.arange(int((DUR + 1.0) * hz)) / hz
+    t = -0.5 + np.arange(int((dur + 1.0) * hz)) / hz
     gyro = np.zeros((len(t), 3))
     # Raw yaw column: sign applied (AXIS yaw=(1,-1)); body_attitudes
     # applies the sign back, so the integrated attitude is the analytic
@@ -523,6 +530,475 @@ def test_occlusion_reports_lost_no_wander(sphere_scene, nano_weights):
                for x in s if x.lost)
     # No identity switch after the occlusion: nothing accepted again.
     assert all(x.lost for x in s if x.t > first_lost)
+
+
+def test_join_segments_fills_gap_with_lost_hold_last():
+    from steadycut.framing.subject_tracker import (
+        TrackSample, join_track_segments, lost_spans)
+    def s(t, yaw, lost=False):
+        return TrackSample(t, yaw, 1.0, 0.0 if lost else 0.9, lost)
+    seg1 = [s(0.0, 10.0), s(0.1, 11.0)]
+    seg2 = [s(0.5, 20.0), s(0.55, 21.0)]          # 0.55: off-grid seed time
+    joined = join_track_segments(
+        [seg1, seg2], sample_times=[0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6])
+    # Grid times no segment carries are explicit lost gap samples
+    # holding the last preceding direction; the off-grid sample and
+    # the grid time after the joined span behave as documented. The
+    # last sample before the later seed (t=0.1) is also lost: the
+    # seed boundary is an identity break by construction, so the gap
+    # span starts there even though that sample was accepted in its
+    # own segment (angles kept, conf 0).
+    assert [(round(x.t, 2), x.yaw_deg, x.lost) for x in joined] == [
+        (0.0, 10.0, False), (0.1, 11.0, True),
+        (0.2, 11.0, True), (0.3, 11.0, True), (0.4, 11.0, True),
+        (0.5, 20.0, False), (0.55, 21.0, False)]
+    assert lost_spans(joined) == [(0.1, 0.4)]
+    assert joined[1].conf == 0.0
+    # Without a grid the seam marking still applies: no join presents
+    # a later seed as continuous lock with the previous segment.
+    assert [(x.t, x.lost) for x in join_track_segments([seg1, seg2])] == [
+        (0.0, False), (0.1, True), (0.5, False), (0.55, False)]
+    # Adjacent segments (no gap at all): the boundary alone must
+    # still be visible -- one lost sample at the seam.
+    adj = join_track_segments(
+        [[s(0.0, 10.0), s(0.1, 11.0)], [s(0.2, 30.0), s(0.3, 31.0)]])
+    assert [(x.t, x.lost) for x in adj] == [
+        (0.0, False), (0.1, True), (0.2, False), (0.3, False)]
+    assert lost_spans(adj) == [(0.1, 0.1)]
+    # An already-lost seam sample is left exactly as recorded.
+    seg_lost = [s(0.0, 10.0), s(0.1, 11.0, lost=True)]
+    assert join_track_segments([seg_lost, seg2])[1] == seg_lost[1]
+    for bad in ([seg1, [s(0.1, 99.0)]], [[s(0.1, 1.0), s(0.1, 2.0)]]):
+        with pytest.raises(ValueError):
+            join_track_segments(bad)
+
+
+def test_reseed_runner_resumes_only_at_manual_seed():
+    """Fake-tracker re-seed: segment 1 fails and stays lost; only the
+    manual seed at t=0.5 resumes tracking, as one joined v1 track."""
+    from steadycut.framing.subject_tracker import (
+        TrackSeed, lost_spans, seed_box_in_crop, track_subject_with_reseeds)
+    t_s = np.arange(0, 200) / 100.0
+    q_w = np.tile(np.array([1.0, 0.0, 0.0, 0.0]), (len(t_s), 1))
+    bw = seed_box_in_crop(6.0, (256, 256), 60.0)[2]
+    centre = (128 - bw // 2, 128 - bw // 2, bw, bw)
+
+    class FailAtSecond(_FakeTracker):
+        def __init__(self):
+            super().__init__([])
+            self.calls = 0
+
+        def update(self, crop):
+            self.calls += 1
+            if self.calls == 2:
+                return False, (0, 0, 10, 10)
+            return True, centre
+
+    trackers = [FailAtSecond(), _FakeTracker([centre] * 10)]
+    seeds = [TrackSeed(0.0, 10.0, 0.0, 6.0), TrackSeed(0.5, 20.0, 0.0, 6.0)]
+    res = track_subject_with_reseeds(
+        _RecordingProvider(), seeds, t_s, q_w, [i / 10 for i in range(11)],
+        tracker_factory=lambda: trackers.pop(0))
+    s = res.samples
+    assert [round(x.t, 1) for x in s] == [i / 10 for i in range(11)]
+    assert not s[0].lost and not s[1].lost
+    assert [x.lost for x in s[2:5]] == [True, True, True]
+    assert lost_spans(s) == [(0.2, 0.4)]
+    # Gap samples hold the last accepted (pre-loss) direction.
+    assert all(x.yaw_deg == s[1].yaw_deg for x in s[2:5])
+    assert not s[5].lost and s[5].yaw_deg == pytest.approx(20.0)
+    # The recording provider ignores the requested centre, so each
+    # scripted centre box reads a fixed sub-degree offset from the
+    # new seed direction; the samples are accepted and stay near it.
+    assert all(not x.lost and abs(x.yaw_deg - 20.0) < 1.0
+               for x in s[5:])
+    with pytest.raises(ValueError):
+        track_subject_with_reseeds(
+            _RecordingProvider(), list(reversed(seeds)), t_s, q_w,
+            [i / 10 for i in range(11)],
+            tracker_factory=lambda: _FakeTracker([]))
+    with pytest.raises(ValueError):
+        track_subject_with_reseeds(
+            _RecordingProvider(), [TrackSeed(0.5, 20.0, 0.0, 6.0)],
+            t_s, q_w, [i / 10 for i in range(11)],
+            tracker_factory=lambda: _FakeTracker([]))
+
+
+def test_ambiguity_gate_loses_on_near_rival_patch_only():
+    """Two identical patches: a rival one width away (about to merge)
+    loses the sample; the same rival two widths away does not. With
+    the gate disabled the near rival is accepted -- appearance/NCC
+    alone cannot tell the patches apart, by construction."""
+    from steadycut.framing.subject_tracker import (
+        TrackSeed, seed_box_in_crop, track_subject)
+    t_s = np.arange(0, 200) / 100.0
+    q_w = np.tile(np.array([1.0, 0.0, 0.0, 0.0]), (len(t_s), 1))
+    bw = seed_box_in_crop(6.0, (256, 256), 60.0)[2]
+    centre = (128 - bw // 2, 128 - bw // 2, bw, bw)
+    patch = cv2.cvtColor(cv2.resize(_texture(), (bw, bw)),
+                         cv2.COLOR_GRAY2BGR)
+
+    class TwoPatchProvider:
+        def __init__(self, dx):
+            self.dx = dx
+
+        def crop(self, t, yaw_body, pitch_body, crop_hw=(256, 256), fov=60.0):
+            img = np.zeros((256, 256, 3), np.uint8)
+            y, x = centre[1], centre[0]
+            img[y:y + bw, x:x + bw] = patch
+            img[y:y + bw, x + self.dx:x + self.dx + bw] = patch
+            return img
+
+    seed = TrackSeed(t=0.0, world_yaw_deg=0.0, world_pitch_deg=0.0,
+                     size_deg=6.0)
+    near = track_subject(TwoPatchProvider(bw), seed, t_s, q_w, [0.0, 0.1],
+                         tracker_factory=lambda: _FakeTracker([centre]))
+    assert near.samples[1].lost
+    near_off = track_subject(
+        TwoPatchProvider(bw), seed, t_s, q_w, [0.0, 0.1],
+        tracker_factory=lambda: _FakeTracker([centre]),
+        rival_match_min=None)
+    assert not near_off.samples[1].lost
+    far = track_subject(TwoPatchProvider(100), seed, t_s, q_w, [0.0, 0.1],
+                        tracker_factory=lambda: _FakeTracker([centre]))
+    assert not far.samples[1].lost
+
+
+# ------------------------------------------------- falsifier: crossing (T3)
+def _cross_yaw_a(t):
+    return 6.0 + 10.0 * t
+
+
+def _cross_yaw_b(t):
+    return 46.0 - 10.0 * t
+
+
+def _cross_frame(t, tex):
+    """Sphere frame with both skiers at the SAME texture (B in front).
+
+    A and B move at +-10 deg/s in world yaw and coincide at
+    CROSS_TCROSS; same appearance by construction, so no appearance
+    gate can tell them apart -- only lost semantics can.
+    """
+    from steadycut.framing.subject_coords import yaw_pitch_to_dir
+    cols, rows = 2048, 1024
+    img = np.zeros((rows, cols), np.uint8)
+    for yaw in (_cross_yaw_a(t), _cross_yaw_b(t)):
+        d = _rot_y(-_theta(t)) @ yaw_pitch_to_dir(yaw, SEED_PITCH)
+        lon = np.degrees(np.arctan2(d[0], d[2]))
+        lat = np.degrees(np.arcsin(d[1]))
+        pw = int(PATCH_DEG / 360.0 * cols)
+        ph = int(PATCH_DEG / 180.0 * rows)
+        cx = int((lon + 180.0) / 360.0 * cols) % cols
+        cy = int((90.0 - lat) / 180.0 * rows)
+        patch = cv2.resize(tex, (pw, ph))
+        y0 = cy - patch.shape[0] // 2
+        x0 = cx - patch.shape[1] // 2
+        img[y0:y0 + patch.shape[0], x0:x0 + patch.shape[1]] = patch
+    return img
+
+
+@pytest.fixture(scope="module")
+def cross_scene(tmp_path_factory):
+    tmp = tmp_path_factory.mktemp("t3cross")
+    tex = _texture()
+    src = tmp / "cross.mp4"
+    _write_video(src, [_cross_frame(k / FPS, tex)
+                       for k in range(int(CROSS_DUR * FPS) + 2)],
+                 2048, 1024)
+    return src, _telemetry(CROSS_DUR), tex
+
+
+def _cross_errs(samples, yaw_fn):
+    from steadycut.framing.subject_coords import yaw_pitch_to_dir
+    errs = []
+    for s in samples:
+        if s.lost:
+            continue
+        gt = yaw_pitch_to_dir(yaw_fn(s.t), SEED_PITCH)
+        got = yaw_pitch_to_dir(s.yaw_deg, s.pitch_deg)
+        errs.append(float(np.degrees(np.arccos(np.clip(gt @ got, -1, 1)))))
+    return np.asarray(errs)
+
+
+def _track_cross(src, imu, seeds, **kwargs):
+    from steadycut.framing.subject_tracker import (
+        EquirectVideoCrops, stride_sample_times, track_subject_with_reseeds)
+    t_s, q_w = _attitudes(imu)
+    times = stride_sample_times(0.0, CROSS_DUR, FPS, hz=10.0)
+    with EquirectVideoCrops(src) as provider:
+        return track_subject_with_reseeds(provider, seeds, t_s, q_w, times,
+                                          **kwargs)
+
+
+def _cross_seeds():
+    from steadycut.framing.subject_tracker import TrackSeed
+    return [TrackSeed(t=0.0, world_yaw_deg=_cross_yaw_a(0.0),
+                      world_pitch_deg=SEED_PITCH, size_deg=PATCH_DEG),
+            TrackSeed(t=RESEED_T, world_yaw_deg=_cross_yaw_a(RESEED_T),
+                      world_pitch_deg=SEED_PITCH, size_deg=PATCH_DEG)]
+
+
+def _base_pts_for(src, imu, dur):
+    from steadycut.core.pipeline import build_gyro_path
+    from steadycut.ingest import telemetry as tele_mod
+    from steadycut.testing.synthetic_profile import make_spec
+    orig = tele_mod.read_telemetry
+    tele_mod.read_telemetry = lambda path, profile=None: imu
+    try:
+        return build_gyro_path(make_spec(src, dur),
+                               stamp_offset_ms=OFFSET_MS)
+    finally:
+        tele_mod.read_telemetry = orig
+
+
+def _judge_centre_window(rendered_path, tex, frames):
+    """Angular offset of the patch nearest the output centre.
+
+    Both skiers share one texture, so the global template maximum
+    cannot name the seeded skier; identity is established upstream
+    by the tracker-vs-GT errors. This judge only measures how far
+    the centre-most patch sits from the delivered centre, over the
+    given frames.
+    """
+    from steadycut.testing import synthetic_scene as scn
+    tmpl = cv2.resize(tex, (58, 58))
+    errs = []
+    for k in frames:
+        frame = scn.read_frame(rendered_path, k)
+        gray = frame if frame.ndim == 2 else cv2.cvtColor(
+            frame, cv2.COLOR_BGR2GRAY)
+        res = cv2.matchTemplate(gray, tmpl, cv2.TM_CCOEFF_NORMED)
+        work = res.copy()
+        peaks = []
+        for _ in range(4):
+            _mn, maxv, _ml, maxl = cv2.minMaxLoc(work)
+            if maxv < 0.45:
+                break
+            peaks.append((maxl[0] + 29.0, maxl[1] + 29.0))
+            cv2.circle(work, maxl, 60, -9.0, -1)
+        if not peaks:
+            continue
+        px, py = min(peaks, key=lambda p: (p[0] - 480.0) ** 2
+                     + (p[1] - 360.0) ** 2)
+        ray = np.array([(px - 480.0) / (480.0 / np.tan(np.radians(60.0))),
+                        -(py - 360.0) / (360.0 / np.tan(np.radians(45.0))),
+                        1.0])
+        ray /= np.linalg.norm(ray)
+        errs.append(float(np.degrees(np.arccos(np.clip(ray[2], -1, 1)))))
+    return np.asarray(errs)
+
+
+@pytest.fixture(scope="module")
+def cross_stack(cross_scene, nano_weights, tmp_path_factory):
+    src, imu, tex = cross_scene
+    tmp = tmp_path_factory.mktemp("t3crossstack")
+    res = _track_cross(src, imu, _cross_seeds())
+    from steadycut.framing.subject_tracker import write_track
+    from steadycut.steadycut import apply_subject_track
+    from steadycut.testing.synthetic_profile import AXIS
+    track_path = write_track(tmp / "track.json", res.samples)
+    base = _base_pts_for(src, imu, CROSS_DUR)
+    pts_aimed, n, cov, _covered, spans = apply_subject_track(
+        base, track_path, imu, AXIS, OFFSET_MS)
+    from steadycut.render.reframe import render
+    def _render(pts, name):
+        out = tmp / name
+        render(src, out, pts, size=(960, 720), input_projection="equirect",
+               input_fov=360.0, dual_stream=False, start=0.0,
+               duration=CROSS_DUR, preset="ultrafast")
+        return out
+    rendered = _render(pts_aimed, "aimed.mp4")
+    rendered_noaim = _render(base, "noaim.mp4")
+    return res, rendered, rendered_noaim, tex, n, spans
+
+
+def test_crossing_lost_then_manual_reseed_joins_correct_skier(
+        cross_scene, cross_stack, nano_weights):
+    """T3 identity falsifier (pre-registered): at a same-appearance
+    crossing the segment must go lost before the merge, stay lost
+    with no seed, and the manual re-seed on the correct skier must
+    recover it. Controls below prove the falsifier has teeth: with
+    the ambiguity gate off the single track switches identity and
+    presents continuous (error vs the seeded skier reaches tens of
+    degrees), and a re-seed on the wrong skier recovers the wrong
+    identity -- either presented as the joined track must fail."""
+    from steadycut.framing.subject_tracker import (
+        EquirectVideoCrops, TrackSeed, lost_spans, stride_sample_times,
+        track_subject)
+    src, imu, _tex = cross_scene
+    res, _r, _rn, _tex2, _n, _spans = cross_stack
+    s = res.samples
+    first_lost = next(x.t for x in s if x.lost)
+    gap_n = sum(1 for x in s if x.lost)
+    pre = _cross_errs([x for x in s if x.t < first_lost], _cross_yaw_a)
+    post = _cross_errs([x for x in s if x.t >= RESEED_T], _cross_yaw_a)
+    post_b = _cross_errs([x for x in s if x.t >= RESEED_T], _cross_yaw_b)
+    print(f"\ncrossing: first lost t={first_lost:.2f} (crossing at "
+          f"{CROSS_TCROSS}), lost span {lost_spans(s)}, gap samples "
+          f"{gap_n}; pre-lost err vs A med {np.median(pre):.3f} max "
+          f"{pre.max():.3f}; post-re-seed err vs A med "
+          f"{np.median(post):.3f} max {post.max():.3f}, vs B at last "
+          f"sample {post_b[-1]:.2f}; ms/sample med "
+          f"{res.stats.sample_ms_median:.1f}")
+    # Lost at the crossing approach, before the patches merge
+    # (separation 16 deg at t=1.2), and terminal until the re-seed.
+    assert 1.0 <= first_lost <= 1.6
+    assert all(x.lost for x in s if first_lost <= x.t < RESEED_T)
+    assert lost_spans(s) == [(first_lost, RESEED_T - 0.1)]
+    last_acc = [x for x in s if not x.lost and x.t < RESEED_T][-1]
+    assert all(x.yaw_deg == last_acc.yaw_deg
+               and x.pitch_deg == last_acc.pitch_deg for x in s if x.lost)
+    assert np.median(pre) < 2.0 and pre.max() < 2.0
+    # Re-seed recovery against the seeded skier's ground truth.
+    assert np.median(post) < 2.0 and post.max() < 2.0
+    assert post_b[-1] > 20.0
+
+    # No seed, no re-acquisition: a gated single-seed run stays lost
+    # to the end although both skiers remain in the crop.
+    seed_a = TrackSeed(t=0.0, world_yaw_deg=_cross_yaw_a(0.0),
+                       world_pitch_deg=SEED_PITCH, size_deg=PATCH_DEG)
+    t_s, q_w = _attitudes(imu)
+    times = stride_sample_times(0.0, CROSS_DUR, FPS, hz=10.0)
+    with EquirectVideoCrops(src) as provider:
+        single = track_subject(provider, seed_a, t_s, q_w, times)
+    assert all(x.lost for x in single.samples if x.t >= first_lost)
+
+    # Mutation control: with the ambiguity gate off, the same scene
+    # switches identity and stays "locked" -- the continuous wrong
+    # track this falsifier exists to reject.
+    with EquirectVideoCrops(src) as provider:
+        switched = track_subject(provider, seed_a, t_s, q_w, times,
+                                 rival_match_min=None)
+    assert switched.stats.n_lost == 0
+    err_a_end = _cross_errs(switched.samples[-1:], _cross_yaw_a)[0]
+    err_b_end = _cross_errs(switched.samples[-1:], _cross_yaw_b)[0]
+    print(f"\ngate-off control: err vs A {err_a_end:.2f} deg, vs B "
+          f"{err_b_end:.2f} deg at t={switched.samples[-1].t}")
+    assert err_a_end > 20.0 and err_b_end < 2.0
+
+    # Wrong-identity control: a re-seed on skier B recovers B, whose
+    # error against the seeded skier A is the separation (20 deg at
+    # the re-seed) -- the joined-correct assertions above fail on it.
+    seed_b = TrackSeed(t=RESEED_T, world_yaw_deg=_cross_yaw_b(RESEED_T),
+                       world_pitch_deg=SEED_PITCH, size_deg=PATCH_DEG)
+    wrong = _track_cross(src, imu, [_cross_seeds()[0], seed_b])
+    wrong_post = _cross_errs([x for x in wrong.samples if x.t >= RESEED_T],
+                             _cross_yaw_a)
+    print(f"\nwrong re-seed control: post-seed err vs A med "
+          f"{np.median(wrong_post):.2f} deg")
+    assert np.median(wrong_post) > 15.0
+
+
+def test_crossing_stack_reseeded_subject_centred_in_rendered_pixels(
+        cross_stack):
+    """Stack: seed -> tracker -> crossing lost -> manual re-seed ->
+    joined v1 track -> absolute aim -> rendered pixels. The lost
+    gap is reported by the aim consumer's spans; after the re-seed
+    the seeded skier is centred in the delivered frames."""
+    from steadycut.framing.subject_tracker import lost_spans
+    res, rendered, rendered_noaim, tex, n_anchors, spans = cross_stack
+    accepted = [x for x in res.samples if not x.lost]
+    print(f"\ncrossing stack: {n_anchors} anchors, spans {spans}")
+    assert n_anchors == len(accepted)
+    assert spans == lost_spans(res.samples)
+    assert len(spans) == 1 and spans[0][0] < CROSS_TCROSS < spans[0][1] + 0.1
+    frames = list(range(int(RESEED_T * FPS) + 3, int(CROSS_DUR * FPS), 5))
+    centre = _judge_centre_window(rendered, tex, frames)
+    print(f"\npost-re-seed rendered centre errs deg: {np.round(centre, 3)}")
+    assert len(centre) >= 4
+    assert np.median(centre) < 1.0 and centre.max() < 2.0
+    noaim = _judge_centre_window(rendered_noaim, tex, frames)
+    print(f"\nno-aim centre errs deg: {np.round(noaim, 3)}")
+    assert len(noaim) >= 4 and np.median(noaim) > 2.0
+
+
+def test_midlock_reseed_on_other_skier_is_visible_break(
+        cross_scene, nano_weights, tmp_path):
+    """Seed boundary by construction: a manual re-seed on skier B at
+    t=1.0 while segment A is still locked (pre-gate) must not join as
+    an unflagged locked-to-locked step. On the pre-fix join this
+    probe showed a ~20.6 deg accepted-to-accepted step at the seam
+    with no lost sample, span, or cert entry; here the last sample
+    before the seed is lost, so the break appears in `lost_spans`,
+    in the aim consumer's spans (the cert feeder), and no two
+    adjacent accepted samples straddle the seam."""
+    from steadycut.framing.subject_coords import yaw_pitch_to_dir
+    from steadycut.framing.subject_tracker import (
+        TrackSeed, lost_spans, track_to_aim_anchors, write_track)
+    from steadycut.steadycut import apply_subject_track
+    from steadycut.testing.synthetic_profile import AXIS
+    src, imu, _tex = cross_scene
+    reseat_t = 1.0
+    seeds = [TrackSeed(t=0.0, world_yaw_deg=_cross_yaw_a(0.0),
+                       world_pitch_deg=SEED_PITCH, size_deg=PATCH_DEG),
+             TrackSeed(t=reseat_t, world_yaw_deg=_cross_yaw_b(reseat_t),
+                       world_pitch_deg=SEED_PITCH, size_deg=PATCH_DEG)]
+    res = _track_cross(src, imu, seeds)
+    s = res.samples
+    seam_i = next(i for i, x in enumerate(s) if abs(x.t - reseat_t) < 1e-9)
+    prev, seed_s = s[seam_i - 1], s[seam_i]
+    step = float(np.degrees(np.arccos(np.clip(
+        yaw_pitch_to_dir(prev.yaw_deg, prev.pitch_deg)
+        @ yaw_pitch_to_dir(seed_s.yaw_deg, seed_s.pitch_deg), -1, 1))))
+
+    def _step(a, b):
+        return float(np.degrees(np.arccos(np.clip(
+            yaw_pitch_to_dir(a.yaw_deg, a.pitch_deg)
+            @ yaw_pitch_to_dir(b.yaw_deg, b.pitch_deg), -1, 1))))
+    adj_steps = [_step(a, b) for a, b in zip(s, s[1:])
+                 if not a.lost and not b.lost]
+    print(f"\nmid-lock re-seed on B@{reseat_t}: seam step {step:.2f} deg "
+          f"prev t={prev.t} lost={prev.lost} conf={prev.conf} "
+          f"seed lost={seed_s.lost}; lost_spans={lost_spans(s)}; "
+          f"max adjacent accepted step {max(adj_steps):.2f} deg")
+    # The seam step is real (B is ~20 deg from A here) and was a
+    # locked-to-locked step pre-fix; post-fix the pre-seed sample is
+    # lost (angles kept, conf 0) and the seed sample opens segment B.
+    assert step > 15.0
+    assert prev.lost and prev.conf == 0.0
+    assert abs(prev.t - (reseat_t - 0.1)) < 1e-9
+    assert not seed_s.lost
+    assert lost_spans(s)[0] == (prev.t, prev.t)
+    assert max(adj_steps) < 5.0
+    # The re-seed really landed on B (error vs B small where accepted).
+    post_b = _cross_errs([x for x in s if x.t >= reseat_t], _cross_yaw_b)
+    assert len(post_b) >= 1 and np.median(post_b) < 2.0
+    # Aim consumer (the cert feeder): the seam sample carries no
+    # anchor, and its spans -- what lands in
+    # subject_track_lost_spans_s -- start at the seam.
+    assert all(abs(t - prev.t) > 1e-9
+               for t, _y, _p in track_to_aim_anchors(s))
+    track_path = write_track(tmp_path / "midlock.json", s)
+    base = _base_pts_for(src, imu, CROSS_DUR)
+    _pts, n_anchors, _cov, _covered, spans = apply_subject_track(
+        base, track_path, imu, AXIS, OFFSET_MS)
+    print(f"\nmid-lock aim: {n_anchors} anchors, spans {spans}")
+    assert spans == lost_spans(s)
+    assert spans[0] == (prev.t, prev.t)
+    assert n_anchors == sum(1 for x in s if not x.lost)
+
+
+def test_real_crossing_pair_if_labelled():
+    """Real-crop crossing segment, only if the T0 fixtures label a
+    second skier. They do not (single-subject helmet labels), so
+    this skips with reason instead of inventing a pair."""
+    labels_path = Path(os.environ.get(
+        "STEADYCUT_T3_LABELS",
+        str(REPO / "experiments" / "subject_tracking_labels.json")))
+    if not labels_path.exists():
+        pytest.skip(f"no labelled fixtures at {labels_path}")
+    rows = json.loads(labels_path.read_text())
+    has_pair = any(
+        any(k in row for k in ("helmet2", "subject2", "second_subject",
+                               "pair"))
+        or (isinstance(row.get("subjects"), list)
+            and len(row["subjects"]) > 1)
+        for row in rows)
+    if not has_pair:
+        pytest.skip("T0 fixtures label a single skier (one helmet per "
+                    "frame, no second-subject labels): no labelled "
+                    "crossing pair exists to track")
 
 
 # --------------------------------------------------------- falsifier: seam

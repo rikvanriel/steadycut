@@ -22,11 +22,19 @@ yaw unwrapped along the track.
 Lost semantics: a sample is lost when the update fails, the tracking
 score collapses, the box is unrecoverable in the crop
 (degenerate/outside), the box centre sits implausibly far from the
-crop centre (corner-sanity bound, see `track_subject`), or the patch
+crop centre (corner-sanity bound, see `track_subject`), the patch
 appearance has collapsed versus the last accepted patch (deep
-threshold, see `track_subject`). Once lost, a run stays lost and
-reports hold-last direction: re-acquisition requires a manual re-seed
-joining segments, never a silent identity switch. How the aim bridges
+threshold, see `track_subject`), or a rival patch matches the seed
+template about as well as the tracked patch nearby (identity
+ambiguity at a crossing, see `track_subject`). Once lost, a run stays
+lost and reports hold-last direction: re-acquisition requires a manual
+re-seed joining segments (`track_subject_with_reseeds`), never a silent
+identity switch. A joined segment boundary is an identity break by
+construction: the last sample before each later seed is marked lost,
+so every seed boundary appears in `lost_spans` (and thus the cert and
+aim spans) whatever the seam step -- a mid-lock re-seed to another
+subject, or a drift correction, never joins as continuous lock.
+How the aim bridges
 a lost span (interpolation versus hold-last) is the consumer's
 policy; this module only emits honest flags. `track_to_aim_anchors`
 drops lost samples, so its consumer currently interpolates between
@@ -146,6 +154,7 @@ class TrackStats:
     span_s: float
     prefix_s: float = 0.0        # media seconds decoded before the seed
     seed_prefix_ms: float = 0.0  # wall ms of that prefix decode + render
+    sample_ms: tuple = ()        # per-sample wall ms (pooled by re-seed runs)
 
     @property
     def wall_ratio(self):
@@ -465,6 +474,72 @@ def _ncc(a, b):
     return float(a @ b / denom) if denom > 0 else 0.0
 
 
+def _seed_template(crop, box):
+    """Grey seed-box patch for rival matching, or None if unusable.
+
+    A flat (zero-variance) patch cannot be template-matched (the
+    correlation is undefined there), and a patch that does not fit
+    the crop has no rival map at all; both skip the ambiguity gate
+    rather than guessing.
+    """
+    h, w = crop.shape[:2]
+    x, y, bw, bh = (int(round(float(v))) for v in box)
+    if bw < 8 or bh < 8 or x < 0 or y < 0 or x + bw > w or y + bh > h:
+        return None
+    patch = crop[y:y + bh, x:x + bw]
+    gray = patch if patch.ndim == 2 else cv2.cvtColor(
+        patch, cv2.COLOR_BGR2GRAY)
+    return gray if float(gray.std()) > 0.0 else None
+
+
+def _rival_template_match(crop, template, box):
+    """(rival, own_peak, rival_dist_w, saddle_drop) for the seed template.
+
+    `own_peak` is the best template correlation within 0.75 template
+    widths of the candidate box centre (the tracked patch's own
+    match). `rival` is the best correlation that is a distinct local
+    peak of the correlation map and more than 0.75 template widths
+    from the candidate centre. `saddle_drop` is how far the
+    correlation falls from the lower of the two peaks to the lowest
+    point on the straight line between them: a rival *subject* is a
+    separate patch, so the correlation must collapse between the two
+    patches; a smooth shoulder of the tracked match (a shifted copy
+    of a smooth patch still correlates highly, with no valley) has
+    drop ~0 and is not a rival. `rival_dist_w` is in template
+    widths. None when the template cannot be matched.
+    """
+    if template is None:
+        return None
+    th, tw = template.shape[:2]
+    h, w = crop.shape[:2]
+    if tw < 8 or th < 8 or tw > w or th > h:
+        return None
+    gray = crop if crop.ndim == 2 else cv2.cvtColor(
+        crop, cv2.COLOR_BGR2GRAY)
+    m = cv2.matchTemplate(gray, template, cv2.TM_CCOEFF_NORMED)
+    m = np.nan_to_num(m, nan=0.0, posinf=0.0, neginf=0.0)
+    bx, by, bw, bh = (float(v) for v in box)
+    bcx, bcy = bx + bw / 2, by + bh / 2
+    ys, xs = np.mgrid[0:m.shape[0], 0:m.shape[1]]
+    dist = np.hypot(xs + tw / 2 - bcx, ys + th / 2 - bcy)
+    own_idx = np.unravel_index(
+        int(np.argmax(np.where(dist <= 0.75 * tw, m, -9.0))), m.shape)
+    own_peak = float(m[own_idx])
+    radius = max(2, tw // 4)
+    kernel = np.ones((2 * radius + 1, 2 * radius + 1), np.uint8)
+    local_peak = m >= cv2.dilate(m, kernel) - 1e-12
+    rival_map = np.where(local_peak & (dist > 0.75 * tw), m, -9.0)
+    idx = np.unravel_index(int(np.argmax(rival_map)), rival_map.shape)
+    rival = float(rival_map[idx])
+    n = max(2, int(np.hypot(idx[1] - own_idx[1],
+                            idx[0] - own_idx[0])) + 1)
+    saddle = min(
+        float(m[int(round(own_idx[0] + (idx[0] - own_idx[0]) * k / (n - 1))),
+              int(round(own_idx[1] + (idx[1] - own_idx[1]) * k / (n - 1)))])
+        for k in range(n))
+    return rival, own_peak, float(dist[idx]) / tw, min(own_peak, rival) - saddle
+
+
 def _tracking_score(tracker):
     get = getattr(tracker, "getTrackingScore", None)
     if get is None:
@@ -479,7 +554,10 @@ def track_subject(provider, seed, t_stamps, q_w, sample_times, *,
                   crop_hw=DEFAULT_CROP_HW,
                   crop_fov_deg=DEFAULT_CROP_FOV_DEG,
                   tracker_factory=None, conf_min=0.5,
-                  max_step_deg=35.0, appearance_min=-0.15):
+                  max_step_deg=35.0, appearance_min=-0.15,
+                  rival_match_min: float | None = 0.70,
+                  rival_tie_margin=0.25,
+                  rival_max_dist_w=1.5, rival_saddle_min=0.5):
     """Track the seeded subject over `sample_times` (ascending, >= seed.t).
 
     Prediction is the last accepted WORLD direction (recentre on the
@@ -494,9 +572,15 @@ def track_subject(provider, seed, t_stamps, q_w, sample_times, *,
 
     Lost gates, in order: update failure, tracking score below
     `conf_min`, unrecoverable box, appearance collapse (blurred-patch
-    NCC against the last accepted patch below `appearance_min`), and
-    the centre-step sanity bound (box centre more than
-    `max_step_deg` from the crop centre).
+    NCC against the last accepted patch below `appearance_min`), the
+    centre-step sanity bound (box centre more than `max_step_deg`
+    from the crop centre), and identity ambiguity (a rival patch
+    matching the seed template at `rival_match_min` or better, within
+    `rival_tie_margin` of the tracked patch's own template peak,
+    within `rival_max_dist_w` template widths of the tracked centre,
+    and separated from the tracked peak by a correlation saddle drop
+    of at least `rival_saddle_min`; `rival_match_min=None` disables
+    this gate).
 
     The appearance threshold is a deep-collapse bound, not a
     similarity floor. Measured on this code path (opencv-python-headless
@@ -527,6 +611,45 @@ def track_subject(provider, seed, t_stamps, q_w, sample_times, *,
     centre offset on the real segment at the measured sync offset,
     2.3 deg on the seam crossing, 0.9 deg synthetic). Occlusion is caught by
     the appearance bound above, not by this gate.
+
+    The ambiguity gate exists because none of the gates above fire
+    when a second, same-appearance subject crosses the tracked one:
+    the two patches merge gradually, so the NCC against the last
+    accepted patch never deep-collapses, the score stays ~0.99, and
+    the tracker box follows the other subject out of the crossing
+    (measured on a synthetic same-texture crossing: 0 lost samples,
+    error against the seeded subject reaching 40 deg while the error
+    against the crossing subject stays under 1 deg). The gate does
+    not try to tell the two patches apart -- appearance cannot --
+    it declares the sample lost when a rival patch matches the seed
+    template about as well as the tracked patch and sits within
+    `rival_max_dist_w` widths, i.e. when the patches are about to
+    merge and identity is about to become unknowable; identity is
+    then re-established only by a manual re-seed. The saddle-drop
+    condition is what makes "rival patch" mean a separate patch: a
+    shifted copy of a smooth patch correlates ~0.99 with the seed
+    template at a fraction of a width away, but the correlation
+    between the two peaks never falls (measured saddle drop
+    0.00-0.03 on a smooth-gradient crop), while two real patches
+    separated by background collapse it (measured drop 0.93-1.08
+    between the crossing peaks, 0.5 default between the
+    populations). Measured rival populations on this code path: the
+    synthetic crossing rival reaches 0.74-0.86 at 0.8-1.4 widths
+    before the merge and the single-subject synthetic scenes stay
+    at or below 0.24, while on the real reference segment the rival
+    correlation stays at or below 0.60 over 240 samples (background
+    patches), so the 0.70 default sits between the healthy and
+    crossing populations the same way the appearance bound above
+    does. That real validation is ONE segment: the 0.60 headroom
+    against the 0.70 default comes from a single real clip, and a
+    crowded slope or repeated texture (fences, gates, matching team
+    kit) could still false-lost on footage unlike it -- the threshold
+    is not tuned to that one segment's clip point, and no second
+    real segment has been measured yet. A box-size gate was
+    measured and rejected for this job: the crossing union box
+    grows to 1.8x the seed width, but the healthy real tracker box
+    already reaches 1.52x its seed width over the reference
+    segment, so no width bound separates them.
 
     `provider.crop(t, yaw_body, pitch_body, crop_hw, crop_fov_deg)`
     must render the rectilinear crop centred on that BODY direction at
@@ -564,6 +687,7 @@ def track_subject(provider, seed, t_stamps, q_w, sample_times, *,
     last_sig = _patch_signature(seed_crop, box)
     if last_sig is None:
         raise ValueError(f"seed box {box} unrecoverable in seed crop")
+    template = _seed_template(seed_crop, box)
 
     accepted = [(seed.t, float(seed.world_yaw_deg), float(seed.world_pitch_deg))]
     samples = [TrackSample(t=float(seed.t), yaw_deg=float(seed.world_yaw_deg),
@@ -609,6 +733,15 @@ def track_subject(provider, seed, t_stamps, q_w, sample_times, *,
                 crop_fov_deg, crop_centre_body[0], crop_centre_body[1])
             if _angle_between_deg(centre_body_dir, crop_dir_body) > max_step_deg:
                 reason_lost = True
+        if not reason_lost and rival_match_min is not None:
+            rival = _rival_template_match(crop, template, tbox)
+            if rival is not None:
+                rival_score, own_peak, rival_dist_w, saddle_drop = rival
+                if (rival_score >= rival_match_min
+                        and rival_score >= own_peak - rival_tie_margin
+                        and rival_dist_w <= rival_max_dist_w
+                        and saddle_drop >= rival_saddle_min):
+                    reason_lost = True
         if reason_lost:
             lost = True
             samples.append(TrackSample(t=t, yaw_deg=hold_yaw,
@@ -638,5 +771,153 @@ def track_subject(provider, seed, t_stamps, q_w, sample_times, *,
         sample_ms_p90=float(np.percentile(sample_ms, 90)) if sample_ms else 0.0,
         wall_s=wall_s, span_s=float(span_s),
         prefix_s=float(seed.t - provider_t0),
-        seed_prefix_ms=float(seed_prefix_ms))
+        seed_prefix_ms=float(seed_prefix_ms),
+        sample_ms=tuple(float(v) for v in sample_ms))
     return TrackResult(samples=samples, stats=stats)
+
+
+def join_track_segments(segments, sample_times=None):
+    """Join per-seed v1 segments into one v1 track, gaps explicit.
+
+    Segments must be in time order, each strictly increasing, and
+    non-overlapping (last t of one before first t of the next); a
+    malformed join refuses instead of silently interleaving two
+    identities. Every boundary between segments is an identity break
+    by construction: the last sample of each segment but the last is
+    marked lost (its yaw/pitch kept, conf 0.0) unless it already is
+    lost, so a seed boundary is visible in `lost_spans` -- and thus
+    in the `--subject-track` cert spans and the aim consumer's spans
+    -- whatever the seam step. This is unconditional rather than a
+    step-size test: v1 carries no seed-time key (the strict loader
+    rejects extra keys, so recording seed times is a format break),
+    `lost` is the break signal consumers already surface, and a
+    step threshold would leave small-step identity switches (a
+    mid-lock re-seed on a nearby wrong subject, or to correct drift)
+    invisible as continuous lock. The cost is one accepted sample
+    per manual re-seed. When `sample_times` (the stride grid the
+    segments were tracked on) is given, every grid time inside the
+    joined span that no segment carries becomes a lost gap sample
+    holding the last preceding sample's yaw/pitch (conf 0.0) -- a gap
+    is reported as lost samples a consumer can see in `lost_spans`,
+    never smoothed over as continuous lock. Grid times outside the
+    joined span are the caller's to account for, not invented here.
+    """
+    segs = [[*seg] for seg in segments]
+    if not segs or any(not seg for seg in segs):
+        raise ValueError("join needs at least one non-empty segment")
+    for i, seg in enumerate(segs):
+        if any(b.t <= a.t for a, b in zip(seg, seg[1:])):
+            raise ValueError(
+                f"segment {i}: sample times not strictly increasing")
+    for i, (a, b) in enumerate(zip(segs, segs[1:])):
+        if not a[-1].t < b[0].t:
+            raise ValueError(
+                f"segments {i}/{i + 1} overlap or are out of order "
+                f"({a[-1].t} then {b[0].t}); refusing to join")
+    # Seed-boundary marking (see docstring): the last sample before
+    # each later segment loses its accepted status, so the boundary
+    # cannot join as continuous lock even when both sides accepted.
+    for seg in segs[:-1]:
+        if not seg[-1].lost:
+            seg[-1] = dataclasses.replace(seg[-1], conf=0.0, lost=True)
+    joined = [s for seg in segs for s in seg]
+    if sample_times is None:
+        return joined
+    grid = [float(t) for t in sample_times]
+    if any(b <= a for a, b in zip(grid, grid[1:])):
+        raise ValueError("sample_times must be strictly increasing")
+    if not grid:
+        return joined
+    first_t, last_t = joined[0].t, joined[-1].t
+    out = []
+    hold = None
+    j = 0
+    for t in grid:
+        if t < first_t - 1e-9 or t > last_t + 1e-9:
+            continue
+        while j < len(joined) and joined[j].t < t - 1e-9:
+            hold = joined[j]
+            out.append(joined[j])
+            j += 1
+        if j < len(joined) and abs(joined[j].t - t) <= 1e-9:
+            hold = joined[j]
+            out.append(joined[j])
+            j += 1
+        elif hold is not None:
+            out.append(TrackSample(t=t, yaw_deg=hold.yaw_deg,
+                                   pitch_deg=hold.pitch_deg, conf=0.0,
+                                   lost=True))
+    out.extend(joined[j:])
+    return out
+
+
+def track_subject_with_reseeds(provider, seeds, t_stamps, q_w,
+                               sample_times, **track_kwargs):
+    """Track from the first seed, manually re-seeding at each later seed.
+
+    `seeds` is a non-empty, time-increasing sequence of `TrackSeed`:
+    the first seed starts the track and every later seed is an
+    explicit manual re-acquisition (in the GUI, a second drag-box) at
+    its time -- the only way tracking resumes after a lost run. Each
+    seed starts a fresh tracker segment (`track_subject` semantics,
+    including its lost gates) over the stride grid times from its
+    seed time up to the next seed time; segments are joined with
+    `join_track_segments`, so stride times between a lost onset and
+    the next seed stay explicit lost gap samples (hold-last yaw/pitch,
+    lost=True) in the one returned v1 track, reported by `lost_spans`
+    and by the `--subject-track` cert spans -- never presented as
+    continuous lock. The last sample before each later seed is also
+    marked lost by the join, so a re-seed issued while the previous
+    segment is still locked (another subject, or a drift correction)
+    is a visible boundary in `lost_spans`/cert/aim spans, not an
+    unflagged locked-to-locked step. Without a later seed nothing
+    re-acquires: a lost run stays lost to the end of the grid (the
+    single-seed `track_subject` path is unchanged).
+
+    `provider` requests stay non-decreasing in t across segments
+    (each segment seeds at its seed time and tracks forward), as
+    streaming providers require. Extra keyword arguments are the
+    `track_subject` gates/crop parameters, applied to every segment.
+    The returned stats pool the segment sample walls exactly
+    (`sample_ms`); `seed_ms`/`seed_prefix_ms`/`wall_s` are segment
+    sums and `prefix_s` is the first seed's media prefix.
+    """
+    seeds = list(seeds)
+    if not seeds:
+        raise ValueError("track_subject_with_reseeds needs at least one seed")
+    if any(b.t <= a.t for a, b in zip(seeds, seeds[1:])):
+        raise ValueError("seeds must be strictly increasing in t")
+    times = [float(t) for t in sample_times]
+    if not times or any(b <= a for a, b in zip(times, times[1:])):
+        raise ValueError("sample_times must be strictly increasing")
+    if seeds[0].t > times[0] + 1e-9:
+        raise ValueError(
+            f"first seed t={seeds[0].t} is after the first sample "
+            f"time {times[0]}; no sample can precede the first seed")
+    if seeds[-1].t > times[-1] + 1e-9:
+        raise ValueError(
+            f"last seed t={seeds[-1].t} is after the last sample "
+            f"time {times[-1]}")
+    results = []
+    for i, seed in enumerate(seeds):
+        next_t = seeds[i + 1].t if i + 1 < len(seeds) else None
+        seg_times = [float(seed.t)] + [
+            t for t in times
+            if t > seed.t + 1e-9 and (next_t is None or t < next_t - 1e-9)]
+        results.append(track_subject(
+            provider, seed, t_stamps, q_w, seg_times, **track_kwargs))
+    joined = join_track_segments([r.samples for r in results],
+                                 sample_times=times)
+    pooled = tuple(ms for r in results for ms in r.stats.sample_ms)
+    stats = TrackStats(
+        n_samples=len(joined),
+        n_lost=sum(1 for s in joined if s.lost),
+        seed_ms=float(sum(r.stats.seed_ms for r in results)),
+        sample_ms_median=float(np.median(pooled)) if pooled else 0.0,
+        sample_ms_p90=float(np.percentile(pooled, 90)) if pooled else 0.0,
+        wall_s=float(sum(r.stats.wall_s for r in results)),
+        span_s=float(joined[-1].t - joined[0].t) if len(joined) > 1 else 0.0,
+        prefix_s=float(results[0].stats.prefix_s),
+        seed_prefix_ms=float(sum(r.stats.seed_prefix_ms for r in results)),
+        sample_ms=pooled)
+    return TrackResult(samples=joined, stats=stats)
