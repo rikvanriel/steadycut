@@ -183,14 +183,23 @@ def test_track_format_roundtrip_and_validation(tmp_path):
     from steadycut.framing.subject_tracker import (
         TrackSample, load_track, write_track)
     samples = [TrackSample(0.0, 10.0, 5.0, 1.0, False),
-               TrackSample(0.1, 10.4, 5.1, 0.0, True)]
+               TrackSample(0.1, 10.4, 5.1, 0.0, True),
+               TrackSample(0.2, 10.8, 5.2, 0.5, False, bridged=True)]
     p = write_track(tmp_path / "t.json", samples)
     assert load_track(p) == samples
+    # Legacy 5-key rows (pre-bridged files) load with bridged=False.
+    legacy = tmp_path / "legacy.json"
+    legacy.write_text(json.dumps(
+        [{k: v for k, v in s.to_dict().items() if k != "bridged"}
+         for s in samples[:2]]))
+    assert load_track(legacy) == samples[:2]
     for mutate in (
             lambda d: d[0].pop("conf"),
             lambda d: d[0].update(extra=1),
             lambda d: d[0].update(conf=1.5),
             lambda d: d[0].update(lost=0),
+            lambda d: d[0].update(bridged=0),
+            lambda d: d[2].update(lost=True),
             lambda d: d[1].update(t=0.0),
             lambda d: d[0].update(yaw="x")):
         m = json.loads(p.read_text())
@@ -199,6 +208,8 @@ def test_track_format_roundtrip_and_validation(tmp_path):
         badp.write_text(json.dumps(m))
         with pytest.raises(ValueError):
             load_track(badp)
+    with pytest.raises(ValueError):
+        TrackSample(0.0, 0.0, 0.0, 0.5, True, bridged=True)
 
 
 def test_track_to_aim_drops_lost_unwraps_and_spans():
@@ -699,6 +710,38 @@ def test_occlusion_reports_lost_no_wander(sphere_scene, nano_weights):
     assert all(x.lost for x in s if x.t > first_lost)
 
 
+def test_occlusion_gap_beyond_bridge_cap_stays_lost(sphere_scene, nano_weights):
+    """Bridging must not resurrect an occlusion wider than the cap:
+    a re-seed after the occlusion rejoins the track, but with a cap
+    below the bracket interval the occlusion span stays lost (and
+    with bridging off entirely it is identical)."""
+    from steadycut.framing.subject_tracker import (
+        TrackSeed, bridged_spans, lost_spans, stride_sample_times,
+        track_subject_with_reseeds, EquirectVideoCrops)
+    _src, occ_src, imu, _tex = sphere_scene
+    t_s, q_w = _attitudes(imu)
+    seeds = [TrackSeed(t=0.0, world_yaw_deg=_subject_world_yaw(0.0),
+                       world_pitch_deg=SEED_PITCH, size_deg=PATCH_DEG),
+             TrackSeed(t=2.8, world_yaw_deg=_subject_world_yaw(2.8),
+                       world_pitch_deg=SEED_PITCH, size_deg=PATCH_DEG)]
+    with EquirectVideoCrops(occ_src) as provider:
+        times = stride_sample_times(0.0, DUR, FPS, hz=10.0)
+        res = track_subject_with_reseeds(
+            provider, seeds, t_s, q_w, times, bridge_max_gap_s=0.5)
+    s = res.samples
+    spans = lost_spans(s)
+    print(f"\nocclusion+bridge cap 0.5s: lost spans {spans}, "
+          f"n_bridged={res.stats.n_bridged}")
+    # The occlusion (1.2-2.7 s) bracket is ~1.7 s wide: refused.
+    assert res.stats.n_bridged == 0
+    assert bridged_spans(s) == []
+    assert any(a <= OCC[0] + 0.3 and b >= OCC[1] - 0.3 for a, b in spans)
+    # Samples after the re-seed lock again on the true subject.
+    assert all(not x.lost for x in s if x.t >= 2.8)
+    errs = _gt_errors([x for x in s if x.t >= 2.8])
+    assert len(errs) and np.median(errs) < 2.0
+
+
 def test_join_segments_fills_gap_with_lost_hold_last():
     from steadycut.framing.subject_tracker import (
         TrackSample, join_track_segments, lost_spans)
@@ -738,6 +781,101 @@ def test_join_segments_fills_gap_with_lost_hold_last():
     for bad in ([seg1, [s(0.1, 99.0)]], [[s(0.1, 1.0), s(0.1, 2.0)]]):
         with pytest.raises(ValueError):
             join_track_segments(bad)
+
+
+def test_bridge_slerp_wrap_pole_cap_and_unbounded():
+    """Bridge units: vector slerp (not yaw/pitch lerp) across the
+    +-180 wrap and over the pole; duration cap and unbounded
+    (leading/trailing) spans stay lost; input not mutated."""
+    from steadycut.framing.subject_tracker import (
+        BRIDGED_CONF, TrackSample, bridge_lost_spans, bridged_spans,
+        lost_spans)
+
+    def s(t, yaw, pitch=0.0, lost=False):
+        return TrackSample(t, yaw, pitch, 0.0 if lost else 0.9, lost)
+
+    def ang_err(a, yaw, pitch):
+        from steadycut.framing.subject_coords import yaw_pitch_to_dir
+        da = yaw_pitch_to_dir(a.yaw_deg, a.pitch_deg)
+        db = yaw_pitch_to_dir(yaw, pitch)
+        return float(np.degrees(np.arccos(np.clip(da @ db, -1, 1))))
+
+    # +-180 wrap: 170 -> -170, midpoint must be yaw 180 (20 deg apart
+    # the short way), not yaw 0 (340 deg the long way).
+    wrap = [s(0.0, 170.0), s(0.5, 0.0, lost=True), s(1.0, -170.0)]
+    out = bridge_lost_spans(wrap, max_gap_s=5.0)
+    assert out[1].bridged and not out[1].lost
+    assert out[1].conf == BRIDGED_CONF
+    assert ang_err(out[1], 180.0, 0.0) < 1e-6
+    assert wrap[1].lost and not wrap[1].bridged  # input untouched
+    assert bridged_spans(out) == [(0.5, 0.5)] and lost_spans(out) == []
+
+    # Pole: (yaw 0, pitch 80) -> (yaw 180, pitch 80) are 20 deg apart
+    # over the pole; the slerp midpoint is the pole itself. A
+    # yaw/pitch lerp would read (90, 80), ~10 deg away.
+    pole = [s(0.0, 0.0, 80.0), s(0.5, 0.0, lost=True), s(1.0, 180.0, 80.0)]
+    out = bridge_lost_spans(pole, max_gap_s=5.0)
+    assert abs(out[1].pitch_deg - 90.0) < 1e-6
+    assert ang_err(out[1], 90.0, 80.0) > 5.0  # the lerp answer is far
+
+    # Cap: bracket wider than max_gap_s stays lost, however smooth.
+    wide = [s(0.0, 0.0), s(3.0, 0.0, lost=True), s(6.0, 10.0)]
+    out = bridge_lost_spans(wide, max_gap_s=5.0)
+    assert out[1].lost and not out[1].bridged
+    assert lost_spans(out) == [(3.0, 3.0)]
+    # Exactly at the cap bridges (bracket interval == max_gap_s).
+    edge = [s(0.0, 0.0), s(2.5, 0.0, lost=True), s(5.0, 10.0)]
+    assert bridge_lost_spans(edge, max_gap_s=5.0)[1].bridged
+
+    # Unbounded runs (leading/trailing) never bridge: no measurement
+    # on one side means no chord to interpolate along.
+    unb = [s(0.0, 0.0, lost=True), s(1.0, 10.0), s(2.0, 0.0, lost=True),
+           s(3.0, 20.0, lost=True)]
+    out = bridge_lost_spans(unb, max_gap_s=5.0)
+    assert [x.lost for x in out] == [True, False, True, True]
+    assert bridged_spans(out) == []
+
+    for bad in (0.0, -1.0, float("inf"), float("nan")):
+        with pytest.raises(ValueError):
+            bridge_lost_spans(wrap, max_gap_s=bad)
+    with pytest.raises(ValueError):
+        bridge_lost_spans([s(0.0, 0.0), s(0.0, 1.0)], max_gap_s=5.0)
+
+
+def test_join_bridge_opt_in_bridges_seed_boundary_gap():
+    """Join + bridge: default (no cap) preserves the identity-break
+    lost marking; with a cap the same boundary gap becomes bridged
+    slerp samples, conf reduced, spans reported separately."""
+    from steadycut.framing.subject_tracker import (
+        BRIDGED_CONF, TrackSample, bridged_spans, join_track_segments,
+        lost_spans)
+
+    def s(t, yaw, lost=False):
+        return TrackSample(t, yaw, 1.0, 0.0 if lost else 0.9, lost)
+
+    seg1 = [s(0.0, 10.0), s(0.1, 11.0)]
+    seg2 = [s(0.5, 20.0), s(0.55, 21.0)]
+    grid = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6]
+    plain = join_track_segments([seg1, seg2], sample_times=grid)
+    assert lost_spans(plain) == [(0.1, 0.4)] and bridged_spans(plain) == []
+
+    bridged = join_track_segments([seg1, seg2], sample_times=grid,
+                                  bridge_max_gap_s=5.0)
+    assert lost_spans(bridged) == []
+    assert bridged_spans(bridged) == [(0.1, 0.4)]
+    mid = [x for x in bridged if x.bridged]
+    assert len(mid) == 4
+    assert all(x.conf == BRIDGED_CONF and not x.lost for x in mid)
+    # Slerp between the bracketing accepted samples (t=0 yaw 10 and
+    # t=0.5 yaw 20, same pitch): yaw rises monotonically 10 -> 20.
+    yaws = [x.yaw_deg for x in bridged]
+    assert yaws == sorted(yaws)
+    assert mid[0].yaw_deg == pytest.approx(12.0, abs=0.6)
+    # Wider than the cap: the boundary gap stays lost.
+    refused = join_track_segments([seg1, seg2], sample_times=grid,
+                                  bridge_max_gap_s=0.4)
+    assert lost_spans(refused) == [(0.1, 0.4)]
+    assert bridged_spans(refused) == []
 
 
 def test_reseed_runner_resumes_only_at_manual_seed():
@@ -1627,6 +1765,126 @@ def test_whip_velocity_term_keeps_lock(tmp_path):
     assert max(errs) < 2.0, f"whip max error {max(errs):.3f} deg"
 
 
+# ------------------------------------------- falsifier: torn seam + bridge
+def test_torn_meridian_patch_bridges_between_locks():
+    """Synthetic seam traverse with a torn/doubled patch at the
+    meridian: the tracker loses while the patch straddles the
+    meridian (rendered as two copies), a same-subject re-seed after
+    the traverse bounds the gap, and offline slerp bridging fills it
+    with <2 deg error vs ground truth. Without bridging the same
+    run reports the span lost (the pre-bridge behaviour). Static
+    ego (BODY == WORLD), equator path at constant rate, so the
+    great-circle chord is the true path: this gates the bridge
+    plumbing and endpoint conversion, not path curvature (measured
+    separately on real footage)."""
+    from steadycut.framing.subject_coords import (
+        body_attitudes, yaw_pitch_to_dir)
+    from steadycut.framing.subject_tracker import (
+        TrackSeed, bridged_spans, lost_spans, track_subject_with_reseeds)
+    from steadycut.testing.synthetic_profile import AXIS
+
+    def subj_yaw(t):
+        return 80.0 + 10.0 * t
+
+    def torn(t):
+        return abs(subj_yaw(t) - 90.0) < 6.0
+
+    tt = np.arange(0, 4001) / 1000.0
+    t_s, q_w = body_attitudes(tt, np.zeros((len(tt), 3)), AXIS)
+    tex = cv2.resize(_texture(), (46, 46), interpolation=cv2.INTER_CUBIC)
+
+    class TornProvider:
+        body_to_crop = np.eye(3)
+
+        def crop(self, t, centre_yaw_body_deg, centre_pitch_body_deg,
+                 crop_hw, crop_fov_deg):
+            from steadycut.framing.subject_tracker import _crop_ray_grid
+            rays = _crop_ray_grid(crop_hw, crop_fov_deg,
+                                  centre_yaw_body_deg,
+                                  centre_pitch_body_deg)
+            img = np.zeros(crop_hw, np.uint8)
+            h, w = tex.shape
+            offsets = (-32, 32) if torn(float(t)) else (0,)
+            for off in offsets:
+                d_b = yaw_pitch_to_dir(subj_yaw(float(t)) + off * 0.26, 0.0)
+                ang = np.degrees(np.arccos(np.clip(rays @ d_b, -1, 1)))
+                iy, ix = np.unravel_index(int(np.argmin(ang)), ang.shape)
+                y0, y1 = iy - h // 2, iy - h // 2 + h
+                x0, x1 = ix - w // 2, ix - w // 2 + w
+                sy0, sx0 = max(0, -y0), max(0, -x0)
+                dy0, dy1 = max(0, y0), min(crop_hw[0], y1)
+                dx0, dx1 = max(0, x0), min(crop_hw[1], x1)
+                if dy1 > dy0 and dx1 > dx0:
+                    img[dy0:dy1, dx0:dx1] = tex[sy0:sy0 + dy1 - dy0,
+                                                sx0:sx0 + dx1 - dx0]
+            return img
+
+    class BlobTracker:
+        """Succeeds on a single patch blob; fails on a doubled one
+        (two separated blobs), simulating appearance collapse at the
+        torn meridian. Returns the blob-centre box otherwise."""
+
+        def init(self, crop, box):
+            x, y, w, h = (float(v) for v in box)
+            self._box = (w, h)
+            self._centre = (x + w / 2, y + h / 2)
+
+        def update(self, crop):
+            mask = (np.asarray(crop) > 20).astype(np.uint8)
+            n, _lab, stats, cent = cv2.connectedComponentsWithStats(
+                mask, connectivity=8)
+            blobs = [i for i in range(1, n)
+                     if stats[i, cv2.CC_STAT_AREA] >= 100]
+            if len(blobs) != 1:
+                return False, (0, 0, 10, 10)
+            cx, cy = (float(cent[blobs[0]][0]), float(cent[blobs[0]][1]))
+            w, h = self._box
+            self._centre = (cx, cy)
+            return True, (cx - w / 2, cy - h / 2, w, h)
+
+        def getTrackingScore(self):
+            return 0.99
+
+    seeds = [TrackSeed(t=0.0, world_yaw_deg=subj_yaw(0.0),
+                       world_pitch_deg=0.0, size_deg=PATCH_DEG),
+             TrackSeed(t=2.0, world_yaw_deg=subj_yaw(2.0),
+                       world_pitch_deg=0.0, size_deg=PATCH_DEG)]
+    times = [round(0.1 * k, 10) for k in range(31)]
+
+    def run(bridge):
+        return track_subject_with_reseeds(
+            TornProvider(), seeds, t_s, q_w, times,
+            bridge_max_gap_s=bridge, tracker_factory=BlobTracker,
+            rival_match_min=None)
+
+    def err(x):
+        gt = yaw_pitch_to_dir(subj_yaw(x.t), 0.0)
+        got = yaw_pitch_to_dir(x.yaw_deg, x.pitch_deg)
+        return float(np.degrees(np.arccos(np.clip(gt @ got, -1, 1))))
+
+    plain = run(None)
+    torn_spans = lost_spans(plain.samples)
+    print(f"\ntorn meridian unbridged: lost spans {torn_spans}")
+    assert plain.stats.n_bridged == 0
+    assert any(a < 1.4 and b > 1.6 for a, b in torn_spans)
+
+    res = run(5.0)
+    s = res.samples
+    bridged = [x for x in s if x.bridged]
+    errs = [err(x) for x in bridged]
+    print(f"torn meridian bridged: spans {bridged_spans(s)} "
+          f"n={len(bridged)} err med={np.median(errs):.3f} "
+          f"max={max(errs):.3f}")
+    assert res.stats.n_bridged == len(bridged) > 0
+    assert tuple(bridged_spans(s)) == res.stats.bridged_spans
+    assert lost_spans(s) == []
+    assert max(errs) < 2.0
+    assert all(x.conf == 0.5 for x in bridged)
+    # Bracketing accepted samples are clean before/after the tear.
+    acc = [x for x in s if not x.lost and not x.bridged]
+    assert max(err(x) for x in acc) < 2.0
+
+
 # ---------------------------------------------------------- real footage (b)
 REAL_LRV = os.environ.get("STEADYCUT_T2_REAL_LRV", "")
 REAL_INSV = os.environ.get("STEADYCUT_T2_REAL_INSV", "")
@@ -1757,3 +2015,91 @@ def test_real_lrv_segment_vs_t0_labels(nano_weights, tmp_path):
           f"{res.stats.seed_prefix_ms:.0f} ms)")
     # Label-error gate class: raw median 0.80 deg, LF < 2 deg.
     assert np.median(errs) < 2.0
+
+
+# ------------------------------------------- real footage (c): X4 ski seam
+FILE006_LRV = os.environ.get("STEADYCUT_FILE006_LRV", "")
+FILE006_INSV = os.environ.get("STEADYCUT_FILE006_INSV", "")
+
+
+@pytest.mark.skipif(not (FILE006_LRV and FILE006_INSV),
+                    reason="X4 ski seam gate is env-gated: set "
+                           "STEADYCUT_FILE006_LRV + STEADYCUT_FILE006_INSV")
+def test_real_file006_seam_gap_refused_by_bridge_cap(nano_weights):
+    """Real X4 ski file006 (right lens): seed 480 locks to
+    ~515.5 s then loses through the seam traverse, never relocking
+    single-seed. A same-subject re-seed at 540 bounds the gap at
+    24.6 s / 102 deg endpoints -- far wider than any defensible
+    straight-chord cap -- so bridging at the default 5 s cap must
+    refuse it (no bridged samples, seam span stays lost), while the
+    540 segment still locks. Measured context:
+    straight-slerp residuals over that bracket vs the 30 Hz
+    reference track are median ~84 deg, and even 2-5 s slerp
+    brackets elsewhere on this footage carry median residuals of
+    5-13 deg, so no cap is claimed <2 deg on real footage; the
+    <2 deg gate is the synthetic torn-meridian fixture. Seed pixels
+    and the +60 ms sync offset are the measured file006 values
+    (subject px at t=480 in the right lens; re-seed px at t=540)."""
+    import math as _math
+
+    from steadycut.framing.subject_coords import (
+        body_attitudes, body_dir_to_world_dir, dir_to_yaw_pitch,
+        sample_attitude)
+    from steadycut.framing.subject_tracker import (
+        DualFisheyeVideoCrops, TrackSeed, body_to_crop_for_profile,
+        bridged_spans, lost_spans, stride_sample_times,
+        track_subject_with_reseeds)
+    from steadycut.ingest.cameras.factory import fit_lens_circle
+    from steadycut.ingest.telemetry import read_telemetry
+    from steadycut.ingest.cameras import registry
+
+    ident = registry.identify(FILE006_INSV)
+    profile = ident.get("profile")
+    assert profile is not None
+    imu = read_telemetry(FILE006_INSV, profile=profile)
+    cap = cv2.VideoCapture(FILE006_LRV)
+    ok, frame0 = cap.read()
+    fps = float(cap.get(cv2.CAP_PROP_FPS)) or 29.97
+    cap.release()
+    assert ok
+    hw = frame0.shape[1] // 2
+    fit_r = fit_lens_circle(frame0[:, hw:])
+    cx, cy, r = fit_r["cx"], fit_r["cy"], fit_r["r"]
+    half_r = 90.300
+    m = body_to_crop_for_profile(profile)
+    t_s, q_w = body_attitudes(imu.time_s, imu.gyro, profile.axis_map,
+                              sync_offset_ms=60.0)
+
+    def seed_from_px(t, px, py):
+        ox, oy = float(px) - cx, float(py) - cy
+        rho = max(float(np.hypot(ox, oy)), 1e-9)
+        inc = rho / r * _math.radians(half_r)
+        s = _math.sin(inc) / rho
+        d_prov = np.array([-ox * s, -oy * s, -_math.cos(inc)])
+        d_world = body_dir_to_world_dir(m.T @ d_prov,
+                                        sample_attitude(t_s, q_w, t))
+        sy, sp = dir_to_yaw_pitch(d_world)
+        return TrackSeed(t=float(t), world_yaw_deg=float(sy),
+                         world_pitch_deg=float(sp), size_deg=20.0)
+
+    seeds = [seed_from_px(480.0, 112.0, 453.0),
+             seed_from_px(540.0, 503.0, 662.0)]
+    times = stride_sample_times(480.0, 570.0, fps, hz=10.0)
+    with DualFisheyeVideoCrops(FILE006_LRV, t0=0.0, body_to_crop=m) as prov:
+        prov.fps = fps
+        res = track_subject_with_reseeds(
+            prov, seeds, t_s, q_w, times, bridge_max_gap_s=5.0)
+    spans = lost_spans(res.samples)
+    print(f"\nfile006 reseeded+bridge5s: lost spans {spans}, "
+          f"n_bridged={res.stats.n_bridged}, "
+          f"bridged spans {bridged_spans(res.samples)}")
+    # The 24.6 s seam bracket exceeds the 5 s cap: nothing bridged.
+    assert res.stats.n_bridged == 0
+    assert bridged_spans(res.samples) == []
+    seam = [sp for sp in spans if sp[0] < 530.0]
+    assert seam, spans
+    a, b = seam[0]
+    assert 514.0 <= a <= 517.0, seam
+    assert b >= 539.0, seam
+    # The 540 re-seed locks (samples just after it accepted).
+    assert any(not x.lost for x in res.samples if 540.0 <= x.t < 545.0)

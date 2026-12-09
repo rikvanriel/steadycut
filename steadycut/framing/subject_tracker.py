@@ -34,11 +34,25 @@ construction: the last sample before each later seed is marked lost,
 so every seed boundary appears in `lost_spans` (and thus the cert and
 aim spans) whatever the seam step -- a mid-lock re-seed to another
 subject, or a drift correction, never joins as continuous lock.
-How the aim bridges
-a lost span (interpolation versus hold-last) is the consumer's
-policy; this module only emits honest flags. `track_to_aim_anchors`
-drops lost samples, so its consumer currently interpolates between
-the bracketing accepted anchors -- including across long spans.
+
+Bridging (opt-in, offline): `bridge_lost_spans` replaces a lost span
+bounded by accepted samples on both sides with sphere-slerp samples
+between the bracketing WORLD directions, marked `bridged=True` and
+`lost=False` with a reduced confidence ceiling. It runs only when a
+caller passes a duration cap (`bridge_max_gap_s` on the join/reseed
+path; a single-seed run has no bounded span -- its lost run is
+terminal -- so it never bridges). Bridging asserts the bracketing
+samples are the same subject: enable it only for same-subject
+re-seeds (e.g. re-acquisition after a stitch-seam traverse), never
+for an identity switch. Bridged samples are usable aim anchors
+(`track_to_aim_anchors` includes them) but are never presented as
+measured lock: `bridged_spans` and `TrackStats.n_bridged` report them
+separately, and the cert carries `subject_track_bridged_spans_s`.
+Unbounded spans and spans wider than the cap stay lost. How the aim
+treats a remaining lost span (interpolation versus hold-last) is the
+consumer's policy; `track_to_aim_anchors` drops lost samples, so its
+consumer currently interpolates between the bracketing accepted
+anchors -- including across long spans.
 
 Sources stream sequentially: providers decode forward only (requests
 must be non-decreasing in t), so per-sample cost includes the stride
@@ -62,7 +76,17 @@ from steadycut.framing.subject_coords import (
     body_dir_to_world_dir, dir_to_yaw_pitch, rectilinear_pixel_ray,
     sample_attitude, world_to_body_dir, yaw_pitch_to_dir)
 
-TRACK_FORMAT_KEYS = ("t", "yaw", "pitch", "conf", "lost")
+TRACK_FORMAT_KEYS = ("t", "yaw", "pitch", "conf", "lost", "bridged")
+# Legacy v1 rows (before bridged samples existed) carry no "bridged"
+# key and load with bridged=False; the strict loader accepts exactly
+# one of these two key sets per row.
+LEGACY_TRACK_FORMAT_KEYS = ("t", "yaw", "pitch", "conf", "lost")
+# Confidence ceiling for bridged samples: a fixed reduced value, not
+# a tracker score (no measurement exists at a bridged sample). It
+# only has to sit below accepted confidences so a consumer keying on
+# conf alone still ranks measured lock above interpolation.
+BRIDGED_CONF = 0.5
+DEFAULT_BRIDGE_MAX_GAP_S = 5.0
 DEFAULT_CROP_HW = (256, 256)
 DEFAULT_CROP_FOV_DEG = 60.0
 # Makernotes per-lens half-FOVs for the X4 (insta360_x4.py module note:
@@ -118,17 +142,30 @@ class TrackSample:
     update itself succeeded -- which stays high (0.93-0.99) for a
     sample lost on appearance collapse -- else 0. Consumers must
     key on `lost`, never aim at a lost sample's angles or conf.
+
+    A bridged sample (`bridged=True`, always `lost=False`) is not a
+    measurement: its direction is the sphere slerp between the
+    bracketing accepted samples (see `bridge_lost_spans`) and its
+    conf is the fixed `BRIDGED_CONF` ceiling. Consumers that report
+    lock quality must surface bridged spans separately
+    (`bridged_spans`), never as measured lock.
     """
     t: float
     yaw_deg: float
     pitch_deg: float
     conf: float
     lost: bool
+    bridged: bool = False
+
+    def __post_init__(self):
+        if self.bridged and self.lost:
+            raise ValueError(
+                f"bridged sample cannot also be lost: {self!r}")
 
     def to_dict(self):
         return {"t": float(self.t), "yaw": float(self.yaw_deg),
                 "pitch": float(self.pitch_deg), "conf": float(self.conf),
-                "lost": bool(self.lost)}
+                "lost": bool(self.lost), "bridged": bool(self.bridged)}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -156,6 +193,8 @@ class TrackStats:
     prefix_s: float = 0.0        # media seconds decoded before the seed
     seed_prefix_ms: float = 0.0  # wall ms of that prefix decode + render
     sample_ms: tuple = ()        # per-sample wall ms (pooled by re-seed runs)
+    n_bridged: int = 0           # slerp-bridged samples (not measured lock)
+    bridged_spans: tuple = ()    # ((first_t, last_t), ...) bridged runs
 
     @property
     def wall_ratio(self):
@@ -174,7 +213,10 @@ class TrackResult:
 
 
 def write_track(path, samples) -> Path:
-    """Write track format v1: a JSON list of {t, yaw, pitch, conf, lost}."""
+    """Write track format v1: a JSON list of {t, yaw, pitch, conf, lost,
+    bridged}. `bridged` is written on every row so the flag survives a
+    round-trip: dropping it on write would silently upgrade bridged
+    spans to measured lock on reload."""
     path = Path(path)
     path.write_text(json.dumps([s.to_dict() for s in samples], indent=1))
     return path
@@ -183,23 +225,31 @@ def write_track(path, samples) -> Path:
 def load_track(path) -> list:
     """Load and strictly validate track format v1.
 
-    Exactly the v1 keys, finite numbers, conf in [0, 1], lost a real
-    bool, times strictly increasing: a malformed or stale-format file
-    refuses here instead of aiming the render at garbage.
+    Exactly the v1 keys (`TRACK_FORMAT_KEYS`, or the legacy 5-key set
+    without `bridged`, read as bridged=False), finite numbers, conf
+    in [0, 1], lost/bridged real bools, no bridged+lost row, times
+    strictly increasing: a malformed or stale-format file refuses
+    here instead of aiming the render at garbage.
     """
     data = json.loads(Path(path).read_text())
     if not isinstance(data, list):
         raise ValueError(f"subject track {path}: top level must be a list")
     out, prev_t = [], None
     for i, row in enumerate(data):
-        if not isinstance(row, dict) or set(row) != set(TRACK_FORMAT_KEYS):
+        if not isinstance(row, dict) or set(row) not in (set(TRACK_FORMAT_KEYS),
+                                                         set(LEGACY_TRACK_FORMAT_KEYS)):
             raise ValueError(
                 f"subject track {path} sample {i}: keys must be exactly "
-                f"{sorted(TRACK_FORMAT_KEYS)}, got {sorted(row) if isinstance(row, dict) else type(row).__name__}")
+                f"{sorted(TRACK_FORMAT_KEYS)} (or legacy {sorted(LEGACY_TRACK_FORMAT_KEYS)}), got {sorted(row) if isinstance(row, dict) else type(row).__name__}")
         t, yaw, pitch, conf, lost = (row["t"], row["yaw"], row["pitch"],
                                      row["conf"], row["lost"])
+        bridged = row.get("bridged", False)
         if type(lost) is not bool:
             raise ValueError(f"subject track sample {i}: lost must be bool, got {lost!r}")
+        if type(bridged) is not bool:
+            raise ValueError(f"subject track sample {i}: bridged must be bool, got {bridged!r}")
+        if bridged and lost:
+            raise ValueError(f"subject track sample {i}: bridged and lost both set")
         vals = (t, yaw, pitch, conf)
         if any(isinstance(v, bool) or not isinstance(v, (int, float))
                or not math.isfinite(float(v)) for v in vals):
@@ -211,7 +261,7 @@ def load_track(path) -> list:
         prev_t = float(t)
         out.append(TrackSample(t=float(t), yaw_deg=float(yaw),
                                pitch_deg=float(pitch), conf=float(conf),
-                               lost=bool(lost)))
+                               lost=bool(lost), bridged=bool(bridged)))
     return out
 
 
@@ -219,11 +269,13 @@ def track_to_aim_anchors(samples, start=0.0):
     """V1 samples -> absolute-aim anchors [(t, yaw_deg, pitch_deg)].
 
     Lost samples carry no anchor (their angles are hold-last
-    placeholders); accepted yaw is unwrapped along the accepted series
-    so a seam-crossing track interpolates the short way in the aim.
-    Anchor times are clip-relative (v1 media time minus `start`, the
-    clip start on the media clock), matching the absolute-aim track
-    contract `_apply_world_aim_anchors` consumes.
+    placeholders); accepted and bridged samples do (bridged
+    directions are sphere-slerp interpolations, see
+    `bridge_lost_spans`). Accepted yaw is unwrapped along the
+    accepted series so a seam-crossing track interpolates the short
+    way in the aim. Anchor times are clip-relative (v1 media time
+    minus `start`, the clip start on the media clock), matching the
+    absolute-aim track contract `_apply_world_aim_anchors` consumes.
     """
     acc = [s for s in samples if not s.lost]
     if not acc:
@@ -248,6 +300,124 @@ def lost_spans(samples):
     if start is not None:
         spans.append((start, last))
     return spans
+
+
+def _runs(samples, flag):
+    spans, start, last = [], None, None
+    for s in samples:
+        if flag(s):
+            if start is None:
+                start = s.t
+            last = s.t
+        elif start is not None:
+            spans.append((start, last))
+            start = None
+    if start is not None:
+        spans.append((start, last))
+    return spans
+
+
+def bridged_spans(samples):
+    """[(first_bridged_t, last_bridged_t), ...] runs of bridged samples."""
+    return _runs(samples, lambda s: s.bridged)
+
+
+def _slerp_dir(a, b, frac):
+    """Great-circle interpolation between unit directions `a` and `b`.
+
+    Vector slerp, not yaw/pitch lerp: near a pole a yaw lerp swings
+    wildly while the direction barely moves, and across the +-180
+    seam a raw yaw lerp goes the long way. Identical endpoints return
+    `a`; antipodal endpoints (sin(theta) ~ 0 with theta near pi) take
+    a deterministic great circle through the axis least aligned with
+    `a`, since the short way is not unique there.
+    """
+    a = np.asarray(a, float)
+    b = np.asarray(b, float)
+    a = a / max(float(np.linalg.norm(a)), 1e-300)
+    b = b / max(float(np.linalg.norm(b)), 1e-300)
+    f = float(frac)
+    dot = float(np.clip(a @ b, -1.0, 1.0))
+    theta = math.acos(dot)
+    sin_theta = math.sin(theta)
+    if sin_theta < 1e-9:
+        if dot > 0:
+            return a
+        axis = np.eye(3)[int(np.argmin(np.abs(a)))]
+        mid = np.cross(a, axis)
+        mid = mid / max(float(np.linalg.norm(mid)), 1e-300)
+        orth = np.cross(mid, a)
+        d = math.cos(f * math.pi) * a + math.sin(f * math.pi) * orth
+        return d / max(float(np.linalg.norm(d)), 1e-300)
+    d = (math.sin((1.0 - f) * theta) / sin_theta) * a \
+        + (math.sin(f * theta) / sin_theta) * b
+    return d / max(float(np.linalg.norm(d)), 1e-300)
+
+
+def bridge_lost_spans(samples, max_gap_s=DEFAULT_BRIDGE_MAX_GAP_S):
+    """Offline-bridge bounded lost spans by WORLD-direction slerp.
+
+    A lost run bracketed by non-lost samples on both sides (accepted
+    or already bridged) whose bracket interval (right.t - left.t)
+    is at most `max_gap_s` is replaced sample-for-sample: each lost
+    sample takes the sphere slerp between the bracketing WORLD
+    directions at its time fraction, marked `bridged=True`,
+    `lost=False`, conf=`BRIDGED_CONF`. Leading/trailing lost runs
+    (unbounded: no measurement on one side) and runs wider than the
+    cap stay lost, unchanged. The input list is not mutated.
+
+    This is an offline render-time policy, not a tracker behaviour:
+    tracking is forward-only and stays lost once lost; bridging only
+    asserts that the two bracketing measurements bound the same
+    subject's path closely enough in time for a great-circle chord
+    to be a better aim than a segment break. It cannot create that
+    evidence: a wide bracket (an X4 ski seam traverse, file006, measured at
+    24.6 s between the 480 seed's last accepted sample and a 540
+    re-seed, endpoints 102 deg apart) stays lost under any cap that
+    means "straight-line in time" is defensible, and on that footage even
+    2-5 s straight-slerp brackets against the 30 Hz reference carry
+    median residuals of 5-13 deg because the WORLD path curves at
+    tens of deg/s -- the cap is a caller policy knob (`max_gap_s`),
+    defaulting to `DEFAULT_BRIDGE_MAX_GAP_S` (5 s), and bridged
+    spans are always reported separately (`bridged_spans`) so the
+    approximation is never passed off as measured lock.
+    """
+    if not (math.isfinite(float(max_gap_s)) and float(max_gap_s) > 0):
+        raise ValueError(f"max_gap_s must be positive and finite, got {max_gap_s!r}")
+    max_gap_s = float(max_gap_s)
+    samples = list(samples)
+    if any(b.t <= a.t for a, b in zip(samples, samples[1:])):
+        raise ValueError("samples must be strictly increasing in t")
+    out = list(samples)
+    i = 0
+    n = len(samples)
+    while i < n:
+        if not samples[i].lost:
+            i += 1
+            continue
+        j = i
+        while j < n and samples[j].lost:
+            j += 1
+        # Lost run is samples[i:j]; bracketed iff i > 0 and j < n.
+        if i > 0 and j < n:
+            left, right = samples[i - 1], samples[j]
+            if not left.lost and not right.lost \
+                    and right.t - left.t <= max_gap_s + 1e-9:
+                a = yaw_pitch_to_dir(left.yaw_deg, left.pitch_deg)
+                b = yaw_pitch_to_dir(right.yaw_deg, right.pitch_deg)
+                ref_yaw = float(left.yaw_deg)
+                for k in range(i, j):
+                    s = samples[k]
+                    frac = (s.t - left.t) / (right.t - left.t)
+                    wy, wp = dir_to_yaw_pitch(_slerp_dir(a, b, frac))
+                    wy = _unwrap_near(float(wy), ref_yaw)
+                    ref_yaw = float(wy)
+                    out[k] = TrackSample(t=s.t, yaw_deg=float(wy),
+                                         pitch_deg=float(wp),
+                                         conf=BRIDGED_CONF, lost=False,
+                                         bridged=True)
+        i = j
+    return out
 
 
 def seed_box_in_crop(size_deg, crop_hw, crop_fov_deg):
@@ -904,7 +1074,7 @@ def track_subject(provider, seed, t_stamps, q_w, sample_times, *,
     return TrackResult(samples=samples, stats=stats)
 
 
-def join_track_segments(segments, sample_times=None):
+def join_track_segments(segments, sample_times=None, *, bridge_max_gap_s=None):
     """Join per-seed v1 segments into one v1 track, gaps explicit.
 
     Segments must be in time order, each strictly increasing, and
@@ -929,6 +1099,14 @@ def join_track_segments(segments, sample_times=None):
     is reported as lost samples a consumer can see in `lost_spans`,
     never smoothed over as continuous lock. Grid times outside the
     joined span are the caller's to account for, not invented here.
+
+    `bridge_max_gap_s` (default None = no bridging) opts into
+    `bridge_lost_spans` on the joined track: lost spans bracketed by
+    accepted samples within the cap become bridged samples
+    (slerp, `bridged=True`, reduced conf, reported by
+    `bridged_spans`). Bridging asserts both sides are the same
+    subject, so enable it only for same-subject re-seeds; the
+    default preserves the identity-break marking above exactly.
     """
     segs = [[*seg] for seg in segments]
     if not segs or any(not seg for seg in segs):
@@ -950,12 +1128,16 @@ def join_track_segments(segments, sample_times=None):
             seg[-1] = dataclasses.replace(seg[-1], conf=0.0, lost=True)
     joined = [s for seg in segs for s in seg]
     if sample_times is None:
-        return joined
+        result = joined
+        return bridge_lost_spans(result, bridge_max_gap_s) \
+            if bridge_max_gap_s is not None else result
     grid = [float(t) for t in sample_times]
     if any(b <= a for a, b in zip(grid, grid[1:])):
         raise ValueError("sample_times must be strictly increasing")
     if not grid:
-        return joined
+        result = joined
+        return bridge_lost_spans(result, bridge_max_gap_s) \
+            if bridge_max_gap_s is not None else result
     first_t, last_t = joined[0].t, joined[-1].t
     out = []
     hold = None
@@ -976,11 +1158,13 @@ def join_track_segments(segments, sample_times=None):
                                    pitch_deg=hold.pitch_deg, conf=0.0,
                                    lost=True))
     out.extend(joined[j:])
-    return out
+    return bridge_lost_spans(out, bridge_max_gap_s) \
+        if bridge_max_gap_s is not None else out
 
 
 def track_subject_with_reseeds(provider, seeds, t_stamps, q_w,
-                               sample_times, **track_kwargs):
+                               sample_times, *, bridge_max_gap_s=None,
+                               **track_kwargs):
     """Track from the first seed, manually re-seeding at each later seed.
 
     `seeds` is a non-empty, time-increasing sequence of `TrackSeed`:
@@ -1001,6 +1185,13 @@ def track_subject_with_reseeds(provider, seeds, t_stamps, q_w,
     unflagged locked-to-locked step. Without a later seed nothing
     re-acquires: a lost run stays lost to the end of the grid (the
     single-seed `track_subject` path is unchanged).
+
+    `bridge_max_gap_s` (seconds; default None = no bridging) opts
+    into `bridge_lost_spans` on the joined track -- see
+    `join_track_segments`. Bridging asserts every later seed is the
+    same subject (e.g. a seam re-acquisition); bridged spans are
+    counted in `stats.n_bridged`/`stats.bridged_spans`, never in
+    `n_lost`.
 
     `provider` requests stay non-decreasing in t across segments
     (each segment seeds at its seed time and tracks forward), as
@@ -1035,7 +1226,8 @@ def track_subject_with_reseeds(provider, seeds, t_stamps, q_w,
         results.append(track_subject(
             provider, seed, t_stamps, q_w, seg_times, **track_kwargs))
     joined = join_track_segments([r.samples for r in results],
-                                 sample_times=times)
+                                 sample_times=times,
+                                 bridge_max_gap_s=bridge_max_gap_s)
     pooled = tuple(ms for r in results for ms in r.stats.sample_ms)
     stats = TrackStats(
         n_samples=len(joined),
@@ -1047,5 +1239,7 @@ def track_subject_with_reseeds(provider, seeds, t_stamps, q_w,
         span_s=float(joined[-1].t - joined[0].t) if len(joined) > 1 else 0.0,
         prefix_s=float(results[0].stats.prefix_s),
         seed_prefix_ms=float(sum(r.stats.seed_prefix_ms for r in results)),
-        sample_ms=pooled)
+        sample_ms=pooled,
+        n_bridged=sum(1 for s in joined if s.bridged),
+        bridged_spans=tuple(bridged_spans(joined)))
     return TrackResult(samples=joined, stats=stats)

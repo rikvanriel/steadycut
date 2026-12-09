@@ -370,10 +370,12 @@ def apply_subject_track(pts, track_path, imu, axis_map, offset_ms,
 
     Accepted samples become WORLD aim anchors via
     `subject_tracker.track_to_aim_anchors` (lost samples carry no
-    anchor, so across a lost span the aim interpolates between the
-    bracketing accepted anchors -- including long spans; hold-last
-    gap policy is not implemented here). Composition, gravity
-    levelling and coverage are exactly `_apply_world_aim_anchors`.
+    anchor, so across a remaining lost span the aim interpolates
+    between the bracketing accepted anchors -- including long spans;
+    bridged samples anchor at their slerp directions, so a bridged
+    span interpolates on the sphere instead). Hold-last gap policy
+    is not implemented here. Composition, gravity levelling and
+    coverage are exactly `_apply_world_aim_anchors`.
     Returns (new_pts, n_anchors, coverage, covered_indices,
     lost_spans) with `coverage` and `lost_spans` on the pts clock
     (clip-relative); an all-lost or empty track passes the points
@@ -1052,14 +1054,23 @@ def main(argv=None) -> int:
             cert["subject_track_anchors"] = n_anchors
             cert["subject_track_lost_spans_s"] = [
                 [s0, s1] for s0, s1 in subj_lost_spans]
+            from steadycut.framing.subject_tracker import (
+                bridged_spans as _bridged_spans, load_track as _load_track)
+            _subj_bridged = [
+                [b0 - spec.start, b1 - spec.start]
+                for b0, b1 in _bridged_spans(_load_track(a.subject_track))]
+            cert["subject_track_bridged_spans_s"] = _subj_bridged
             cert["subject_track_gap_policy"] = (
+                "slerp_bridge_within_cap_else_interpolate_between_bracketing_accepted_anchors"
+                if _subj_bridged else
                 "interpolate_between_bracketing_accepted_anchors")
             if aim_coverage is not None:
                 cert["absolute_aim_coverage_s"] = [aim_coverage[0],
                                                    aim_coverage[1]]
                 cert["absolute_aim_gravity_levelled_in_coverage"] = True
             print(f"CLI| subject track {n_anchors} anchors "
-                  f"({len(subj_lost_spans)} lost spans, world aim)")
+                  f"({len(subj_lost_spans)} lost spans, "
+                  f"{len(_subj_bridged)} bridged spans, world aim)")
         elif a.absolute_aim_track:
             am = (spec.profile.axis_map
                   if spec.profile is not None else None)
