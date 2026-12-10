@@ -54,15 +54,34 @@ provider's stitch meridian does not end the track: the sample is
 provisionally emitted at the predicted WORLD direction
 (`predicted_world`, reduced `COAST_CONF`, `coasted=True`), the Nano
 template is frozen (no carried update; each coast step re-detects by
-one-shot re-init from the frozen last-accepted crop/box), and the
-track re-acquires -- tracker re-initialised at the detected box --
-once the re-detection passes the lost gates against the frozen
-reference for `COAST_CONFIRM_STEPS` consecutive coast steps. A coast
+one-shot re-init from the frozen trusted crop/box), and the track
+re-acquires -- tracker re-initialised at the detected box -- once
+the re-detection passes the lost gates against the frozen reference
+for `COAST_CONFIRM_STEPS` consecutive coast steps. The frozen
+reference is a trusted anchor patch, not simply the last accepted
+patch: the anchor starts at the seed and advances to an accepted
+patch only while that patch still agrees with it (`COAST_TRUST_MIN`
+NCC), coast entry requires the last accepted patch to agree with
+the anchor at the same bound, and the anchor must have been
+re-verified within `COAST_TRUST_MAX_AGE_S` of the failure. A track
+that has already drifted off-subject (onto the seam or a
+look-alike child, say) before the failure therefore stays lost
+instead of coasting on -- and relocking against -- the drifted
+patch: measured on the X4 ski (file006) seam traverse, anchor agreement
+breaks at 512.55 s, the anchor last advances at 512.45 s, and at the
+failure sample (515.55 s) it is 3.10 s old with last-patch
+agreement 0.577, against healthy anchor gaps of at most 0.30 s on
+the same segment -- so that track loses lock at the seam exactly
+as it did before coasting existed. A coast
 episode is provisional until that relock: on cap expiry (or run end)
 its samples convert to lost, exactly like a span bridging refuses.
 Coast entry needs a provider that names its frame (`body_to_crop`);
 a provider without one (equirectangular: no torn meridian) never
-coasts, so an occlusion there stays lost.
+coasts, so an occlusion there stays lost. Only entry is gated on
+the meridian: continuation is bounded by the cap and every relock
+step must still pass the lost gates against the frozen anchor, so
+an episode that continues after the crop leaves the meridian can
+only extend provisional samples, never manufacture a lock.
 Unbounded spans and spans wider than the cap stay lost. There is no
 derived default cap: `bridge_lost_spans` requires the caller to pass
 one, and no duration measured on X4 ski footage (file006) supports a 1-2 deg claim
@@ -116,8 +135,42 @@ BRIDGED_CONF = 0.5
 # bracketing measurement, so it ranks below slerp between brackets).
 COAST_CONF = 0.25
 # Consecutive passing one-shot re-detections (against the frozen
-# last-accepted reference) required to relock out of a coast episode.
+# trusted anchor) required to relock out of a coast episode.
 COAST_CONFIRM_STEPS = 3
+# Minimum NCC for an accepted patch to advance (or validate) the
+# trusted coast anchor. Measured on the X4 ski (file006) seam segment
+# (480-512.35 s, 324 accepted samples, all on the subject): healthy
+# patches agree with the rolling anchor at >= 0.548 (median 0.93)
+# and the anchor advances at least every 0.30 s. The intermittent
+# off-subject excursions after 512.45 s break the chain (anchor
+# agreement stays below 0.6 from 512.55 s): crops centred on each
+# accepted sample's own direction show seam/sky at 512.55-513.25 s,
+# back on an orange-helmet child at 513.35-513.65 s, seam edge at
+# 513.75-514.85 s, and on an orange-helmet child again at
+# 514.95-515.45 s, so identity among the look-alike children in
+# frame cannot be verified past 512.45 s. The anchor last advances
+# at 512.45 s, and at the failure sample (515.55 s) the anchor is
+# 3.10 s old while the last accepted patch correlates only 0.577
+# with it. 0.6 sits just above that
+# failure value and below the healthy median; the age bound below
+# carries the wide margin (0.30 s healthy vs 3.10 s refused). The
+# healthy minimum 0.548 (< 0.6) fails to advance the anchor on only
+# 2/324 samples; the age bound absorbs that (max healthy gap
+# 0.30 s). The two entry conditions are belt-and-braces: on this
+# footage each alone refuses entry (the NCC margin is only 0.023,
+# so age carries it), and only the conjunction is pinned by tests.
+# Both failure modes on healthy-but-changed appearance are
+# conservative (anchor stays stale and a coast entry is refused,
+# so the track goes lost rather than coasting on an unverified
+# patch).
+COAST_TRUST_MIN = 0.6
+# Maximum age of the trusted anchor at coast entry: the anchor must
+# have been re-verified against an accepted patch within this long
+# before the failure. Healthy anchor gaps on the measured segment
+# are at most 0.30 s at a 10 Hz stride; the refused X4 ski (file006) failure
+# arrives 3.10 s after the last anchor advance. 1.0 s sits between
+# the populations with roughly 3x margin on each side.
+COAST_TRUST_MAX_AGE_S = 1.0
 DEFAULT_CROP_HW = (256, 256)
 DEFAULT_CROP_FOV_DEG = 60.0
 # Makernotes per-lens half-FOVs for the X4 (insta360_x4.py module note:
@@ -1000,15 +1053,16 @@ def track_subject(provider, seed, t_stamps, q_w, sample_times, *,
     provider's stitch meridian (crop centre within the crop's
     half-diagonal angle of the provider-frame z=0 rim plane; requires
     `provider.body_to_crop`) opens a coast episode instead of ending
-    the track. Samples are emitted at `predicted_world(t)` --
+    the track, provided the frozen reference is trusted (below).
+    Samples are emitted at `predicted_world(t)` --
     accepted frozen at episode entry, so hold or the rate-gated
     velocity term above, saturating at its +-5 deg clamp -- marked
     `coasted=True` at `COAST_CONF`. The Nano template is frozen: no
     carried update runs during the episode; each coast step
     re-detects by one-shot re-init of the tracker from the frozen
-    last-accepted crop/box and a single update on the predicted crop,
+    trusted crop/box and a single update on the predicted crop,
     gated exactly like a tracked sample but against the frozen
-    last-accepted patch signature. `COAST_CONFIRM_STEPS` consecutive
+    trusted patch signature. `COAST_CONFIRM_STEPS` consecutive
     passing re-detections relock: the tracker is re-initialised at
     the detected box (reacquire with the post-crossing appearance)
     and normal tracking resumes; the episode's provisional samples
@@ -1016,11 +1070,27 @@ def track_subject(provider, seed, t_stamps, q_w, sample_times, *,
     converts to lost (hold-last angles, conf 0) and the track is
     terminally lost, as is a run that ends mid-episode. A later
     straddling failure after a relock opens a fresh episode against
-    the then-last accepted patch. An occluder that merely looks like
+    the then-current trusted anchor. An occluder that merely looks like
     the subject cannot relock on the frozen signature alone -- it
     must also pass the score/step/rival gates -- and providers that
     do not name their frame never coast, so the occlusion paths
     measured above stay lost there by construction.
+
+    The frozen reference is a trusted anchor, maintained only when
+    coasting is enabled: it starts at the seed patch and advances to
+    an accepted patch only while that patch correlates with the
+    current anchor at `COAST_TRUST_MIN` or better. Coast entry
+    additionally requires the last accepted patch to correlate with
+    the anchor at the same bound and the anchor to have been
+    re-verified within `COAST_TRUST_MAX_AGE_S` of the failure, and
+    the episode freezes the anchor's crop/box/signature -- so a
+    last accepted patch that has already drifted off the subject
+    (onto the seam or a look-alike child, say) refuses entry and
+    the track goes lost at the failure sample, instead of relocking
+    against the drifted patch and reporting measured lock on the
+    wrong target. Only entry is meridian-gated; continuation off
+    the meridian is bounded by the cap and the frozen-signature
+    relock gates (see the module docstring).
     """
     times = [float(t) for t in sample_times]
     if not times or any(b <= a for a, b in zip(times, times[1:])):
@@ -1059,6 +1129,12 @@ def track_subject(provider, seed, t_stamps, q_w, sample_times, *,
     if last_sig is None:
         raise ValueError(f"seed box {box} unrecoverable in seed crop")
     template = _seed_template(seed_crop, box)
+    # Trusted coast anchor: starts at the seed patch and advances
+    # only to accepted patches that still agree with it (see the
+    # coasting docstring). Maintained only when coasting is enabled,
+    # so the disabled path is unchanged.
+    trust_sig, trust_crop, trust_box = last_sig, seed_crop, box
+    trust_t = float(seed.t)
 
     accepted = [(seed.t, float(seed.world_yaw_deg), float(seed.world_pitch_deg))]
     accepted_times = [float(seed.t)]
@@ -1190,7 +1266,7 @@ def track_subject(provider, seed, t_stamps, q_w, sample_times, *,
                 sample_ms.append((time.perf_counter() - t_start) * 1000.0)
                 continue
             # Frozen-template re-detection: re-init from the frozen
-            # last-accepted crop/box and one update; no template or
+            # trusted crop/box and one update; no template or
             # search state is carried between coast steps.
             tracker.init(coast["crop"], coast["box"])
             ok, tbox = tracker.update(crop)
@@ -1210,6 +1286,10 @@ def track_subject(provider, seed, t_stamps, q_w, sample_times, *,
                     tracker.init(crop, tbox)
                     last_sig = sig
                     last_crop, last_box = crop, tbox
+                    if (coast_max_s is not None
+                            and _ncc(sig, trust_sig) >= COAST_TRUST_MIN):
+                        trust_sig, trust_crop, trust_box = sig, crop, tbox
+                        trust_t = float(t)
                     accepted.append((t, wy, wp))
                     accepted_times.append(float(t))
                     samples.append(TrackSample(
@@ -1242,11 +1322,17 @@ def track_subject(provider, seed, t_stamps, q_w, sample_times, *,
         if not reason_lost and _rival_lost(crop, tbox):
             reason_lost = True
         if reason_lost:
-            if coast_max_s is not None and _straddles_meridian(
-                    crop_dir_body):
+            if (coast_max_s is not None and _straddles_meridian(
+                    crop_dir_body)
+                    and float(t) - trust_t <= COAST_TRUST_MAX_AGE_S
+                    and _ncc(last_sig, trust_sig) >= COAST_TRUST_MIN):
+                # Freeze the trusted anchor, not the last accepted
+                # patch: entry already verified the two agree, and
+                # the anchor cannot have drifted past its last
+                # agreeing update.
                 coast = {"start_t": float(t), "indices": [len(samples)],
-                         "sig": last_sig, "crop": last_crop,
-                         "box": last_box, "streak": 0}
+                         "sig": trust_sig, "crop": trust_crop,
+                         "box": trust_box, "streak": 0}
                 samples.append(TrackSample(t=t, yaw_deg=pred_yaw_w,
                                            pitch_deg=pred_pitch_w,
                                            conf=COAST_CONF, lost=False,
@@ -1261,6 +1347,10 @@ def track_subject(provider, seed, t_stamps, q_w, sample_times, *,
             accepted_times.append(float(t))
             last_sig = sig
             last_crop, last_box = crop, tbox
+            if (coast_max_s is not None
+                    and _ncc(sig, trust_sig) >= COAST_TRUST_MIN):
+                trust_sig, trust_crop, trust_box = sig, crop, tbox
+                trust_t = float(t)
             samples.append(TrackSample(t=t, yaw_deg=wy,
                                        pitch_deg=wp, conf=conf,
                                        lost=False))
