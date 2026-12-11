@@ -46,6 +46,30 @@ def cache_dir() -> Path:
     return d
 
 
+def _bounded_name(name: str, limit: int = 255) -> str:
+    """Cache filename bounded to NAME_MAX (255 bytes).
+
+    A name that fits keeps its exact spelling, so existing cache hits
+    are unchanged. A longer name keeps a readable prefix plus a
+    truncated SHA-1 of the full name (extension preserved): the hash
+    covers the whole key content, so keys differing only past the
+    truncation point still get different files. Callers whose file
+    has a longer-extension sibling (the rim carrier's .json sidecar)
+    pass a smaller limit to reserve room for it.
+    """
+    import hashlib
+    raw = name.encode()
+    if len(raw) <= limit:
+        return name
+    stem, dot, ext = name.rpartition(".")
+    suffix = f".{ext}" if dot and stem else ""
+    base = stem if suffix else name
+    marker = "_h" + hashlib.sha1(raw).hexdigest()[:16]
+    budget = limit - len(suffix.encode()) - len(marker)
+    head = base.encode()[:budget].decode("utf-8", "ignore")
+    return f"{head}{marker}{suffix}"
+
+
 @dataclass(frozen=True)
 class StitchSpec:
     """How the sphere is assembled. method="blend" is production."""
@@ -107,7 +131,8 @@ def mask_path(lens_fov_a: float, ramp_deg: float,
              for _, v in sorted(polylines.items())]).tobytes()).hexdigest()[:12]
         tag = f"_r{key}"
     dst = (cache_dir() /
-           f"mask_{MASK_VERSION}_F{lens_fov_a:g}-{fb:g}_R{ramp_deg:g}_{w}x{h}{tag}.png")
+           _bounded_name(f"mask_{MASK_VERSION}_F{lens_fov_a:g}-{fb:g}"
+                         f"_R{ramp_deg:g}_{w}x{h}{tag}.png"))
     if dst.exists():
         return dst
     if polylines is None:
@@ -133,7 +158,7 @@ def deflare_frame(lens_fov: float, poly: tuple, scale=1.0,
     """
     import numpy as np
     key = _deflare_key(poly, scale)
-    dst = cache_dir() / f"deflare_{key}_{size}.png"
+    dst = cache_dir() / _bounded_name(f"deflare_{key}_{size}.png")
     if dst.exists():
         return dst
     excess = _deflare_excess(poly, scale, size, center)
@@ -296,7 +321,10 @@ def deflare_rim_frame(lens_fov: float, poly: tuple, scale, rim_corr,
     import numpy as np
     key = _deflare_key(poly, scale)
     rhash = _rim_hash(rim_corr, rim_centers)
-    dst = cache_dir() / f"deflare_{key}_rim{rhash}_{size}.png"
+    # Bound to 254, not 255: the .json sidecar below is one byte
+    # longer than the .png and must fit the same component limit.
+    dst = cache_dir() / _bounded_name(
+        f"deflare_{key}_rim{rhash}_{size}.png", limit=254)
     sidecar = dst.with_suffix(".json")
     if dst.exists():
         try:
@@ -769,9 +797,10 @@ def sphere_still(source: str, spec: StitchSpec, t: float = 5.0,
                     print(f"CLI| nearfield seam {s['seam']} rect {s['rect']}"
                           f" dx {s['dx']} votes {s['votes']}: {s['action']}")
         dst = (cache_dir() /
-               f"still_{Path(source).stem}_t{t:g}_"
-               f"F{spec.lens_fov_a:g}-{spec.lens_fov_b:g}_R{spec.ramp_deg:g}"
-               f"_S{getattr(spec, 'seam', 'meridian')}.png")
+               _bounded_name(f"still_{Path(source).stem}_t{t:g}_"
+                             f"F{spec.lens_fov_a:g}-{spec.lens_fov_b:g}"
+                             f"_R{spec.ramp_deg:g}"
+                             f"_S{getattr(spec, 'seam', 'meridian')}.png"))
         cv2.imwrite(str(dst), img)
         return dst
 
@@ -908,7 +937,8 @@ def tone_fields(source: str, spec, gain: tuple, t: float,
             for nm, part in (("pos", np.clip(corr, 0, 255)),
                              ("neg", np.clip(-corr, 0, 255))):
                 p = (cache_dir() /
-                     f"tone_{Path(source).stem}_t{t:g}_{tag}_{nm}.png")
+                     _bounded_name(f"tone_{Path(source).stem}_t{t:g}"
+                                   f"_{tag}_{nm}.png"))
                 cv2.imwrite(str(p), part.astype(np.uint8))
                 outs.append(p)
     try:
@@ -1066,8 +1096,8 @@ def leveling_frames(spec: StitchSpec, steps: dict, size=2880, w=2048,
         for s in steps)
     key = (f"{spec.lens_fov_b:g}_oframe2_{len(steps)}seam_{seam_sig}_"
            + "_".join(f"{v:+.1f}" for s in steps.values() for v in s))
-    pp = cache_dir() / f"level_pos_{key}_{size}.png"
-    np_ = cache_dir() / f"level_neg_{key}_{size}.png"
+    pp = cache_dir() / _bounded_name(f"level_pos_{key}_{size}.png")
+    np_ = cache_dir() / _bounded_name(f"level_neg_{key}_{size}.png")
     cv2.imwrite(str(pp), pos)
     cv2.imwrite(str(np_), neg)
     cert.update({"applied": True, "worst_dn": round(float(worst), 2)})
@@ -1107,8 +1137,8 @@ def sphere_delta_to_lens(spec: StitchSpec, delta, size=2880) -> tuple:
     # concurrent runs / other cache readers against a pre-fix swapped
     # frame under a stale name, not a sequential rerun (overwritten anyway).
     key = f"{spec.lens_fov_b:g}_delta_oframe2_{dw}x{dh}_{size}"
-    pp = cache_dir() / f"flow_pos_{key}.png"
-    nn = cache_dir() / f"flow_neg_{key}.png"
+    pp = cache_dir() / _bounded_name(f"flow_pos_{key}.png")
+    nn = cache_dir() / _bounded_name(f"flow_neg_{key}.png")
     cv2.imwrite(str(pp), pos)
     cv2.imwrite(str(nn), neg)
     return pp, nn
@@ -1121,7 +1151,7 @@ def save_polylines(polylines: dict) -> Path:
     key = hashlib.sha1(np.concatenate(
         [np.asarray(v, dtype=np.float32).ravel()
          for _, v in sorted(polylines.items())]).tobytes()).hexdigest()[:12]
-    dst = cache_dir() / f"seam_{key}.npz"
+    dst = cache_dir() / _bounded_name(f"seam_{key}.npz")
     if not dst.exists():
         np.savez(dst, **{str(k): np.asarray(v, dtype=np.float32)
                          for k, v in polylines.items()})
