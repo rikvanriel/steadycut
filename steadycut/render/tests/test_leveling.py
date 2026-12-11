@@ -108,9 +108,132 @@ def test_sphere_delta_to_lens_lands_on_the_sliver():
     from steadycut.render.stitch import sphere_delta_to_lens
     spec = StitchSpec(method="blend")
     delta = np.zeros((1024, 2048, 3), np.float32)
+    # Block at the O-frame 1536 seam. The transport samples the O-frame
+    # delta at analytic (sx + dw/2) % dw, so this lands on the lens-B
+    # sliver whose analytic sx is ~512 (delivered at O 1536 after the
+    # serving v360 yaw=180 reprojection); the landing pins below assert
+    # that delivery directly.
     delta[:, 1500:1560] = (10.0, 0.0, 0.0)  # block at the 1536 seam
     pp, _ = sphere_delta_to_lens(spec, delta, size=720)
     import cv2
     p = cv2.imread(str(pp)).astype(float)
     assert p[:, :, 0].max() > 5.0  # survives the inverse sampling
     assert p.mean() < 1.0  # ...and stays local
+
+
+# --- Frame-landing pins -----------------------------------------------------
+# Two sphere x-frames exist at width 2048, related by O = (AN + 1024) % 2048
+# (measured against real ffmpeg v360: the B centre lands at O=0, the A
+# centre at O=1024): AN is the analytic
+# lens_to_sphere(back=True) grid, O is the delivered/v360 frame the CLI
+# measures flow and leveling steps in. The lens transports must sample /
+# compare in O; sampling at bare AN sx delivers each seam's correction to
+# the opposite seam. These tests run the actual transports, then the real
+# serving reprojection (ffmpeg v360 yaw=180), and assert the delivered x.
+import shutil
+import subprocess
+
+_ffmpeg = pytest.mark.skipif(shutil.which("ffmpeg") is None,
+                             reason="ffmpeg required for v360 reprojection")
+
+
+def _isolate_cache(tmp_path, monkeypatch):
+    import steadycut.render.stitch as stitch_mod
+    monkeypatch.setattr(stitch_mod, "cache_dir", lambda: tmp_path)
+
+
+def _served_centroid_x(lens_path, spec, tmp_path, tag):
+    """Reproject a lens-B frame exactly as serving does (v360 yaw=180)
+    and return the circular intensity-centroid x in the O frame."""
+    import cv2
+    out = tmp_path / f"eq_{tag}.png"
+    fov = f"{spec.lens_fov_b:g}"
+    subprocess.run(
+        ["ffmpeg", "-hide_banner", "-v", "error", "-y", "-i", str(lens_path),
+         "-vf", f"v360=input=fisheye:output=e:ih_fov={fov}:iv_fov={fov}"
+                f":yaw=180:w=2048:h=1024",
+         "-frames:v", "1", str(out)], check=True)
+    img = cv2.imread(str(out))
+    assert img is not None and img.max() > 0, "served frame is empty"
+    g = img.astype(np.float64).sum(axis=2)
+    assert g.sum() > 0, "served frame carries no signal"
+    w = img.shape[1]
+    ang = np.arange(w) / w * 2 * np.pi
+    c = float((g * np.cos(ang)).sum())
+    s = float((g * np.sin(ang)).sum())
+    return float(np.degrees(np.arctan2(s, c)) % 360.0) / 360.0 * w
+
+
+def _wrap_diff(x, ref, w=2048):
+    return float((x - ref + w / 2) % w - w / 2)
+
+
+def _impulse_delta(x0, y0=512, amp=200.0, sig=3.0):
+    yy, xx = np.mgrid[0:1024, 0:2048].astype(np.float64)
+    d = np.exp(-(((xx - x0) ** 2 + (yy - y0) ** 2) / (2 * sig ** 2))) * amp
+    return np.repeat(d[:, :, None], 3, axis=2).astype(np.float32)
+
+
+@_ffmpeg
+@pytest.mark.parametrize("x0", [512, 1536, 256, 1792])
+def test_sphere_delta_impulse_lands_in_its_own_frame(x0, tmp_path,
+                                                     monkeypatch):
+    """Gaussian impulse at O-frame x0, through the actual
+    sphere_delta_to_lens + real v360 yaw=180 serving reprojection, must
+    deliver at x0 +/-2. Pre-fix it sampled the O delta at analytic sx and
+    delivered at x0+1024 (mod 2048); the 256/1792 controls came back
+    all-zero (sampled outside B coverage)."""
+    from steadycut.render.stitch import sphere_delta_to_lens
+    _isolate_cache(tmp_path, monkeypatch)
+    spec = StitchSpec(method="blend")
+    pp, _nn = sphere_delta_to_lens(spec, _impulse_delta(x0))
+    import cv2
+    assert cv2.imread(str(pp)).max() > 0  # non-zero lens frame (controls)
+    delivered = _served_centroid_x(pp, spec, tmp_path, f"imp{x0}")
+    assert abs(_wrap_diff(delivered, x0)) <= 2.0, (x0, delivered)
+
+
+@_ffmpeg
+@pytest.mark.parametrize("seam", [512, 1536])
+def test_leveling_step_lands_at_its_own_seam(seam, tmp_path, monkeypatch):
+    """Single-seam leveling step at O-frame seam through the actual
+    leveling_frames + v360 must soften that seam (delivered within
+    +/-2 px). Pre-fix the AN-vs-O comparison put the feather on the
+    opposite seam (512 landed at ~1535)."""
+    _isolate_cache(tmp_path, monkeypatch)
+    spec = StitchSpec(method="blend")
+    pp, _nn, cert = leveling_frames(spec, {seam: [6.0, 6.0, 6.0]})
+    assert cert["applied"] is True
+    delivered = _served_centroid_x(pp, spec, tmp_path, f"lev{seam}")
+    assert abs(_wrap_diff(delivered, seam)) <= 2.0, (seam, delivered)
+
+
+def test_polyline_seam_sig_distinguishes_mid_array_difference(
+        tmp_path, monkeypatch):
+    """Two 1024-element polylines differing only mid-array (index 500)
+    must get different leveling cache keys / frame files. The f1b8ae21
+    seam_sig hashed str(ndarray), which numpy elides beyond 1000 elements
+    ('[512. 512. ... 512.]'), so such polylines collided under one key;
+    hashing np.float32 tobytes (as save_polylines does) separates them.
+    A plain ndarray is unhashable as a dict key, so the polyline is a
+    hashable ndarray subclass carrying the same str() elision;
+    leveling_frames accepts array polylines via its np.asarray branch
+    (video_step_probe keys are tuples of the same values)."""
+    class _Poly(np.ndarray):
+        def __hash__(self):
+            return object.__hash__(self)
+
+    _isolate_cache(tmp_path, monkeypatch)
+    spec = StitchSpec(method="blend")
+    base = np.full(1024, 512.0)
+    moved = base.copy()
+    moved[500] = 999.0
+    # Precondition: plain str() really does collide on this pair.
+    assert str(base) == str(moved)
+    pp1, _nn1, cert1 = leveling_frames(
+        spec, {base.view(_Poly): [6.0, 0.0, 0.0]}, size=360)
+    pp2, _nn2, cert2 = leveling_frames(
+        spec, {moved.view(_Poly): [6.0, 0.0, 0.0]}, size=360)
+    assert cert1["applied"] is True and cert2["applied"] is True
+    assert pp1 != pp2
+    assert pp1.exists() and pp2.exists()

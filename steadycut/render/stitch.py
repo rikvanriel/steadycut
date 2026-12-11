@@ -743,7 +743,14 @@ def leveling_frames(spec: StitchSpec, steps: dict, size=2880, w=2048,
     add/subtract blends. Returns (pos_path, neg_path, cert); steps above
     STEP_LIMIT_DN fall back (no frames + flag, never paint broken geometry).
     seam_xs may be a per-row polyline array (routed seams, Phase 3).
+
+    Frame note: step keys (meridian ints and routed polylines alike) are
+    measured on the delivered/v360 frame (O), while lens_to_sphere(back=True)
+    returns analytic (AN) coords; the two frames differ by half a panorama,
+    O = (AN + w/2) % w. Comparing bare AN sx against O keys puts each
+    seam's feather on the opposite seam, so the comparison is made in O.
     """
+    import hashlib
     import numpy as np
     from steadycut.render.sphere_maps import lens_to_sphere
     cv2 = __import__("cv2")
@@ -756,6 +763,7 @@ def leveling_frames(spec: StitchSpec, steps: dict, size=2880, w=2048,
         return None, None, cert
     sx, _, valid = lens_to_sphere(spec.lens_fov_b, size=size, w=w,
                                   h=w // 2, back=True)
+    sx_o = (sx + w / 2) % w  # analytic coords -> O (delivered) frame
     # Per-seam feathers (never one combined f: steps differ per seam and a
     # shared feather mixes them — measured: 1536's +6 leaked into 512's -5).
     # Factor 1, deliberately NOT 2: a feather-localized op softens the seam-
@@ -765,12 +773,12 @@ def leveling_frames(spec: StitchSpec, steps: dict, size=2880, w=2048,
     corr = np.zeros((size, size, 3), np.float32)
     for s, st in steps.items():
         if np.ndim(s) == 0:
-            d = np.abs(sx - float(s) * w / 2048)
+            d = np.abs(sx_o - float(s) * w / 2048)
         else:
             arr = np.asarray(s, dtype=float)
-            rows = np.clip((np.arange(sx.shape[0]) * len(arr)
-                            // sx.shape[0]), 0, len(arr) - 1)
-            d = np.abs(sx - arr[rows][:, None] * w / 2048)
+            rows = np.clip((np.arange(sx_o.shape[0]) * len(arr)
+                            // sx_o.shape[0]), 0, len(arr) - 1)
+            d = np.abs(sx_o - arr[rows][:, None] * w / 2048)
         d = np.minimum(d, w - d)  # wrap at the x=0 meridian
         f = np.where(d < feather_px,
                      0.5 * (1 + np.cos(np.pi * d / feather_px)), 0.0)
@@ -778,7 +786,20 @@ def leveling_frames(spec: StitchSpec, steps: dict, size=2880, w=2048,
         corr += np.array(st, np.float32) * f[:, :, None]
     pos = np.clip(corr, 0, 255).astype(np.uint8)
     neg = np.clip(-corr, 0, 255).astype(np.uint8)
-    key = (f"{spec.lens_fov_b:g}_{len(steps)}seam_"
+    # Key carries the O-frame version token plus the seam identities: the
+    # pre-fix key omitted both. Both transports rewrite their PNGs on
+    # every call, so the token protects concurrent runs / other cache
+    # readers against a pre-fix swapped frame under a stale name, not a
+    # sequential rerun (which overwrites anyway). Polyline identity hashes
+    # the float32 bytes (as save_polylines does): str(ndarray) elides the
+    # middle beyond 1000 elements, so polylines differing only mid-array
+    # would collide under one key.
+    seam_sig = "_".join(
+        str(s) if np.ndim(s) == 0 else
+        "p" + hashlib.sha1(np.asarray(s, np.float32).tobytes())
+        .hexdigest()[:8]
+        for s in steps)
+    key = (f"{spec.lens_fov_b:g}_oframe2_{len(steps)}seam_{seam_sig}_"
            + "_".join(f"{v:+.1f}" for s in steps.values() for v in s))
     pp = cache_dir() / f"level_pos_{key}_{size}.png"
     np_ = cache_dir() / f"level_neg_{key}_{size}.png"
@@ -797,6 +818,12 @@ def sphere_delta_to_lens(spec: StitchSpec, delta, size=2880) -> tuple:
     an own-remap sphere bake (unneeded: the existing blends already
     carry it). Returns
     (pos_frame, neg_frame) uint8 paths; zero delta yields empty frames.
+
+    Frame note: delta is in the delivered/v360 frame (O), while
+    lens_to_sphere(back=True) returns analytic (AN) coords; the frames
+    differ by half a panorama, O = (AN + dw/2) % dw. Sampling the delta
+    at bare AN sx delivers each correction to the opposite seam, so the
+    sample x is shifted into O.
     """
     import numpy as np
     from steadycut.render.sphere_maps import lens_to_sphere
@@ -804,12 +831,17 @@ def sphere_delta_to_lens(spec: StitchSpec, delta, size=2880) -> tuple:
     dh, dw = delta.shape[:2]
     sx, sy, valid = lens_to_sphere(spec.lens_fov_b, size=size, w=dw, h=dh,
                                    back=True)
-    lens = cv2.remap(delta.astype(np.float32), sx, sy, cv2.INTER_LINEAR,
+    sx_o = (sx + dw / 2) % dw  # analytic coords -> O (delivered) frame
+    lens = cv2.remap(delta.astype(np.float32), sx_o, sy, cv2.INTER_LINEAR,
                      borderMode=cv2.BORDER_CONSTANT, borderValue=0)
     lens = np.where(valid[:, :, None], lens, 0.0)
     pos = np.clip(lens, 0, 255).astype(np.uint8)
     neg = np.clip(-lens, 0, 255).astype(np.uint8)
-    key = f"{spec.lens_fov_b:g}_delta_{size}"
+    # Version + delta-shape token: the pre-fix key carried neither. Both
+    # transports rewrite their PNGs on every call, so the token protects
+    # concurrent runs / other cache readers against a pre-fix swapped
+    # frame under a stale name, not a sequential rerun (overwritten anyway).
+    key = f"{spec.lens_fov_b:g}_delta_oframe2_{dw}x{dh}_{size}"
     pp = cache_dir() / f"flow_pos_{key}.png"
     nn = cache_dir() / f"flow_neg_{key}.png"
     cv2.imwrite(str(pp), pos)
