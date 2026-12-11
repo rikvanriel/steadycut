@@ -60,7 +60,7 @@ def test_stitch_spec_defaults_are_bench_geometry():
     blend (the working seam), legacy explicit-only. A legacy-for-cost default
     measures ~80x off the real bake wall."""
     s = StitchSpec()
-    assert (s.lens_fov_a, s.lens_fov_b, s.ramp_deg) == (195.9, 197.5, 4.0)
+    assert (s.lens_fov_a, s.lens_fov_b, s.ramp_deg) == (185.6, 197.5, 4.0)
     assert s.method == "blend"
     assert StitchSpec(method="legacy").method == "legacy"
     assert s.gain is None  # measured per clip, never carried

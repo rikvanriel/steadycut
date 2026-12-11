@@ -42,17 +42,62 @@ def _score_profile(pairs, fa, fb):
 
 def select_optics(source, serial, fw, serial_known):
     """Returns (profile_dict, fresh_fit_bool). profile_dict carries fov_a,
-    fov_b, deflare_poly, gain_default, id (or None when refused).
+    fov_b, deflare_poly, gain_default, id (or None when refused), and
+    fov_source: where the served pair came from -- "fitted-pair" (the
+    per-body plateau-null fit), "stored", "fresh", or "default".
+
+    Fitted-pair rule: for FITTED_FOV_SERIAL the plateau-null pair is
+    served directly, mirroring the ROLL_B_DEG serial gate in the CLI.
+    A stored profile for that body (e.g. the superseded 184/186.5
+    candidate) never overrides it, is never confirmed or enrolled over,
+    and is left untouched on disk; its ids ride along as
+    superseded_optics and a WARNING names them. Non-FOV stored fields
+    carry over through a whitelist (deflare_poly, gain_default,
+    roll_b_deg from the first stored profile only): anything else a
+    stored profile carries -- fw, status, confirmation, or FOV-derived
+    keys such as narrow_joint or a score -- does not leak into this
+    serving. The short-circuit also skips frame extraction and the
+    fresh grid fit: re-measuring a body whose pair is already fitted
+    would only risk enrolling a worse candidate beside it.
+
+    The fitted-pair gate is firmware-unconditional: the pair was
+    fitted on fw v1.9.21 and is served on any firmware. Stored
+    profiles are firmware-gated by optics_for, so a stored profile
+    under a different firmware simply does not surface here -- no
+    WARNING, nothing superseded, harmless; the pair serves either way.
 
     Full-globe guard: stabilization sweeps the view window anywhere, so a
     profile whose FOVs sum below 360 deg (true coverage holes) is never
     served — stored holes are skipped, a fresh hole falls back to bench
     defaults. Narrow joints (< 4 deg ramp) serve but cert-flag narrow_joint
     (blend ramp eats past coverage: cut + smear, eye-rejected on fb177)."""
+    from steadycut.render.stitch import (FITTED_FOV_A, FITTED_FOV_B,
+                                         FITTED_FOV_SERIAL)
+    if serial_known and serial == FITTED_FOV_SERIAL:
+        stored = optics_for(serial, fw)
+        prof = {}
+        if stored:
+            # Whitelist carry-over: only these non-FOV fields cross
+            # from the superseded profile into this serving. A drop-list
+            # would leak any FOV-derived key (narrow_joint, score, ...)
+            # the stored 184/186.5 profile happens to carry.
+            prof = {k: stored[0][k]
+                    for k in ("deflare_poly", "gain_default", "roll_b_deg")
+                    if k in stored[0]}
+        superseded = [p.get("id") for p in stored if p.get("id")]
+        prof.update({"id": None, "fov_a": FITTED_FOV_A,
+                     "fov_b": FITTED_FOV_B, "fov_source": "fitted-pair",
+                     "superseded_optics": superseded})
+        if superseded:
+            print(f"CLI| WARNING optics {superseded} superseded by the "
+                  f"fitted plateau-null pair ({FITTED_FOV_A:g}/"
+                  f"{FITTED_FOV_B:g}) for serial {serial}; stored "
+                  f"profile left on disk untouched")
+        return prof, False
     from steadycut.render.sphere_maps import full_globe_ok
     pairs = _frames(source)
     if not pairs:
-        return {"id": None}, True
+        return {"id": None, "fov_source": "default"}, True
     stored = (optics_for(serial, fw) if serial_known else [])
     fresh = fit(*pairs[0])
     ffa, ffb, _, _ = fresh
@@ -71,24 +116,27 @@ def select_optics(source, serial, fw, serial_known):
             win["status"] = "confirmed"
         if full_globe_ok(win["fov_a"], win["fov_b"])[1] < 4.0:
             win["narrow_joint"] = True
+        win["fov_source"] = "stored"
         return win, False
     if not fresh_ok:
         # The fresh fit opened coverage holes: serve bench defaults (full
         # globe), never the hole. Selection stays refused.
         from steadycut.render.stitch import LENS_FOV_A, LENS_FOV_B
-        return {"id": None, "fov_a": LENS_FOV_A, "fov_b": LENS_FOV_B}, True
+        return {"id": None, "fov_a": LENS_FOV_A, "fov_b": LENS_FOV_B,
+                "fov_source": "default"}, True
     if not serial_known:
-        return {"id": None, "fov_a": ffa, "fov_b": ffb}, True
+        return {"id": None, "fov_a": ffa, "fov_b": ffb,
+                "fov_source": "fresh"}, True
     # fresh fit: confirm a nearby candidate or enroll a new one.
     for p in stored:
         try:
             if (abs(float(p["fov_a"]) - ffa) <= OPTICS_FOV_EPS
                     and abs(float(p["fov_b"]) - ffb) <= OPTICS_FOV_EPS):
                 confirm_optics(serial, p["id"], str(source))
-                return dict(p, id=p["id"]), True
+                return dict(p, id=p["id"], fov_source="stored"), True
         except (KeyError, TypeError, ValueError):
             continue
     entry = record_optics(serial, {"fov_a": ffa, "fov_b": ffb,
                                    "fw": fw}, serial_known=True)
     new = entry["optics"][-1]
-    return dict(new), True
+    return dict(new, fov_source="fresh"), True

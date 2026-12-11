@@ -24,7 +24,7 @@ def test_blend_stitch_graph_is_wired() -> None:
     fg = _filtergraph(geometry=X4.lens,
                       stitch=StitchSpec(method="blend", gain=(1.0, 1.0, 1.0)))
     # Two-pass blend: per-lens equirect with calibrated FOVs, maskedmerge.
-    assert "v360=input=fisheye:output=e:ih_fov=195.9" in fg
+    assert "v360=input=fisheye:output=e:ih_fov=185.6" in fg
     assert "v360=input=fisheye:output=e:ih_fov=197.5" in fg
     assert "maskedmerge" in fg
     assert "reset_rot=1" in fg
@@ -44,7 +44,7 @@ def test_default_stitch_is_the_blend_graph() -> None:
     """No stitch argument must reach the two-pass blend graph, not the
     single-pass legacy hstack: the default-spec trap this pins."""
     fg = _filtergraph(geometry=X4.lens)
-    assert "v360=input=fisheye:output=e:ih_fov=195.9" in fg
+    assert "v360=input=fisheye:output=e:ih_fov=185.6" in fg
     assert "v360=input=fisheye:output=e:ih_fov=197.5" in fg
     assert "maskedmerge" in fg
     assert "reset_rot=1" in fg

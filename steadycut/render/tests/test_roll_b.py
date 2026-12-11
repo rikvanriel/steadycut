@@ -25,13 +25,13 @@ _ffmpeg = pytest.mark.skipif(shutil.which("ffmpeg") is None,
 
 # Exact default-spec serving graphs (pre-roll HEAD spelling). roll_b_deg
 # defaults to 0.0 and must emit no roll term at all.
-_PLAIN = ("[0:v]v360=input=fisheye:output=e:ih_fov=195.9"
-          ":iv_fov=195.9:w=2048:h=1024,format=yuv444p[c];"
+_PLAIN = ("[0:v]v360=input=fisheye:output=e:ih_fov=185.6"
+          ":iv_fov=185.6:w=2048:h=1024,format=yuv444p[c];"
           "[1:v]v360=input=fisheye:output=e:ih_fov=197.5"
           ":iv_fov=197.5:yaw=180:w=2048:h=1024,format=yuv444p[d];"
           "[2:v]format=gbrp[e];[c][d][e]maskedmerge,format=yuv444p[s]")
-_TONE = ("[0:v]v360=input=fisheye:output=e:ih_fov=195.9"
-         ":iv_fov=195.9:w=2048:h=1024,format=gbrp[c0];"
+_TONE = ("[0:v]v360=input=fisheye:output=e:ih_fov=185.6"
+         ":iv_fov=185.6:w=2048:h=1024,format=gbrp[c0];"
          "[3:v]format=gbrp[tAp];[c0][tAp]blend=all_mode=addition[c1];"
          "[4:v]format=gbrp[tAn];[c1][tAn]blend=all_mode=subtract[c];"
          "[1:v]v360=input=fisheye:output=e:ih_fov=197.5"
@@ -228,11 +228,11 @@ def test_serving_filtergraph_dot_probe(tmp_path, monkeypatch):
 def test_cache_keys_roll_token_and_zero_spelling(tmp_path, monkeypatch):
     _isolate_cache(tmp_path, monkeypatch)
     # Mask: exact pre-roll spelling at 0; token appended when nonzero.
-    m0 = stitch_mod.mask_path(195.9, 4.0, 256, 128, 197.5)
-    assert m0.name == "mask_v2_F195.9-197.5_R4_256x128_rim92.png"
-    m1 = stitch_mod.mask_path(195.9, 4.0, 256, 128, 197.5,
+    m0 = stitch_mod.mask_path(185.6, 4.0, 256, 128, 197.5)
+    assert m0.name == "mask_v2_F185.6-197.5_R4_256x128_rim92.png"
+    m1 = stitch_mod.mask_path(185.6, 4.0, 256, 128, 197.5,
                               roll_b_deg=1.34)
-    assert m1.name == ("mask_v2_F195.9-197.5_R4_256x128_rim92"
+    assert m1.name == ("mask_v2_F185.6-197.5_R4_256x128_rim92"
                        "_roll1.34.png")
     # Delta transport keys.
     delta = np.zeros((64, 128, 3), np.float32)
@@ -274,11 +274,11 @@ def test_stills_filename_roll_token(tmp_path, monkeypatch):
     d0 = stitch_mod.sphere_still(
         str(syn), StitchSpec(deflare_scale=(0.0, 0.0)), 0.0,
         gain=(1.0, 1.0, 1.0), sphere_size=(512, 256))
-    assert d0.name == "still_syn_t0_F195.9-197.5_R4_Smeridian.png"
+    assert d0.name == "still_syn_t0_F185.6-197.5_R4_Smeridian.png"
     d1 = stitch_mod.sphere_still(
         str(syn), StitchSpec(roll_b_deg=1.34, deflare_scale=(0.0, 0.0)),
         0.0, gain=(1.0, 1.0, 1.0), sphere_size=(512, 256))
-    assert d1.name == ("still_syn_t0_F195.9-197.5_roll1.34"
+    assert d1.name == ("still_syn_t0_F185.6-197.5_roll1.34"
                        "_R4_Smeridian.png")
 
 

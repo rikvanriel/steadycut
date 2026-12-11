@@ -169,7 +169,9 @@ def test_gates_refuse_everything_bad():
     A = (rng.random((256, 2048, 3)) * 255).astype(np.uint8)
     B = (rng.random((256, 2048, 3)) * 255).astype(np.uint8)
     B[100:160, 500:620] = A[100:160, 420:540]
-    _, cert = auto_repair(A, B, _w512())
+    # Synthetic joint geometry pinned explicit: the paste's gate outcome
+    # depends on the joint-valid strip, which follows the FOV pair.
+    _, cert = auto_repair(A, B, _w512(), fov_a=195.9, fov_b=197.5)
     # TRUE 80px paste: freeze lifted, the budget admits it, warp fires.
     assert [s["action"] for s in cert["spans"]].count("warp+trim+patch") >= 1
     for s in cert["spans"]:
@@ -182,7 +184,7 @@ def test_gates_refuse_everything_bad():
     A[100:160, 480:500] = 60
     B[100:160, 520:540] = 200
     B[100:160, 560:580] = 60
-    _, cert = auto_repair(A, B, _w512())
+    _, cert = auto_repair(A, B, _w512(), fov_a=195.9, fov_b=197.5)
     for s in cert["spans"]:
         if s["action"] != "skipped-needs-eye":
             continue

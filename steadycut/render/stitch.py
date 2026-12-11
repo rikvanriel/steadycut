@@ -18,13 +18,19 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-# Per-lens full FOVs: MEASURED effective values from the Studio
-# separation test (1.075/1.093), not the makernotes nominal
-# (182.15/180.58) which understates the rim by ~7% and doubles the
-# seams. FOVxramp bench settled the serving rule: wider buys blend
-# width with rim pixels whose flare dominates the veil.
-LENS_FOV_A = 195.9  # measured effective (Studio separation ratio
-LENS_FOV_B = 197.5  # 1.075/1.093); metadata nominal understates the rim
+# Per-lens FOVs fed to v360: plateau-null minimax pair fitted per body
+# (serial IBMYA2410M3EB5) from far-field crest/B4 seam scans -- slopes
+# ~3.0/-2.7 px/deg, cross-coupled (both seams track fa+fb), zero lines
+# near-parallel (equal-FOV sums 382.2 crest512 / 384.4 B4_1536), so no
+# exact joint null exists; (185.60, 197.50) minimises the worst seam
+# (crest512 +3.47 px, B4 +3.04 px at s2048). These are effective v360
+# registration parameters under the centers=None equidistant
+# assumption, NOT physical FOVs (factory 182.130/180.600; rim+focal
+# physical 182.12/180.59). History: previous defaults 195.9/197.5 came
+# from the Studio separation test (ratios 1.075/1.093) and sat ~35 px
+# off-null with the opposite sign to the 184/186.5 CLI profile.
+LENS_FOV_A = 185.6
+LENS_FOV_B = 197.5
 # Fitted B-lens clocking for the bench body: a rotation about lens B's
 # own optical axis that nulls the vertical seam step (dy dose zero
 # crossing, pooled 1.34 deg, both seams, dx untouched). The factory
@@ -36,6 +42,17 @@ LENS_FOV_B = 197.5  # 1.075/1.093); metadata nominal understates the rim
 # path and renders bit-identically to no roll term at all.
 ROLL_B_DEG = 1.34
 ROLL_B_SERIAL = "IBMYA2410M3EB5"  # the body ROLL_B_DEG was fitted on
+# The fitted FOV pair is per-body data for this same bench body.
+# optics_select serves it for FITTED_FOV_SERIAL regardless of any
+# stored registry profile (which stays on disk, superseded, never
+# silently rewritten by selection). The literals are independent of
+# LENS_FOV_A/B on purpose: the pair equals the bench defaults today
+# (test_fitted_fov_pair pins that equality as a drift guard), but the
+# defaults may move without moving the per-body fit -- move both, and
+# that pin, only together. Other bodies keep their stored profiles.
+FITTED_FOV_A = 185.6
+FITTED_FOV_B = 197.5
+FITTED_FOV_SERIAL = ROLL_B_SERIAL
 # Blend ramp matched to the measured overlap (~32 deg at serving FOV):
  # wide enough to dissolve the cut, narrow enough to starve the veil.
 RAMP_DEG = 4.0
@@ -126,6 +143,12 @@ class StitchSpec:
     # the static poly fits one sun, per-lens scale fits this one
     gain: tuple | None = None  # None = measure per clip; else (B,G,R) + flag
     optics_id: str | None = None  # registry optics profile serving this render
+    fov_source: str | None = None  # fitted-pair|stored|fresh|default: where
+    # lens_fov_a/b came from; recorded in the certs, pixel-irrelevant given
+    # the pair itself (absent from cache keys on purpose)
+    superseded_optics: tuple = ()  # registry ids the fitted-pair gate
+    # superseded for this serving (empty on every other path); cert-only
+    # like fov_source, absent from cache keys on purpose
     leveling: tuple | None = None  # (pos_frame, neg_frame) seam softener or None
     seam: str = "meridian"  # or "routed": Viterbi polyline mask
     seam_path: str | None = None  # npz {seam_x: polyline} when seam=routed

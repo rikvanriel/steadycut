@@ -481,6 +481,9 @@ def render(
             "method": "blend", "gain": [round(g, 4) for g in gain],
             "gain_measured": gain_measured,
             "lens_fov": [stitch.lens_fov_a, stitch.lens_fov_b],
+            "fov_source": getattr(stitch, "fov_source", None) or "default",
+            "superseded_optics": list(
+                getattr(stitch, "superseded_optics", ()) or ()),
             "roll_b_deg": float(getattr(stitch, "roll_b_deg", 0.0)),
             "ramp_deg": stitch.ramp_deg,
             "deflare_poly": list(stitch.deflare_poly),

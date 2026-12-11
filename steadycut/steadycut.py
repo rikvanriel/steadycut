@@ -737,7 +737,10 @@ def main(argv=None) -> int:
                 stitch = dataclasses.replace(
                     stitch, lens_fov_a=float(prof["fov_a"]),
                     lens_fov_b=float(prof["fov_b"]),
-                    optics_id=prof.get("id"))
+                    optics_id=prof.get("id"),
+                    fov_source=prof.get("fov_source"),
+                    superseded_optics=tuple(
+                        prof.get("superseded_optics") or ()))
             if prof.get("deflare_poly"):
                 stitch = dataclasses.replace(
                     stitch, deflare_poly=tuple(prof["deflare_poly"]))
@@ -751,13 +754,24 @@ def main(argv=None) -> int:
             if roll_b:
                 stitch = dataclasses.replace(
                     stitch, roll_b_deg=float(roll_b))
-            print(f"CLI| optics {prof.get('id') or 'fresh fit'} "
-                  f"(fresh={fresh_fit})")
+            optics_name = (prof.get("id") or prof.get("fov_source")
+                           or "fresh fit")
+            print(f"CLI| optics {optics_name} (fresh={fresh_fit})")
         else:
             print("CLI| optics: no body serial, bench defaults (no registry)")
     cert["optics"] = {"id": stitch.optics_id, "fresh_fit": fresh_fit,
                       "roll_b_deg": float(getattr(stitch, "roll_b_deg",
-                                                  0.0))}
+                                                  0.0)),
+                      "lens_fov_a": float(stitch.lens_fov_a),
+                      "lens_fov_b": float(stitch.lens_fov_b),
+                      # Absent fov_source = the spec's global defaults
+                      # served without selection (no serial / legacy).
+                      "fov_source": getattr(stitch, "fov_source", None)
+                      or "default",
+                      # Registry ids the fitted-pair gate superseded;
+                      # [] on every non-fitted path.
+                      "superseded_optics": list(
+                          getattr(stitch, "superseded_optics", ()) or ())}
     cert["leveling"] = {"applied": False, "reason": "legacy or unmeasured"}
     cert["seam"] = {"mode": "meridian", "reason": "legacy or unrouted"}
     if a.stitch == "blend":

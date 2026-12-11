@@ -14,7 +14,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2] / "steadycut"
 
 # Measurement instruments: many renders and/or a metric that cannot see
-# the seam, baselined under legacy (blend FOVs 195.9/197.5 change the
+# the seam, baselined under legacy (blend FOVs 185.6/197.5 change the
 # pixel-motion scale). Files -> functions whose render() calls pin.
 PINNED = {
     "harness/evaluate.py": None,          # every render() in the file
