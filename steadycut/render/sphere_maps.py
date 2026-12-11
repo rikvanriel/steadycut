@@ -85,7 +85,8 @@ def blend_weight(w=2048, h=1024, ramp_deg=4.0, fov_a=195.9, fov_b=197.5,
     return wgt.astype(np.float32), valid
 
 
-def lens_to_sphere(fov, size=2880, w=2048, h=1024, back=False):
+def lens_to_sphere(fov, size=2880, w=2048, h=1024, back=False,
+                   roll_b_deg=0.0):
     """Sphere coords per lens pixel (inverse of build_maps).
 
     For each fisheye pixel: equidistant-inverse to ray, then equirectangular
@@ -93,6 +94,16 @@ def lens_to_sphere(fov, size=2880, w=2048, h=1024, back=False):
     Lets sphere-space corrections (seam ramps) ride on lens tracks. C scales
     with the raster (angular geometry is size-independent); production lens
     frames are always 2880, matching build_maps' constant.
+
+    roll_b_deg (lens B only, back=True): the fitted B clocking rotation
+    about B's own optical axis that serving applies as v360 roll at
+    yaw=180. Measured on ffmpeg 8.1.3 with a dot probe: at yaw=180,
+    roll=+phi rotates the (dx, dy) ray components by R_z(+phi) in this
+    function's ray coords (dz unchanged, so incidence and validity are
+    untouched). Folding it here keeps lens-space transports (sphere
+    delta, leveling) landing where the rolled serving projection puts
+    them; without it they land off by up to roll*sin(incidence) --
+    ~7.6 sphere px at corridor incidence for 1.34 deg.
     """
     C = size / 2.0
     f = C / (np.radians(fov) / 2)
@@ -106,6 +117,10 @@ def lens_to_sphere(fov, size=2880, w=2048, h=1024, back=False):
     dy = -oy * s
     dz = np.where(back, -np.cos(np.minimum(inc, np.pi)),
                   np.cos(np.minimum(inc, np.pi)))
+    if back and roll_b_deg:
+        phi = np.radians(roll_b_deg)
+        cphi, sphi = np.cos(phi), np.sin(phi)
+        dx, dy = dx * cphi - dy * sphi, dx * sphi + dy * cphi
     norm = np.sqrt(dx * dx + dy * dy + dz * dz) + 1e-12
     az = np.arctan2(dx / norm, dz / norm)
     el = np.arcsin(np.clip(dy / norm, -1, 1))
@@ -154,12 +169,18 @@ def routed_weight(w=2048, h=1024, ramp_deg=4.0, fov_a=195.9, fov_b=197.5,
     return wgt.astype(np.float32), valid
 
 
-def build_maps(w=2048, h=1024, fov_a=195.9, fov_b=197.5, feather_deg=3.0):
+def build_maps(w=2048, h=1024, fov_a=195.9, fov_b=197.5, feather_deg=3.0,
+               roll_b_deg=0.0):
     """Per-lens fisheye remap tables + incidence weight (lifts select_source).
 
     Returns (map_a, map_b, weight, inc_a, inc_b) with maps as (mx, my)
     float32 for cv2.remap. Kept for the FOV fit and scoring; the serving
     v360 graph uses blend_weight's mask, not these tables.
+
+    roll_b_deg: inverse of lens_to_sphere's B roll fold -- the sphere ray
+    is counter-rotated by R_z(-phi) before lens B coords are taken, so
+    map_b samples the lens pixel whose rolled serving projection lands
+    on this sphere pixel. Incidence/validity are roll-invariant.
     """
     ys, xs = np.mgrid[0:h, 0:w].astype(np.float64)
     az = (xs / w) * 2 * np.pi
@@ -174,7 +195,15 @@ def build_maps(w=2048, h=1024, fov_a=195.9, fov_b=197.5, feather_deg=3.0):
     out = {}
     for tag, inc, f in (("A", inc_a, fa), ("B", inc_b, fb)):
         r = f * inc
-        lx, ly = (dx, -dy) if tag == "A" else (-dx, -dy)
+        if tag == "A":
+            lx, ly = dx, -dy
+        else:
+            rx, ry = dx, dy
+            if roll_b_deg:
+                phi = np.radians(roll_b_deg)
+                cphi, sphi = np.cos(phi), np.sin(phi)
+                rx, ry = dx * cphi + dy * sphi, -dx * sphi + dy * cphi
+            lx, ly = -rx, -ry
         norm = np.hypot(lx, ly) + 1e-12
         mx = (C + r * lx / norm).astype(np.float32)
         my = (C + r * ly / norm).astype(np.float32)
