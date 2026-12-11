@@ -101,11 +101,133 @@ class StitchSpec:
     leveling: tuple | None = None  # (pos_frame, neg_frame) seam softener or None
     seam: str = "meridian"  # or "routed": Viterbi polyline mask
     seam_path: str | None = None  # npz {seam_x: polyline} when seam=routed
+    rim_trim_bin: int | None = 92  # serving mask: a lens contributes only
+    # inside this rim-profile bin's upper edge (apply_rim_trim); None = off
+    trim_certs: bool = True  # serving mask carries per-segment (<=4 s)
+    # auto_repair cert trim rects (segment_trim_masks); stills path untouched
+
+
+def rim_cap_deg(fov_deg: float, bin_index: int = 92) -> float:
+    """Incidence in degrees at a rim-profile bin's upper edge.
+
+    The rim profile (rim.py) bins normalized lens radius into 96 bins
+    spanning 0..1.02, so bin k's upper edge is (k+1)*1.02/96 of the
+    half-width (the pixel radius C). The projection is equidistant
+    (r = f*theta with f = C/(half-FOV)), so that radius fraction times
+    the half-FOV is the incidence angle. Per bin that is 1.02/96 of
+    the half-FOV: 0.978 deg/bin at 184 deg (bin 92 -> 90.91 deg) and
+    0.991 deg/bin at 186.5 deg (bin 92 -> 92.14 deg).
+    """
+    return (bin_index + 1) * (1.02 / 96) * (fov_deg / 2)
+
+
+def _delivered_incidence(w: int, h: int):
+    """Per-pixel incidence from each lens axis in the delivered frame.
+
+    Delivered (v360 output) frame geometry, matching
+    nearfield.lens_validity: lens A axis at x=w/2, lens B axis at x=0.
+    Returns (inc_a, inc_b) in radians.
+    """
+    import numpy as np
+    ys, xs = np.mgrid[0:h, 0:w].astype(float)
+    az = (xs / w) * 2 * np.pi
+    el = (0.5 - ys / h) * np.pi
+    dz = np.cos(el) * np.cos(az)
+    return (np.arccos(np.clip(-dz, -1, 1)),
+            np.arccos(np.clip(dz, -1, 1)))
+
+
+def apply_rim_trim(wgt, fov_a: float, fov_b: float, bin_index: int = 92):
+    """Force single-source where a lens is past its rim cap.
+
+    wgt is the serving B-selection weight (1 = B shown, 0 = A shown;
+    see mask_path). A lens contributes only inside the incidence cap
+    of rim_cap_deg for its own FOV: where only B is inside its cap
+    wgt = 1, where only A is, wgt = 0; where both are inside (the
+    seam core) the routed/blend weight stands. The caps sum past
+    180 deg at serving FOVs and the two axes are antipodal, so at
+    least one lens is always inside its cap -- no hole is created.
+    Measured effect at serving FOVs/bin 92 is at the ramp edges
+    only: in rows 0-100 of the 2048x1024 sphere the rim-trimmed and
+    plain masks differ in 0 pixels (max delta <=0.24 in weight), so
+    this trim does not reach the near-pole rows and cannot be
+    credited or blamed for polar-band artefacts there.
+    """
+    import numpy as np
+    h, w = np.asarray(wgt).shape[:2]
+    inc_a, inc_b = _delivered_incidence(w, h)
+    cap_a = np.radians(rim_cap_deg(fov_a, bin_index))
+    cap_b = np.radians(rim_cap_deg(fov_b, bin_index))
+    out = np.array(wgt, dtype=float)
+    out = np.where((inc_b <= cap_b) & (inc_a > cap_a), 1.0, out)
+    out = np.where((inc_a <= cap_a) & (inc_b > cap_b), 0.0, out)
+    return out
+
+
+def apply_serving_trim(wgt, rects, valid_a, valid_b):
+    """Cert trim rects on a serving weight, validity-restored in-rect.
+
+    Same semantics as the stills repair merge (repair_spans):
+    apply_trim zeroes the B-selection weight over each rect (A
+    sole-source), then pixels the other lens cannot cover are
+    restored -- where A is invalid B shows, where B is invalid A
+    shows. The restore is confined to the rects (expanded by the
+    trim feather) so the routed weight elsewhere is untouched.
+    valid_a/valid_b are the segment's eroded colour validity, the
+    same validity the stills merge uses. Serving passes ONE validity
+    snapshot per segment -- the first successful probe's pair, used
+    for the whole <=4 s segment (trim-only U1: no per-frame warp or
+    patch). The stills repair_spans recomputes validity at its own
+    instant, so a still's validity edge tracks the instant while the
+    serving edge is segment-old; measured on the corridor window the
+    serving validity-edge jump reads larger than the still's
+    (133 vs 87 DN median in that comparison).
+    """
+    import numpy as np
+    from steadycut.render.dup_trim import FEATHER, apply_trim
+    w = apply_trim(np.asarray(wgt, dtype=float), list(rects))
+    h, width = w.shape[:2]
+    zone = np.zeros((h, width), bool)
+    grow = 2 * FEATHER
+    for (y0, y1, x0, x1) in rects:
+        zone[max(0, y0 - grow):min(h, y1 + grow),
+             max(0, x0 - grow):min(width, x1 + grow)] = True
+    w = np.where(zone & ~np.asarray(valid_a, bool), 1.0, w)
+    w = np.where(zone & ~np.asarray(valid_b, bool), 0.0, w)
+    return w
+
+
+MASK_CACHE_MAX_FILES = 64  # bound on cached serving masks (PNG + segment
+# tracks) kept in cache_dir(); oldest by mtime pruned on each new write.
+# The validity hash stays in the PNG key (same rects + different validity
+# must not share a file), so the bound, not key-dropping, caps growth.
+
+
+def _prune_mask_cache(directory=None, keep=None):
+    """Drop oldest cached serving masks past MASK_CACHE_MAX_FILES.
+
+    Only files this path owns (mask_*.png, maskseg_*.mkv) are counted
+    or removed; other cache entries (deflare/rim carriers) stand.
+    """
+    d = Path(directory) if directory is not None else cache_dir()
+    limit = MASK_CACHE_MAX_FILES if keep is None else keep
+    files = [p for p in d.glob("mask_*.png")]
+    files += list(d.glob("maskseg_*.mkv"))
+    if len(files) <= limit:
+        return
+    files.sort(key=lambda p: (p.stat().st_mtime, p.name))
+    for p in files[:len(files) - limit]:
+        try:
+            p.unlink()
+        except OSError:
+            pass
 
 
 def mask_path(lens_fov_a: float, ramp_deg: float,
               w: int = 2048, h: int = 1024, fov_b: float | None = None,
-              polylines: dict | None = None) -> Path:
+              polylines: dict | None = None,
+              rim_trim_bin: int | None = 92, trim_rects=(),
+              trim_validity=None) -> Path:
     """Cached blend ramp mask: 255 at sphere front, 0 at sphere back.
 
     Generated analytically from sphere yaw (sphere_maps.blend_weight), NOT
@@ -118,6 +240,18 @@ def mask_path(lens_fov_a: float, ramp_deg: float,
     selects the SECOND input. The PNG is therefore 255 where the graph shows
     B (front) and 0 where it shows A — proven by the delivered blend renders
     and by the 7.2-vs-76.5 inverted-merge probe, not by the filter docs.
+
+    Shared serving preparation (the stills path builds its own weight
+    and is untouched): rim_trim_bin forces single-source past the rim
+    cap (apply_rim_trim) and trim_rects carry auto_repair cert spans
+    at segment cadence (apply_serving_trim, gated rects only --
+    skipped spans never trim). Both are in the cache key: a plain
+    routed mask, a rim-trimmed mask, and a cert-trimmed mask are
+    three different files. trim_validity is the (validA, validB)
+    eroded-validity pair the rect restore reads; without it the
+    analytic model validity stands in. The validity hash stays in
+    the key (correctness above); mask files are bounded by
+    MASK_CACHE_MAX_FILES with oldest-mtime pruning on new writes.
     """
     from steadycut.render.sphere_maps import MASK_VERSION, blend_weight
     import numpy as np
@@ -130,18 +264,46 @@ def mask_path(lens_fov_a: float, ramp_deg: float,
             [np.asarray(v, dtype=np.float32).ravel()
              for _, v in sorted(polylines.items())]).tobytes()).hexdigest()[:12]
         tag = f"_r{key}"
+    prep_tag = ""
+    rects = [tuple(int(v) for v in r) for r in trim_rects]
+    if rim_trim_bin is not None:
+        prep_tag += f"_rim{int(rim_trim_bin)}"
+    if rects:
+        import hashlib
+        import json as _json
+        rh = hashlib.sha1(_json.dumps(rects).encode()).hexdigest()[:12]
+        prep_tag += f"_trim{rh}"
+        if trim_validity is not None:
+            vh = hashlib.sha1(
+                np.asarray(trim_validity[0], bool).tobytes()
+                + np.asarray(trim_validity[1], bool).tobytes()
+            ).hexdigest()[:8]
+            prep_tag += f"v{vh}"
     dst = (cache_dir() /
            _bounded_name(f"mask_{MASK_VERSION}_F{lens_fov_a:g}-{fb:g}"
-                         f"_R{ramp_deg:g}_{w}x{h}{tag}.png"))
+                         f"_R{ramp_deg:g}_{w}x{h}{tag}{prep_tag}.png"))
     if dst.exists():
+        try:
+            dst.touch()
+        except OSError:
+            pass
         return dst
     if polylines is None:
         wgt, _ = blend_weight(w, h, ramp_deg, lens_fov_a, fb)
     else:
         wgt, _ = routed_weight(w, h, ramp_deg, lens_fov_a, fb,
                                polylines=polylines)
+    if rim_trim_bin is not None:
+        wgt = apply_rim_trim(wgt, lens_fov_a, fb, int(rim_trim_bin))
+    if rects:
+        if trim_validity is None:
+            from steadycut.render.nearfield import lens_validity
+            trim_validity = lens_validity(h, w, lens_fov_a, fb)
+        wgt = apply_serving_trim(wgt, rects, trim_validity[0],
+                                 trim_validity[1])
     cv2 = __import__("cv2")
     cv2.imwrite(str(dst), (wgt * 255).astype(np.uint8))
+    _prune_mask_cache()
     return dst
 
 
@@ -1167,8 +1329,330 @@ def load_polylines(path) -> dict | None:
         return None
 
 
+def _merge_rects(rects):
+    """Bounding-box union of overlapping (within feather) rects."""
+    merged = []
+    for (y0, y1, x0, x1) in sorted(rects):
+        hit = None
+        for i, (my0, my1, mx0, mx1) in enumerate(merged):
+            if (y0 <= my1 + 12 and my0 <= y1 + 12
+                    and x0 <= mx1 + 12 and mx0 <= x1 + 12):
+                hit = i
+                break
+        if hit is None:
+            merged.append([y0, y1, x0, x1])
+        else:
+            m = merged[hit]
+            m[0], m[1] = min(m[0], y0), max(m[1], y1)
+            m[2], m[3] = min(m[2], x0), max(m[3], x1)
+    return [tuple(m) for m in merged]
+
+
+SEGMENT_S = 4.0  # cert trim cadence: probes every 1 s inside a <=4 s
+# segment stay inside the +-2 s window a trim rect persists for
+
+PROBE_CACHE_MAX = 32  # bounded in-process probe cache (entries); oldest
+# evicted first. Validity pairs are stored bit-packed (~1/8 the bytes).
+_PROBE_CACHE: dict = {}
+
+
+def _probe_cache_key(source, spec, gain, t, sphere_size, rim_bin):
+    """Probe identity: source + spec/gain/optics + probe instant + size.
+
+    Covers every input that changes the extracted equirect pair or the
+    cert: resolved source path with its (st_mtime_ns, st_size) stamp,
+    lens FOVs, ramp, rim bin, trim_certs flag, seam/polyline id,
+    deflare poly/scale, lens centres, gain, sphere size, and the probe
+    time itself. The mtime/size stamp keeps a file replaced at the
+    same path from serving a replaced file's probes. If the source
+    cannot be stat'ed the key is None: callers skip cache lookup and
+    store entirely rather than keying on path alone (a same-path
+    replacement would then collide). Failed probes are never cached,
+    so a transient extraction failure can succeed on retry.
+    """
+    try:
+        p = Path(source)
+        st = p.stat()
+        src = str(p.resolve())
+    except Exception:
+        return None
+    def _ser(v):
+        if isinstance(v, (list, tuple)):
+            return tuple(_ser(x) for x in v)
+        if isinstance(v, float):
+            return repr(v)
+        return v
+    return (src, (st.st_mtime_ns, st.st_size), float(t), tuple(sphere_size), rim_bin,
+            bool(getattr(spec, "trim_certs", True)),
+            _ser(getattr(spec, "lens_fov_a", None)),
+            _ser(getattr(spec, "lens_fov_b", None)),
+            _ser(getattr(spec, "ramp_deg", None)),
+            _ser(getattr(spec, "seam", None)),
+            _ser(getattr(spec, "seam_path", None)),
+            _ser(getattr(spec, "deflare_poly", None)),
+            _ser(getattr(spec, "deflare_scale", None)),
+            _ser(getattr(spec, "lens_centers", None)),
+            _ser(tuple(gain)) if gain is not None else None)
+
+
+def _probe_cache_get(key, shape):
+    """Cached probe result or None. Validity returned unpacked.
+
+    A None key (unstat-able source) is a miss by construction: the
+    caller probes fresh and _probe_cache_put stores nothing.
+    """
+    if key is None:
+        return None
+    import numpy as np
+    hit = _PROBE_CACHE.get(key)
+    if hit is None:
+        return None
+    validity = None
+    if hit.get("validity_packed") is not None:
+        pa, pb = hit["validity_packed"]
+        h, w = shape
+        validity = (np.unpackbits(pa)[:h * w].reshape(h, w).astype(bool),
+                    np.unpackbits(pb)[:h * w].reshape(h, w).astype(bool))
+    return {"rects": [tuple(r) for r in hit["rects"]],
+            "spans": [dict(s) for s in hit["spans"]],
+            "validity": validity}
+
+
+def _probe_cache_put(key, rects, spans, validity):
+    if key is None:  # unstat-able source: no-cache (see _probe_cache_key)
+        return
+    import numpy as np
+    packed = None
+    if validity is not None:
+        packed = (np.packbits(np.asarray(validity[0], bool).ravel()),
+                  np.packbits(np.asarray(validity[1], bool).ravel()))
+    _PROBE_CACHE[key] = {"rects": [tuple(r) for r in rects],
+                         "spans": [dict(s) for s in spans],
+                         "validity_packed": packed}
+    while len(_PROBE_CACHE) > PROBE_CACHE_MAX:
+        _PROBE_CACHE.pop(next(iter(_PROBE_CACHE)), None)
+
+
+def segment_trim_masks(source, spec, gain, start, duration, fps,
+                       sphere_size=(2048, 1024)):
+    """Serving mask for a render window, cert-trimmed per <=4 s segment.
+
+    Wraps the existing bake cadence instead of segmenting the render:
+    the lens tracks, deflare/rim carrier and reframe still run as one
+    ffmpeg invocation over [start, start+duration]; only the mask
+    changes per segment. <=4 s windows return one trimmed mask PNG.
+    Longer windows return a lossless (ffv1) mask track at the source
+    frame rate whose frames carry each segment's mask in order, so
+    maskedmerge consumes the same sequence the framesync pairs with
+    output frames (frame 0 = window start, the snapped bake start the
+    caller passes in). PTS/fps/resolution of the render are untouched.
+
+    `start` is the EFFECTIVE SNAPPED bake start (the frame the bake
+    actually begins on), never the raw requested seek: segment edges
+    and probe instants are measured from it. `start=None` means the
+    bake begins at frame 0, i.e. effective start 0.0 -- it must never
+    be read as a representative-frame guess (a 5.0 default
+    would mis-time every probe/edge of an unbounded-start bake by 5 s).
+    A negative start has no bake-relative meaning and is refused
+    loudly (ValueError) rather than silently clamped.
+
+    Probe results are cached in-process (PROBE_CACHE_MAX entries,
+    keyed by _probe_cache_key: source path+mtime/size stamp, spec
+    identity incl rim bin / trim_certs / FOVs, gain, size, probe t;
+    an unstat-able source skips the cache; validity bit-packed).
+    A repeated segment or re-render in the same process reuses the
+    cached rects/spans/validity instead of re-extracting (~seconds
+    per probe of ffmpeg seek + v360). Failed probes are not cached.
+
+    Per segment: probe instants on a 1 s grid inside the segment
+    (s0+0.5, +1.5, ...). A single instant is not enough -- auto_repair
+    span actions flip between instants a second apart (the corridor
+    double gates warp+trim+patch at its bake instant and fragments
+    into skipped spans 0.5 s later), so the segment mask carries the
+    union of gated rects over the probes, overlapping rects merged
+    to their bounding box. Each probe: lens_equirects at serving
+    optics + auto_repair cert detection (the stills repair entry
+    point, detection only -- the stills merge itself is never run
+    here); gated spans (warp+trim+patch, trim-only) become trim
+    rects with the first successful probe's eroded colour validity
+    restoring coverage-invalid pixels inside the rects. Skipped
+    spans never trim. Rim trim (spec.rim_trim_bin) rides every
+    segment mask.
+
+    Failure mode (explicit, never a silent untrimmed bake): if every
+    probe in a segment fails (eq extraction or cert), a loud WARNING
+    prints, the segment's failed status is recorded in the info
+    dict, and that segment falls back to the rim-trimmed routed mask
+    without cert rects. Returns (mask_path, info) where info is
+    JSON-safe and caller records it in the bake cert.
+    """
+    import math
+    import tempfile
+    from fractions import Fraction
+
+    import numpy as np
+
+    fa, fb = spec.lens_fov_a, spec.lens_fov_b
+    rim_bin = getattr(spec, "rim_trim_bin", 92)
+    w, h = sphere_size
+    info = {"rim_trim_bin": rim_bin, "cadence_s": SEGMENT_S,
+            "trim_certs": bool(getattr(spec, "trim_certs", True)),
+            "segments": [], "probe_cache": {"hits": 0, "misses": 0}}
+    # Effective snapped bake start: None = bake from frame 0 (0.0);
+    # never a representative-frame guess. Negative is refused loudly.
+    if start is None:
+        start0 = 0.0
+    else:
+        start0 = float(start)
+        if start0 < 0:
+            raise ValueError(
+                f"segment_trim_masks start must be the >=0 snapped bake "
+                f"start (None = frame 0), got {start0!r}")
+    info["start"] = start0
+    polys = None
+    if getattr(spec, "seam", None) == "routed" and spec.seam_path:
+        try:
+            polys = load_polylines(spec.seam_path)
+        except Exception:
+            polys = None
+
+    def base_mask(rects=(), validity=None):
+        return mask_path(fa, spec.ramp_deg, w, h, fb, polylines=polys,
+                         rim_trim_bin=rim_bin,
+                         trim_rects=rects, trim_validity=validity)
+
+    if duration is None or float(duration) <= 0:
+        info.update({"applied": False,
+                     "reason": "no bounded duration: cert trim skipped"})
+        return base_mask(), info
+    end = start0 + float(duration)
+    bounds = []
+    t = start0
+    while t < end - 1e-9:
+        bounds.append((t, min(t + SEGMENT_S, end)))
+        t += SEGMENT_S
+    from steadycut.render.sphere_maps import blend_weight, routed_weight
+    if polys is not None:
+        det_wgt, _ = routed_weight(w, h, spec.ramp_deg, fa, fb,
+                                   polylines=polys)
+    else:
+        det_wgt, _ = blend_weight(w, h, spec.ramp_deg, fa, fb)
+    seg_masks = []
+    for (s0, s1) in bounds:
+        entry = {"t0": s0, "t1": s1, "t_mid": (s0 + s1) / 2, "rects": [],
+                 "status": "ok", "rim_trim_bin": rim_bin,
+                 "probes": []}
+        probes = []
+        off = 0.5
+        while s0 + off < s1 - 0.05:
+            probes.append(s0 + off)
+            off += 1.0
+        if not probes:
+            probes = [(s0 + s1) / 2]
+        gated, validity, failures = [], None, []
+        for t_probe in probes:
+            pentry = {"t": t_probe, "status": "ok", "gated_rects": []}
+            cache_key = _probe_cache_key(source, spec, gain, t_probe,
+                                         sphere_size, rim_bin)
+            cached = _probe_cache_get(cache_key, (h, w))
+            if cached is not None:
+                info["probe_cache"]["hits"] += 1
+                pentry["cached"] = True
+                pentry["gated_rects"] = [list(r) for r in cached["rects"]]
+                pentry["spans"] = cached["spans"]
+                gated.extend(cached["rects"])
+                if validity is None and cached["validity"] is not None:
+                    validity = cached["validity"]
+                entry["probes"].append(pentry)
+                continue
+            info["probe_cache"]["misses"] += 1
+            try:
+                from steadycut.render.nearfield import (auto_repair,
+                                                        eroded_validity,
+                                                        lens_validity)
+                with tempfile.TemporaryDirectory() as tmp:
+                    eq_a, eq_b = lens_equirects(
+                        source, spec, gain, t_probe, tmp,
+                        sphere_size=sphere_size)
+                ea = np.asarray(eq_a, dtype=np.uint8)
+                eb = np.asarray(eq_b, dtype=np.uint8)
+                if (ea.size == 0 or eb.size == 0 or not ea.any()
+                        or not eb.any()):
+                    raise ValueError("zero usable eq frames")
+                _, cert = auto_repair(ea, eb, det_wgt, fa, fb)
+                prects = [tuple(int(v) for v in sp["rect"])
+                          for sp in cert.get("spans", [])
+                          if sp.get("action") in ("warp+trim+patch",
+                                                  "trim-only")]
+                pentry["gated_rects"] = [list(r) for r in prects]
+                pentry["spans"] = [
+                    {"rect": [int(v) for v in sp["rect"]],
+                     "action": sp.get("action"), "dx": sp.get("dx")}
+                    for sp in cert.get("spans", [])]
+                gated.extend(prects)
+                model_a, model_b = lens_validity(h, w, fa, fb)
+                probe_validity = (
+                    eroded_validity(ea.mean(axis=2), color=ea)
+                    & model_a,
+                    eroded_validity(eb.mean(axis=2), color=eb)
+                    & model_b)
+                if validity is None:
+                    validity = probe_validity
+                _probe_cache_put(cache_key, prects, pentry["spans"],
+                                 probe_validity)
+            except Exception as exc:
+                pentry["status"] = f"failed: {exc}"
+                failures.append(str(exc))
+            entry["probes"].append(pentry)
+        rects = _merge_rects(gated)
+        if not entry["probes"] or all(
+                p["status"] != "ok" for p in entry["probes"]):
+            print(f"CLI| WARNING segment cert t={s0:.1f}-{s1:.1f} failed "
+                  f"at every probe ({failures[0] if failures else 'no probes'}); "
+                  f"segment uses the rim-trimmed routed mask without "
+                  f"cert trim")
+            entry["status"] = f"failed: {failures[0] if failures else 'no probes'}"
+            rects, validity = [], None
+        entry["rects"] = [list(r) for r in rects]
+        seg_masks.append(base_mask(rects, validity))
+        info["segments"].append(entry)
+    info["probe_cache"]["size"] = len(_PROBE_CACHE)
+    info["applied"] = True
+    if len(seg_masks) == 1:
+        return seg_masks[0], info
+    fps_f = float(Fraction(str(fps))) if "/" in str(fps) else float(fps)
+    total = int(math.ceil(float(duration) * fps_f)) + 5 + 30
+    counts, prev = [], 0
+    for i in range(len(bounds)):
+        edge = (total if i == len(bounds) - 1
+                else int(round((bounds[i + 1][0] - start0) * fps_f)))
+        counts.append(edge - prev)
+        prev = edge
+    import hashlib
+    key_src = "|".join(f"{m.name}:{c}" for m, c in zip(seg_masks, counts))
+    key = hashlib.sha1(f"{key_src}|{fps}".encode()).hexdigest()[:16]
+    dst = cache_dir() / _bounded_name(f"maskseg_{key}.mkv")
+    if not dst.exists():
+        args = ["ffmpeg", "-hide_banner", "-v", "error", "-y"]
+        for mp in seg_masks:
+            args += ["-loop", "1", "-framerate", str(fps), "-i", str(mp)]
+        fc = "".join(
+            f"[{i}:v]trim=end_frame={c},setpts=PTS-STARTPTS[v{i}];"
+            for i, c in enumerate(counts))
+        fc += ("".join(f"[v{i}]" for i in range(len(counts)))
+               + f"concat=n={len(counts)}:v=1:a=0,format=gray[s]")
+        args += ["-filter_complex", fc, "-map", "[s]",
+                 "-c:v", "ffv1", str(dst)]
+        subprocess.run(args, check=True)
+        _prune_mask_cache()
+    info["mask_frames"] = counts
+    info["mask_track"] = dst.name
+    return dst, info
+
+
 def sphere_filtergraph(spec: StitchSpec, gain: tuple,
-                       sphere_size=(2048, 1024), tone=None) -> tuple[str, Path]:
+                       sphere_size=(2048, 1024), tone=None,
+                       mask_override: Path | None = None) -> tuple[str, Path]:
     """Two-pass sphere assembly over BAKED lens tracks (see bake_lens_tracks:
     deflare + gain already applied). Inputs: [0:v] lens A equirect source,
     [1:v] lens B equirect source, [2:v] ramp mask. Each lens is projected
@@ -1183,8 +1667,12 @@ def sphere_filtergraph(spec: StitchSpec, gain: tuple,
     polys = None
     if getattr(spec, "seam", "meridian") == "routed" and spec.seam_path:
         polys = load_polylines(spec.seam_path)
-    mask = mask_path(spec.lens_fov_a, spec.ramp_deg, w, h, spec.lens_fov_b,
-                     polylines=polys)
+    # mask_override: a per-segment cert-trimmed mask (PNG or mask track)
+    # from segment_trim_masks; default builds the rim-trimmed routed mask.
+    mask = mask_override or mask_path(
+        spec.lens_fov_a, spec.ramp_deg, w, h, spec.lens_fov_b,
+        polylines=polys,
+        rim_trim_bin=getattr(spec, "rim_trim_bin", 92))
     gb, gg, gr = gain
     fg = (
         f"[0:v]v360=input=fisheye:output=e:ih_fov={spec.lens_fov_a}"

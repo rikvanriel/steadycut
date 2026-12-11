@@ -298,6 +298,20 @@ def build_command_file(path: list[ControlPoint], per_frame: bool = True,
     return "\n".join(lines) + "\n"
 
 
+def mask_input_args(mask_path, fps):
+    """ffmpeg input args for the sphere mask ([2:v] in the blend graph).
+
+    A still mask PNG rides looped at the video rate; a per-segment
+    mask track (segment_trim_masks, ffv1 video at the source rate,
+    frame 0 = window start) rides as a plain video input -- `-loop`
+    is an image2 input option and ffmpeg refuses it on video files.
+    """
+    p = Path(mask_path)
+    if p.suffix.lower() == ".png":
+        return ["-loop", "1", "-framerate", str(fps), "-i", str(p)]
+    return ["-i", str(p)]
+
+
 def render(
     source: str | Path,
     output: str | Path,
@@ -428,8 +442,31 @@ def render(
             t_rep = start if start is not None else 5.0
             tone, tone_info = tone_fields(str(source), stitch, gain,
                                           t_rep, sphere_size)
+        serving_prep = None
+        mask_override = None
+        if dry_run:
+            serving_prep = {"dry_run": True,
+                            "rim_trim_bin": getattr(stitch,
+                                                     "rim_trim_bin", 92)}
+        elif getattr(stitch, "trim_certs", True):
+            from steadycut.render.stitch import segment_trim_masks
+            # Effective snapped bake start: `start` was already snapped
+            # to the frame grid above; None = bake from frame 0 (0.0),
+            # never a representative-frame guess. Segment edges and
+            # cert probes are bake-relative to this instant.
+            effective_start = (snap_to_frame(start, source)
+                               if start is not None else 0.0)
+            mask_override, serving_prep = segment_trim_masks(
+                str(source), stitch, gain, effective_start, duration,
+                f"{source_fps(str(source)):g}", sphere_size)
+        else:
+            serving_prep = {"applied": False,
+                            "reason": "trim_certs off",
+                            "rim_trim_bin": getattr(stitch,
+                                                    "rim_trim_bin", 92)}
         sfg, mask_path = sphere_filtergraph(stitch, gain, sphere_size,
-                                            tone=tone)
+                                            tone=tone,
+                                            mask_override=mask_override)
         if dry_run:
             lens_a = Path("baked-lens-A.mp4")
             lens_b = Path("baked-lens-B.mp4")
@@ -448,6 +485,7 @@ def render(
             "deflare_poly": list(stitch.deflare_poly),
             "deflare_scale": getattr(stitch, "deflare_scale", None),
             "tone": tone_info,
+            "serving_prep": serving_prep,
             "optics_id": getattr(stitch, "optics_id", None),
             "seam": getattr(stitch, "seam", "meridian")}
     else:
@@ -548,10 +586,9 @@ def render(
                 blend_seek += ["-ss", format_ts(snap_to_frame(start, source))]
             if duration is not None:
                 blend_seek += ["-t", format_ts(duration)]
-            args += ["-i", str(lens_a), "-i", str(lens_b),
-                     "-loop", "1", "-framerate",
-                     f"{source_fps(str(source)):g}",
-                     "-i", str(mask_path)]
+            args += ["-i", str(lens_a), "-i", str(lens_b)]
+            args += mask_input_args(mask_path,
+                                    f"{source_fps(str(source)):g}")
             if tone is not None:
                 # tone stills ride as [3:v]..[6:v] (looped, video rate);
                 # the audio source shifts from [3] to [7]
