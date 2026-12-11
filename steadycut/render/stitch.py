@@ -12,6 +12,7 @@ cached under ~/.cache/steadycut/stitch/, and the legacy single-pass path
 stays available via StitchSpec(method="legacy").
 """
 import json
+import shlex
 import subprocess
 import tempfile
 from dataclasses import dataclass, field
@@ -131,27 +132,280 @@ def deflare_frame(lens_fov: float, poly: tuple, scale=1.0,
     Cached per curve+scale.
     """
     import numpy as np
-    import json as _json
-    key = ("_".join(f"{c:g}" for c in poly) + "_x" +
-           (_json.dumps(scale) if isinstance(scale, list)
-            else f"{float(scale):.3f}"))
+    key = _deflare_key(poly, scale)
     dst = cache_dir() / f"deflare_{key}_{size}.png"
     if dst.exists():
         return dst
+    excess = _deflare_excess(poly, scale, size, center)
+    cv2 = __import__("cv2")
+    img = np.zeros((size, size, 3), np.uint8)
+    img[:, :, 0] = np.clip(excess, 0, 255).astype(np.uint8)
+    cv2.imwrite(str(dst), img)
+    return dst
+
+
+def _deflare_key(poly: tuple, scale) -> str:
+    import json as _json
+    return ("_".join(f"{c:g}" for c in poly) + "_x" +
+            (_json.dumps(scale) if isinstance(scale, list)
+             else f"{float(scale):.3f}"))
+
+
+def _deflare_excess(poly: tuple, scale, size: int, center: float):
+    import numpy as np
     yy, xx = np.mgrid[0:size, 0:size].astype(np.float32)
     r = np.hypot(xx - center, yy - center) / center
     base = np.polyval(np.array(poly), np.clip(r, 0, 1.05))
     if isinstance(scale, list):
         s = np.interp(np.clip(r, 0, 1.0) * 10 - 0.5, np.arange(10),
                       np.asarray(scale, float))
-        excess = base * np.clip(s, 0, 2.5)
-    else:
-        excess = float(scale) * base
+        return base * np.clip(s, 0, 2.5)
+    return float(scale) * base
+
+
+# Rim-blue fold: the video bake subtracts a looped deflare carrier per
+# lens; the stills path additionally applies rim_blue_correct (radial
+# B-excess above mid-field baseline) per frame. Folding the measured
+# rim subtract field into that carrier gives the bake the stills rim
+# stage at zero per-frame cost and no graph change. The conversion
+# below mirrors rim_blue_correct exactly (same baseline band, same
+# clip, same radial blur kernel, same radial interp); test_seam_parity
+# pins the folded field against rim_blue_correct itself so the two
+# cannot drift silently. rim.py is untouched by this change.
+RIM_FOLD_MAX = 254  # carrier saturation ceiling (below uint8 max)
+
+
+def _rim_corr_raw(centers, prof):
+    """Unblurred rim correction for one profile, NaN where unmeasured.
+
+    Mirrors rim_blue_correct: baseline is the median profile over
+    centers 0.45..0.7, bins below baseline clip to 0. Returns None
+    when fewer than 8 bins were measured (rim_blue_correct's guard).
+    """
+    import numpy as np
+    centers = np.asarray(centers, float)
+    prof = np.asarray(prof, float)
+    ok = ~np.isnan(prof)
+    if ok.sum() < 8:
+        return None
+    band = ok & (centers > 0.45) & (centers < 0.7)
+    if band.sum() == 0:
+        return None
+    base = float(np.median(prof[band]))
+    corr = np.clip(prof - base, 0, None)
+    corr[~ok] = np.nan
+    return corr
+
+
+def _rim_blur(corr):
+    import numpy as np
+    cv2 = __import__("cv2")
+    filled = np.where(np.isnan(corr), 0.0, corr)
+    return cv2.GaussianBlur(filled.reshape(-1, 1), (1, 3), 0)[:, 0]
+
+
+def rim_subtract_corr(centers, prof):
+    """Blurred rim correction for ONE profile (rim_blue_correct's field).
+
+    Zeros when the profile is unusable, matching rim_blue_correct's
+    early return.
+    """
+    import numpy as np
+    raw = _rim_corr_raw(centers, prof)
+    if raw is None:
+        return np.zeros(len(np.asarray(centers)), float)
+    return _rim_blur(raw)
+
+
+def median_rim_corr(centers, profiles):
+    """Median rim correction over sampled profiles (per lens).
+
+    Per-sample raw corrections are median-combined bin by bin
+    (NaN-aware: a bin unmeasured in one sample does not vote), then
+    blurred once with rim_blue_correct's kernel. A single profile
+    reduces exactly to rim_subtract_corr.
+    """
+    import numpy as np
+    centers = np.asarray(centers, float)
+    raws = [c for c in (_rim_corr_raw(centers, p) for p in profiles)
+            if c is not None]
+    if not raws:
+        return np.zeros(len(centers), float)
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        med = np.nanmedian(np.stack(raws), axis=0)
+    return _rim_blur(med)
+
+
+def rim_field(shape, centers, corr):
+    """Radial rim subtract field over a lens frame (h, w).
+
+    Same geometry as rim_blue_correct: radius normalized by w/2 about
+    (w/2, h/2), correction interpolated over profile centers.
+    """
+    import numpy as np
+    h, w = shape[:2]
+    ys, xs = np.mgrid[0:h, 0:w]
+    r = np.sqrt((xs - w / 2) ** 2 + (ys - h / 2) ** 2) / (w / 2)
+    return np.interp(r.flat, np.asarray(centers, float),
+                     np.asarray(corr, float)).reshape(h, w)
+
+
+def fold_deflare_rim(deflare_excess, rim_sub):
+    """Carrier B plane = deflare + rim, clipped at RIM_FOLD_MAX.
+
+    Returns (uint8 plane, n_clipped) where n_clipped counts pixels
+    whose summed excess exceeded the ceiling; clipping there
+    (never wraparound) keeps a saturated carrier a slightly weaker
+    subtract instead of a blue add.
+    """
+    import numpy as np
+    total = (np.clip(np.asarray(deflare_excess, float), 0, None)
+             + np.clip(np.asarray(rim_sub, float), 0, None))
+    n_clipped = int((total > RIM_FOLD_MAX).sum())
+    plane = np.clip(total, 0, RIM_FOLD_MAX).astype(np.uint8)
+    return plane, n_clipped
+
+
+def _rim_hash(corr, centers) -> str:
+    import hashlib
+    import numpy as np
+    blob = (np.asarray(corr, np.float64).tobytes()
+            + np.asarray(centers, np.float64).tobytes())
+    return hashlib.sha1(blob).hexdigest()[:12]
+
+
+def deflare_rim_frame(lens_fov: float, poly: tuple, scale, rim_corr,
+                      rim_centers, size: int = 2880,
+                      center: float = 1440.0):
+    """Cached deflare carrier with the rim subtract field folded in.
+
+    B channel = deflare excess + rim field, the exact pixel field the
+    bake blend already subtracts. Cache key APPENDS a hash of the rim
+    correction to the plain deflare key, so a pre-fold carrier (or one
+    measured for a different window) can never be reused here.
+    lens_fov is accepted for call-site symmetry with deflare_frame;
+    the radial fields do not depend on it. Returns (path, info) with
+    info["clipped"] the saturated-pixel count (0 in practice; printed
+    by the caller when nonzero). The count is persisted in a sidecar
+    next to the carrier PNG so a cache hit reports the same count;
+    a missing sidecar (carrier cached before sidecars existed)
+    reports 0.
+    """
+    import numpy as np
+    key = _deflare_key(poly, scale)
+    rhash = _rim_hash(rim_corr, rim_centers)
+    dst = cache_dir() / f"deflare_{key}_rim{rhash}_{size}.png"
+    sidecar = dst.with_suffix(".json")
+    if dst.exists():
+        try:
+            clipped = int(json.loads(sidecar.read_text())["clipped"])
+        except (OSError, ValueError, KeyError, TypeError):
+            clipped = 0
+        return dst, {"clipped": clipped, "cached": True,
+                     "rim_hash": rhash}
+    excess = _deflare_excess(poly, scale, size, center)
+    # rim_field centers on (size/2, size/2); center defaults to size/2
+    # for square carriers, matching rim_blue_correct's geometry.
+    field = rim_field((size, size), rim_centers, rim_corr)
+    plane, n_clipped = fold_deflare_rim(excess, field)
     cv2 = __import__("cv2")
     img = np.zeros((size, size, 3), np.uint8)
-    img[:, :, 0] = np.clip(excess, 0, 255).astype(np.uint8)
+    img[:, :, 0] = plane
     cv2.imwrite(str(dst), img)
-    return dst
+    sidecar.write_text(json.dumps({"clipped": n_clipped}))
+    return dst, {"clipped": n_clipped, "rim_hash": rhash,
+                 "rim_max": float(np.max(field)) if field.size else 0.0}
+
+
+def rim_sample_times(start, duration, n: int = 5):
+    """Equispaced measurement instants across a render window.
+
+    Window start inclusive, last sample at (n-1)/n of the window (an
+    extract exactly at window end can miss EOF). Without a duration
+    only the window start is sampled.
+    """
+    start0 = 5.0 if start is None else float(start)
+    if duration is None or float(duration) <= 0:
+        return [start0]
+    return [start0 + float(duration) * i / n for i in range(n)]
+
+
+def measure_rim_corr(source: str, spec, gain: tuple, scl,
+                     start, duration):
+    """Per-lens median rim correction over sampled window frames.
+
+    Measured the stills way (lens_equirects order): lens A with its
+    deflare subtracted, lens B gain-multiplied then deflare-
+    subtracted, rim_profile on each processed frame, median radial
+    correction per lens over the sampled instants (rim_sample_times).
+    Extract failures skip that instant but never vanish: usable
+    frames short of the sampled instants print a CLI| WARNING naming
+    lens and counts, and a lens with no usable frame raises (parity
+    with lens_equirects) instead of baking a zero fold under a fresh
+    _rim key. Returns (centers, corr_a, corr_b, info).
+    """
+    import numpy as np
+    from steadycut.render.rim import rim_profile
+    centers = 0.5 * (np.linspace(0, 1.02, 97)[:-1]
+                     + np.linspace(0, 1.02, 97)[1:])
+    times = rim_sample_times(start, duration)
+    profs = {"A": [], "B": []}
+    if not isinstance(scl, (tuple, list)):
+        scl = (float(scl), float(scl))
+    gain_arr = np.array(gain, np.float32)
+    planes = {}
+    cv2 = __import__("cv2")
+    for tag, fov, s in (("A", spec.lens_fov_a, scl[0]),
+                        ("B", spec.lens_fov_b, scl[1])):
+        p = deflare_frame(fov, spec.deflare_poly, s)
+        planes[tag] = cv2.imread(str(p))[:, :, 0].astype(np.float32)
+    with tempfile.TemporaryDirectory() as tmp:
+        for t in times:
+            frames = {}
+            for trk, tag in ((0, "A"), (1, "B")):
+                out = f"{tmp}/{tag}_{t:.3f}.png"
+                try:
+                    subprocess.run(
+                        f"ffmpeg -hide_banner -v error -ss {t} "
+                        f"-i {shlex.quote(source)} -map 0:v:{trk} "
+                        f"-frames:v 1 -y {out}", shell=True, check=True,
+                        timeout=120)
+                    frames[tag] = cv2.imread(out)
+                except Exception:
+                    frames[tag] = None
+            if frames["A"] is None or frames["B"] is None:
+                continue
+            for tag in ("A", "B"):
+                img = frames[tag].astype(np.float32)
+                plane = planes[tag]
+                if plane.shape[:2] != img.shape[:2]:
+                    plane = cv2.resize(plane, (img.shape[1],
+                                               img.shape[0]))
+                if tag == "B":
+                    img = np.clip(img * gain_arr, 0, 255)
+                img[:, :, 0] = np.clip(img[:, :, 0] - plane, 0, 255)
+                _, prof = rim_profile(img.astype(np.uint8))
+                profs[tag].append(prof)
+    unusable = []
+    for tag in ("A", "B"):
+        n = len(profs[tag])
+        if n < len(times):
+            print(f"CLI| WARNING rim measure lens {tag}: usable "
+                  f"frames {n}/{len(times)} sampled instants")
+        if n == 0:
+            unusable.append(tag)
+    if unusable:
+        raise RuntimeError(
+            f"rim measure: no usable frames for lens "
+            f"{'/'.join(unusable)} (0/{len(times)} sampled instants "
+            f"for {source}); refusing to bake a zero rim fold")
+    corr_a = median_rim_corr(centers, profs["A"])
+    corr_b = median_rim_corr(centers, profs["B"])
+    info = {"times": times, "n": [len(profs["A"]), len(profs["B"])],
+            "max": [float(corr_a.max()), float(corr_b.max())]}
+    return centers, corr_a, corr_b, info
 
 
 def measure_deflare_scale(source: str, poly: tuple, t: float = 5.0):
@@ -333,8 +587,19 @@ def bake_lens_tracks(source: str, spec: StitchSpec, gain: tuple,
                                     start if start is not None else 5.0)
     if not isinstance(scl, (tuple, list)):
         scl = (float(scl), float(scl))
-    dbA = deflare_frame(spec.lens_fov_a, spec.deflare_poly, scl[0])
-    dbB = deflare_frame(spec.lens_fov_b, spec.deflare_poly, scl[1])
+    # Rim fold: measure the stills rim correction per lens over this
+    # window and fold it into the deflare carriers below. The graph
+    # is unchanged -- the same looped carriers are blend-subtracted
+    # at the same point, now carrying deflare+rim.
+    centers, corr_a, corr_b, rinfo = measure_rim_corr(
+        source, spec, gain, scl, start, duration)
+    dbA, finfo_a = deflare_rim_frame(spec.lens_fov_a, spec.deflare_poly,
+                                    scl[0], corr_a, centers)
+    dbB, finfo_b = deflare_rim_frame(spec.lens_fov_b, spec.deflare_poly,
+                                    scl[1], corr_b, centers)
+    print(f"CLI| rim fold A n={rinfo['n'][0]} max={rinfo['max'][0]:.1f} "
+          f"B n={rinfo['n'][1]} max={rinfo['max'][1]:.1f} "
+          f"clipped={finfo_a['clipped'] + finfo_b['clipped']}")
     gb, gg, gr = gain
     a_out, b_out = workdir / "lensA.mp4", workdir / "lensB.mp4"
 

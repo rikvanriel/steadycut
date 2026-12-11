@@ -72,6 +72,12 @@ def test_bake_lens_tracks_seek_is_snapped(tmp_path, monkeypatch):
     seen = {}
 
     def fake_run(args, **kwargs):
+        if isinstance(args, str):  # rim-measure frame extract
+            cv2 = __import__("cv2")
+            import numpy as np
+            cv2.imwrite(args.split()[-1],
+                        np.full((64, 64, 3), 170, np.uint8))
+            return
         seen["args"] = args
         return None
 
