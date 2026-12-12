@@ -402,7 +402,9 @@ def warp_consistency(eqA, eqB, span, sx, uniq_min=0.15, mad_max=3.0,
     window; na >= 2 refuses (window is disp+32px wide already)
     (c) disp spread: MAD over span.disps <= mad_max
     (d) flow vote: corridor_flow.block_flow median in span rows must
-    not disagree beyond flow_tol (abstains when no confident blocks)
+    not disagree beyond flow_tol (abstains when no confident blocks);
+    the vote is restricted to the seam corridor (sx +-SCAN_W, the
+    A-side scan domain) so far-field blocks cannot fabricate it
     """
     cv2 = __import__("cv2")
     gA = _gray(np.asarray(eqA)).astype(np.float32)
@@ -435,7 +437,8 @@ def warp_consistency(eqA, eqB, span, sx, uniq_min=0.15, mad_max=3.0,
         H = np.asarray(eqA).shape[0]
         ry0, ry1 = max(0, y0 - 100), min(H, y1 + 100)
         flow, conf = block_flow(np.asarray(eqA)[ry0:ry1],
-                                np.asarray(eqB)[ry0:ry1])
+                                np.asarray(eqB)[ry0:ry1],
+                                seam_x=sx, halfw=SCAN_W)
         sel = np.asarray(flow[y0 - ry0:y1 - ry0, :, 0], float)[np.asarray(
             conf[y0 - ry0:y1 - ry0], float) > 0]
         if sel.size and abs(float(np.median(sel)) - float(span.disp)) \

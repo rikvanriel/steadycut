@@ -91,28 +91,50 @@ def sift_field(A, B, band_h=40, min_n=3, dx_lo=8, dx_hi=150,
 
 
 def block_flow(A, B, bw=48, bh=96, sx=24, sy=48, rx=96, ry=8,
-               min_score=0.75):
+               min_score=0.75, seam_x=None, halfw=None):
     """Block-match A->B flow (float32, px): B_corrected(x) = B(x + flow(x)).
 
     DIS hallucinates on repetitive trunks at 37 px (measured 55.5 px median
     vs 37 truth, vetoed 0.0 conf). Big translated blocks with a mutual gate
-    instead: each block must match back within 4 px. Returns (flow, conf)
-    over the input pair shape; conf = mutual-match score or 0. Unmatched
-    (bland/occluded) blocks stay 0 — compose falls back to plain blend.
-    Search is wide-horizontal (parallax) x narrow-vertical (residue)."""
+    instead: the back-match displacement must be the NEGATIVE of the
+    forward within 4 px (a true match at +mx matches back at -mx;
+    comparing the back-match to 0 rejected every |mx| beyond the
+    tolerance). Returns (flow, conf) over the input pair shape;
+    conf = mutual-match score or 0. Unmatched (bland/occluded) blocks
+    stay 0 -- compose falls back to plain blend. Search is
+    wide-horizontal (parallax) x narrow-vertical (residue), centered on
+    the template center so center displacements of +-rx/+-ry are
+    representable (anchoring the window at the template corner forced
+    every vertical match to ~+bh//2). A peak on the search-window edge
+    is rejected: the true peak may lie outside the window.
+
+    seam_x/halfw restrict block centres to the seam corridor
+    [seam_x-halfw, seam_x+halfw] (halfw default 200, the duplicate-scan
+    width); None searches the full width. Corridor centres keep the
+    full-width grid alignment, so in-corridor votes are unchanged --
+    the restriction only drops the far-field blocks (and their cost).
+    """
     cv2 = __import__("cv2")
     gA = cv2.cvtColor(A, cv2.COLOR_BGR2GRAY).astype(np.float32)
     gB = cv2.cvtColor(B, cv2.COLOR_BGR2GRAY).astype(np.float32)
     H, W = gA.shape
     flow = np.zeros((H, W, 2), np.float32)
     conf = np.zeros((H, W), np.float32)
+    cx_lo, cx_hi = bw // 2, W - bw // 2
+    if seam_x is not None:
+        hw = 200 if halfw is None else int(halfw)
+        lo = max(cx_lo, int(seam_x) - hw)
+        # keep the full-width grid (bw//2 + k*sx) inside the corridor
+        if lo > cx_lo:
+            cx_lo += ((lo - cx_lo + sx - 1) // sx) * sx
+        cx_hi = min(cx_hi, int(seam_x) + hw + 1)
     for cy in range(bh // 2, H - bh // 2, sy):
-        for cx in range(bw // 2, W - bw // 2, sx):
+        for cx in range(cx_lo, cx_hi, sx):
             t = gA[cy - bh // 2:cy + bh // 2, cx - bw // 2:cx + bw // 2]
             if float(t.std()) < 8:
                 continue
-            x0, x1 = max(0, cx - rx), min(W, cx + rx + bw)
-            y0, y1 = max(0, cy - ry), min(H, cy + ry + bh)
+            x0, x1 = max(0, cx - bw // 2 - rx), min(W, cx + bw // 2 + rx)
+            y0, y1 = max(0, cy - bh // 2 - ry), min(H, cy + bh // 2 + ry)
             if x1 - x0 < bw or y1 - y0 < bh:
                 continue  # clipped search smaller than template: skip
             s = gB[y0:y1, x0:x1]
@@ -120,22 +142,30 @@ def block_flow(A, B, bw=48, bh=96, sx=24, sy=48, rx=96, ry=8,
             _, best, _, ml = cv2.minMaxLoc(r)
             if best < min_score:
                 continue
+            if ml[0] <= 0 or ml[1] <= 0 or ml[0] >= r.shape[1] - 1 \
+                    or ml[1] >= r.shape[0] - 1:
+                continue  # search-edge peak: true peak may lie outside
             mx = x0 + ml[0] + bw // 2 - cx
             my = y0 + ml[1] + bh // 2 - cy
-            # mutual gate: B's match must point back within 4 px
+            # mutual gate: B's match must point back to NEGATIVE forward
             tb = gB[cy + my - bh // 2:cy + my + bh // 2,
                     cx + mx - bw // 2:cx + mx + bw // 2]
             if tb.shape != (bh, bw):
                 continue
-            sa = gA[max(0, cy - ry):cy + ry + bh,
-                    max(0, cx - rx):cx + rx + bw]
+            ax0 = max(0, cx - bw // 2 - rx)
+            ay0 = max(0, cy - bh // 2 - ry)
+            sa = gA[ay0:min(H, cy + bh // 2 + ry),
+                    ax0:min(W, cx + bw // 2 + rx)]
             if sa.shape[0] < bh or sa.shape[1] < bw:
                 continue
             rb = cv2.matchTemplate(sa, tb, cv2.TM_CCOEFF_NORMED)
             _, best2, _, ml2 = cv2.minMaxLoc(rb)
-            jx = max(0, cx - rx) + ml2[0] + bw // 2 - (cx + mx)
-            jy = max(0, cy - ry) + ml2[1] + bh // 2 - (cy + my)
-            if abs(jx) > 4 or abs(jy) > 4 or best2 < min_score:
+            if ml2[0] <= 0 or ml2[1] <= 0 or ml2[0] >= rb.shape[1] - 1 \
+                    or ml2[1] >= rb.shape[0] - 1:
+                continue  # search-edge peak: true peak may lie outside
+            jx = ax0 + ml2[0] + bw // 2 - (cx + mx)
+            jy = ay0 + ml2[1] + bh // 2 - (cy + my)
+            if abs(jx + mx) > 4 or abs(jy + my) > 4 or best2 < min_score:
                 continue
             flow[cy - sy // 2:cy + sy // 2,
                  cx - sx // 2:cx + sx // 2] = (mx, my)
