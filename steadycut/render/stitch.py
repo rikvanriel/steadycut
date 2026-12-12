@@ -56,6 +56,16 @@ ROLL_B_SERIAL = "IBMYA2410M3EB5"  # the body ROLL_B_DEG was fitted on
 # yaw=180 exactly, bit-identical to pre-yaw graphs.
 YAW_B_DEG = 0.575
 YAW_B_SERIAL = ROLL_B_SERIAL  # the body YAW_B_DEG was fitted on
+# Seam-azimuth bias (StitchSpec.seam_bias_deg): both seams move toward
+# lens A's territory (seam512 +bias_px, seam1536 -bias_px at build
+# width; delivered A incidence at the seam 90->90-bias, B 90->90+bias),
+# so neither ramp source sits inside its rim fringe. The bias is
+# DERIVED per body from measured rim-fringe onsets in the body's
+# optics profile (rim_onset_a_deg/rim_onset_b_deg) by
+# sphere_maps.derive_seam_bias_deg -- no per-body value or serial
+# lives in code. Bodies without onsets, or with no clean window,
+# keep bias 0.0, the unbiased meridian/routed mask, bit-identical
+# to pre-bias masks.
 # The fitted FOV pair is per-body data for this same bench body.
 # optics_select serves it for FITTED_FOV_SERIAL regardless of any
 # stored registry profile (which stays on disk, superseded, never
@@ -143,6 +153,44 @@ def _yaw_token(yaw_b_deg: float) -> str:
     return f"_yaw{yaw_b_deg:g}" if yaw_b_deg else ""
 
 
+def _seam_bias_token(seam_bias_deg: float) -> str:
+    """Cache-key token for a nonzero seam bias; "" at 0.0 so every
+    default key keeps its pre-bias spelling (yaw_token precedent).
+    Unlike roll/yaw the mask CONTENT moves with the bias, so a stale
+    mask reused under bias would serve the wrong seam silently."""
+    return f"_seambias{seam_bias_deg:g}" if seam_bias_deg else ""
+
+
+def _tone_field_name(stem: str, t: float, tag: str, nm: str,
+                     seam_bias_deg: float) -> str:
+    """Cache filename for one tone-lobe PNG.
+
+    The lobe content moves with the seam bias (blend_weight at the
+    biased meridian), and gains.json maps each bias-specific key
+    to filenames: without the bias token a bias-B run overwrites
+    bias-A's files under the same names, and a later bias-A cache
+    hit hands back B's lobes. The conditional _seambias token
+    (absent at bias 0, so default names keep their pre-bias
+    spelling bit-identical) makes stale cross-reuse impossible.
+    """
+    return (f"tone_{stem}_t{float(t):g}_{tag}_{nm}"
+            f"{_seam_bias_token(seam_bias_deg)}.png")
+
+
+def tone_fit_seam_label(seam_bias_deg: float) -> str:
+    """Cert label for the seam the tone fit ran at.
+
+    tone_fields fits with blend_weight, i.e. at the meridian
+    shifted by the seam bias (never the routed polyline), so the
+    label names exactly that: the derived dose at nonzero bias,
+    plain meridian at 0. No hardcoded dose from an earlier draft.
+    """
+    bias = float(seam_bias_deg or 0.0)
+    if bias:
+        return f"biased-meridian fit (d{bias:g} derived)"
+    return "meridian fit (d0)"
+
+
 @dataclass(frozen=True)
 class StitchSpec:
     """How the sphere is assembled. method="blend" is production."""
@@ -172,6 +220,17 @@ class StitchSpec:
     # to pre-yaw graphs. Sold as a delta so default-0 identity is
     # auditable (roll_b_deg precedent). The serving CLI sets
     # YAW_B_DEG for YAW_B_SERIAL's profile.
+    seam_bias_deg: float = 0.0  # derived seam-azimuth bias (deg toward
+    # lens A's territory: seam512 +bias_px, seam1536 -bias_px at build
+    # width); 0.0 = unbiased meridian/routed mask, bit-identical to
+    # pre-bias masks. Applied as a polyline/meridian offset at every
+    # routed-mask consumer (mask_path, stills, tone, leveling probe,
+    # segment detection), never to the stored router polylines. The
+    # serving CLI derives it per body from the optics profile's rim
+    # onsets (sphere_maps.derive_seam_bias_deg); code carries no
+    # per-body value. A bias outside the coverage-safe range for the
+    # spec's FOV pair is refused loudly at mask build
+    # (sphere_maps.check_seam_bias).
     lens_centers: tuple | None = None  # ((cx0,cy0),(cx1,cy1)) optical centers
     ramp_deg: float = RAMP_DEG
     deflare_poly: tuple = DEFLARE_POLY
@@ -315,7 +374,8 @@ def mask_path(lens_fov_a: float, ramp_deg: float,
               polylines: dict | None = None,
               rim_trim_bin: int | None = 92, trim_rects=(),
               trim_validity=None, roll_b_deg: float = 0.0,
-              yaw_b_deg: float = 0.0) -> Path:
+              yaw_b_deg: float = 0.0,
+              seam_bias_deg: float = 0.0) -> Path:
     """Cached blend ramp mask: 255 at sphere front, 0 at sphere back.
 
     Generated analytically from sphere yaw (sphere_maps.blend_weight), NOT
@@ -347,17 +407,31 @@ def mask_path(lens_fov_a: float, ramp_deg: float,
     is the sphere-frame ramp: seam meridians and sphere yaw do not
     move with B content, so the ramp itself is yaw-invariant -- but
     the serving spec identity differs).
+    seam_bias_deg moves the ramp content itself (polylines offset
+    before hashing, meridians shifted in blend_weight), so it rides
+    the key whenever nonzero and an out-of-coverage bias is refused
+    before any cache lookup: a stale unbiased mask under bias would
+    serve the wrong seam silently. Rim/rect prep applies on top of
+    the biased ramp, so trims follow the biased seam by construction.
     """
-    from steadycut.render.sphere_maps import MASK_VERSION, blend_weight
+    from steadycut.render.sphere_maps import (MASK_VERSION, blend_weight,
+                                              check_seam_bias)
     import numpy as np
-    fb = fov_b if fov_b is not None else LENS_FOV_B
+    fb0 = fov_b if fov_b is not None else LENS_FOV_B
+    check_seam_bias(lens_fov_a, fb0, ramp_deg, seam_bias_deg)
+    fb = fb0
     tag = ""
     if polylines is not None:
-        from steadycut.render.sphere_maps import routed_weight
+        from steadycut.render.sphere_maps import (offset_polylines,
+                                                  routed_weight)
         import hashlib
+        # Hash the BIASED polylines routed_weight will build from, so
+        # the tag names the content actually written (raw polys +
+        # bias would alias a different raw set at bias 0).
+        hashed = offset_polylines(polylines, seam_bias_deg, w)
         key = hashlib.sha1(np.concatenate(
             [np.asarray(v, dtype=np.float32).ravel()
-             for _, v in sorted(polylines.items())]).tobytes()).hexdigest()[:12]
+             for _, v in sorted(hashed.items())]).tobytes()).hexdigest()[:12]
         tag = f"_r{key}"
     prep_tag = ""
     rects = [tuple(int(v) for v in r) for r in trim_rects]
@@ -378,7 +452,8 @@ def mask_path(lens_fov_a: float, ramp_deg: float,
            _bounded_name(f"mask_{MASK_VERSION}_F{lens_fov_a:g}-{fb:g}"
                          f"_R{ramp_deg:g}_{w}x{h}{tag}{prep_tag}"
                          f"{_roll_token(roll_b_deg)}"
-                         f"{_yaw_token(yaw_b_deg)}.png"))
+                         f"{_yaw_token(yaw_b_deg)}"
+                         f"{_seam_bias_token(seam_bias_deg)}.png"))
     if dst.exists():
         try:
             dst.touch()
@@ -386,10 +461,12 @@ def mask_path(lens_fov_a: float, ramp_deg: float,
             pass
         return dst
     if polylines is None:
-        wgt, _ = blend_weight(w, h, ramp_deg, lens_fov_a, fb)
+        wgt, _ = blend_weight(w, h, ramp_deg, lens_fov_a, fb,
+                              seam_bias_deg=seam_bias_deg)
     else:
         wgt, _ = routed_weight(w, h, ramp_deg, lens_fov_a, fb,
-                               polylines=polylines)
+                               polylines=polylines,
+                               seam_bias_deg=seam_bias_deg)
     if rim_trim_bin is not None:
         wgt = apply_rim_trim(wgt, lens_fov_a, fb, int(rim_trim_bin))
     if rects:
@@ -996,7 +1073,9 @@ def sphere_still(source: str, spec: StitchSpec, t: float = 5.0,
                                 keep_dir=keep_equirects_dir,
                                 lens_centers=spec.lens_centers)
         wgt, _ = blend_weight(w, h, spec.ramp_deg, spec.lens_fov_a,
-                                spec.lens_fov_b)
+                                spec.lens_fov_b,
+                                seam_bias_deg=getattr(
+                                    spec, "seam_bias_deg", 0.0))
         if getattr(spec, "seam", "meridian") == "routed":
             # route on uncorrected pixels (texture cost is tone-blind),
             # then every stage below shares the routed weight
@@ -1012,6 +1091,9 @@ def sphere_still(source: str, spec: StitchSpec, t: float = 5.0,
                                 f"(range {p.min():.0f}-{p.max():.0f})"
                                 for s, p in sorted(polys.items())))
             if polys:
+                from steadycut.render.sphere_maps import offset_polylines
+                polys = offset_polylines(
+                    polys, getattr(spec, "seam_bias_deg", 0.0), w)
                 wgt = route_weight(polys, wgt)
         w3 = wgt[:, :, None]
         if ea.shape[:2] != (h, w):
@@ -1042,12 +1124,16 @@ def sphere_still(source: str, spec: StitchSpec, t: float = 5.0,
                 parsed = load_spans(spans) if isinstance(spans, str) else spans
                 img = repair_spans(ea.astype(np.uint8), eb.astype(np.uint8),
                                    wgt, parsed, spec.lens_fov_a,
-                                   spec.lens_fov_b)
+                                   spec.lens_fov_b,
+                                   seam_bias_deg=getattr(
+                                       spec, "seam_bias_deg", 0.0))
                 print(f"CLI| nearfield {len(parsed)} explicit spans repaired")
             else:
                 img_r, ncert = auto_repair(ea.astype(np.uint8),
                                            eb.astype(np.uint8), wgt,
-                                           spec.lens_fov_a, spec.lens_fov_b)
+                                           spec.lens_fov_a, spec.lens_fov_b,
+                                           seam_bias_deg=getattr(
+                                               spec, "seam_bias_deg", 0.0))
                 # None = nothing actionable: keep the multiband img
                 # (auto_repair must never single-band over it).
                 if img_r is not None:
@@ -1060,6 +1146,7 @@ def sphere_still(source: str, spec: StitchSpec, t: float = 5.0,
                              f"F{spec.lens_fov_a:g}-{spec.lens_fov_b:g}"
                              f"{_roll_token(getattr(spec, 'roll_b_deg', 0.0))}"
                              f"{_yaw_token(getattr(spec, 'yaw_b_deg', 0.0))}"
+                             f"{_seam_bias_token(getattr(spec, 'seam_bias_deg', 0.0))}"
                              f"_R{spec.ramp_deg:g}"
                              f"_S{getattr(spec, 'seam', 'meridian')}.png"))
         cv2.imwrite(str(dst), img)
@@ -1177,6 +1264,9 @@ def tone_fields(source: str, spec, gain: tuple, t: float,
     _yb = getattr(spec, "yaw_b_deg", 0.0)
     if _yb:
         key_src += f"|yaw{_yb:g}"
+    _sb = getattr(spec, "seam_bias_deg", 0.0)
+    if _sb:
+        key_src += f"|seambias{_sb:g}"
     try:
         db = None
         cache = cache_dir() / "gains.json"
@@ -1194,7 +1284,9 @@ def tone_fields(source: str, spec, gain: tuple, t: float,
         from steadycut.render.nearfield import (edge_flatten, eroded_validity,
                                                 residual_level)
         wgt, _ = blend_weight(w, h, spec.ramp_deg, spec.lens_fov_a,
-                              spec.lens_fov_b)
+                              spec.lens_fov_b,
+                              seam_bias_deg=getattr(
+                                  spec, "seam_bias_deg", 0.0))
         vA = eroded_validity(ea.mean(axis=2), color=ea)
         vB = eroded_validity(eb.mean(axis=2), color=eb)
         ea2, eb2, einfo = edge_flatten(ea.copy(), eb.copy(), wgt, vA, vB)
@@ -1206,8 +1298,8 @@ def tone_fields(source: str, spec, gain: tuple, t: float,
             for nm, part in (("pos", np.clip(corr, 0, 255)),
                              ("neg", np.clip(-corr, 0, 255))):
                 p = (cache_dir() /
-                     _bounded_name(f"tone_{Path(source).stem}_t{t:g}"
-                                   f"_{tag}_{nm}.png"))
+                     _bounded_name(_tone_field_name(
+                         Path(source).stem, t, tag, nm, _sb)))
                 cv2.imwrite(str(p), part.astype(np.uint8))
                 outs.append(p)
     try:
@@ -1252,13 +1344,16 @@ def measure_step_on_seam(img, seam, plateau=(10, 40), width=2048):
     return [round(float(v), 2) for v in (right - left)]
 
 
-def video_step_probe(eqA, eqB, wgt, seams=(512, 1536), polylines=None):
+def video_step_probe(eqA, eqB, wgt, seams=(512, 1536), polylines=None,
+                     plateau=(10, 40)):
     """Single-band merge of delivered per-lens equirects + step measured
     at the delivered seam. This is the frame the video merge applies
     (single-band maskedmerge), not the multiband still: the step the
     leveling stage must actually correct. Returns ({key: step}, merged).
     Keys are meridian ints, or tuples of the routed polyline (hashable;
-    leveling_frames accepts per-row arrays)."""
+    leveling_frames accepts per-row arrays). plateau forwards to
+    measure_step_on_seam (the CLI narrows it under seam bias so the
+    B-side window stays out of lens B's rim fringe)."""
     import numpy as np
     w3 = np.asarray(wgt, dtype=np.float32)[..., None]
     A = np.asarray(eqA, dtype=np.float32)
@@ -1269,10 +1364,61 @@ def video_step_probe(eqA, eqB, wgt, seams=(512, 1536), polylines=None):
         if polylines and s in polylines:
             poly = np.asarray(polylines[s], dtype=float)
             out[tuple(float(v) for v in poly)] = measure_step_on_seam(
-                merged, poly)
+                merged, poly, plateau=plateau)
         else:
-            out[s] = measure_step_on_seam(merged, s)
+            out[s] = measure_step_on_seam(merged, s, plateau=plateau)
     return out, merged
+
+
+def probe_plateau_for_bias(fov_a: float, fov_b: float, seam_bias_deg: float,
+                           ramp_deg: float = 4.0, w: int = 2048,
+                           onset_a=None, onset_b=None):
+    """Plateau window (inner, outer) px for the biased leveling probe.
+
+    The probe must measure the tone step across the ramp, just
+    outside it. On the rising side the window reaches toward the
+    lens whose incidence grows with the bias (B for positive bias,
+    A for negative), at incidence 90+|bias|+outer_px*360/w. That
+    reach must stay out of two things: the lens's fitted FOV edge
+    (coverage) and its measured rim-fringe onset (past the onset
+    the window reads fringe colour as a tone step and leveling
+    refuses on a healthy seam). So the outer edge is derived from
+    whichever headroom binds first, each with its margin: 1.5 deg
+    inside the fitted FOV edge, and -- when the caller supplies
+    the body's measured onsets -- 0.5 deg inside the rising lens's
+    onset (onsets are threshold crossings with sub-degree scatter;
+    the guard keeps the reach strictly below the onset). The inner
+    edge sits just outside the serving ramp half width. Returns
+    None when no such window exists (bias at a limit): callers
+    refuse rather than measure fringe. At bias 0 the historical
+    (10, 40) stands (this helper is only consulted for nonzero
+    bias); without onset data the FOV-edge rule alone applies.
+    """
+    import math
+
+    if not seam_bias_deg:
+        return (10, 40)
+    px_per_deg = float(w) / 360.0
+    inner = int(math.ceil((float(ramp_deg) / 2.0) * px_per_deg)) + 2
+    bias = abs(float(seam_bias_deg))
+    if seam_bias_deg > 0:
+        fov_head = float(fov_b) / 2.0 - (90.0 + bias)
+        onset = onset_b
+    else:
+        fov_head = float(fov_a) / 2.0 - (90.0 + bias)
+        onset = onset_a
+    outer_deg = fov_head - 1.5
+    if onset is not None:
+        try:
+            onset_head = float(onset) - (90.0 + bias)
+        except (TypeError, ValueError):
+            onset_head = None
+        if onset_head is not None and onset_head == onset_head:
+            outer_deg = min(outer_deg, onset_head - 0.5)
+    outer = int(outer_deg * px_per_deg)
+    if outer < inner + 4:
+        return None
+    return (inner, outer)
 
 
 def measure_step(still_path, width=2048, seams=(512, 1536),
@@ -1292,6 +1438,28 @@ def measure_step(still_path, width=2048, seams=(512, 1536),
         right = np.median(img[:, p1a:p1b].reshape(-1, 3), axis=0)
         out[s] = [round(float(v), 2) for v in (right - left)]
     return out
+
+
+def leveling_fallback_steps(still_path, seam_bias_deg: float = 0.0,
+                            **kw) -> dict:
+    """Fallback tone-step measurement for leveling (meridian still).
+
+    measure_step reads at the unbiased meridians (512/1536,
+    plateau (10, 40)) and leveling_frames feathers at those same
+    columns. Under a nonzero seam bias the delivered seam sits
+    bias_px away, so the fallback would measure the wrong place
+    and paint the correction on the wrong seam. It therefore
+    refuses loudly under bias (ValueError; the CLI cert records
+    leveling not applied) instead of measuring at the unbiased
+    seams. At bias 0 it delegates to measure_step unchanged.
+    """
+    if seam_bias_deg:
+        raise ValueError(
+            f"leveling fallback refused under seam bias "
+            f"{float(seam_bias_deg):g} deg: the meridian fallback "
+            f"measures/feathers at the unbiased seams, not the "
+            f"biased delivered seam")
+    return measure_step(still_path, **kw)
 
 
 STEP_LIMIT_DN = 8.0  # larger means geometry is wrong: fall back, don't paint
@@ -1318,7 +1486,8 @@ def leveling_frames(spec: StitchSpec, steps: dict, size=2880, w=2048,
     import numpy as np
     from steadycut.render.sphere_maps import lens_to_sphere
     cv2 = __import__("cv2")
-    cert = {"seams": {str(k): v for k, v in steps.items()}}
+    cert = {"seams": {str(k): v for k, v in steps.items()},
+            "seam_bias_deg": float(getattr(spec, "seam_bias_deg", 0.0))}
     worst = max(abs(v) for s in steps.values() for v in s)
     if worst > STEP_LIMIT_DN:
         cert.update({"applied": False,
@@ -1370,7 +1539,8 @@ def leveling_frames(spec: StitchSpec, steps: dict, size=2880, w=2048,
     key = (f"{spec.lens_fov_b:g}_oframe2_{len(steps)}seam_{seam_sig}_"
            + "_".join(f"{v:+.1f}" for s in steps.values() for v in s)
            + _roll_token(getattr(spec, "roll_b_deg", 0.0))
-           + _yaw_token(getattr(spec, "yaw_b_deg", 0.0)))
+           + _yaw_token(getattr(spec, "yaw_b_deg", 0.0))
+           + _seam_bias_token(getattr(spec, "seam_bias_deg", 0.0)))
     pp = cache_dir() / _bounded_name(f"level_pos_{key}_{size}.png")
     np_ = cache_dir() / _bounded_name(f"level_neg_{key}_{size}.png")
     cv2.imwrite(str(pp), pos)
@@ -1378,6 +1548,7 @@ def leveling_frames(spec: StitchSpec, steps: dict, size=2880, w=2048,
     cert.update({"applied": True, "worst_dn": round(float(worst), 2)})
     cert["roll_b_deg"] = float(getattr(spec, "roll_b_deg", 0.0))
     cert["yaw_b_deg"] = float(getattr(spec, "yaw_b_deg", 0.0))
+    cert["seam_bias_deg"] = float(getattr(spec, "seam_bias_deg", 0.0))
     return pp, np_, cert
 
 
@@ -1419,7 +1590,8 @@ def sphere_delta_to_lens(spec: StitchSpec, delta, size=2880) -> tuple:
     # frame under a stale name, not a sequential rerun (overwritten anyway).
     key = (f"{spec.lens_fov_b:g}_delta_oframe2_{dw}x{dh}_{size}"
            + _roll_token(getattr(spec, "roll_b_deg", 0.0))
-           + _yaw_token(getattr(spec, "yaw_b_deg", 0.0)))
+           + _yaw_token(getattr(spec, "yaw_b_deg", 0.0))
+           + _seam_bias_token(getattr(spec, "seam_bias_deg", 0.0)))
     pp = cache_dir() / _bounded_name(f"flow_pos_{key}.png")
     nn = cache_dir() / _bounded_name(f"flow_neg_{key}.png")
     cv2.imwrite(str(pp), pos)
@@ -1509,6 +1681,7 @@ def _probe_cache_key(source, spec, gain, t, sphere_size, rim_bin):
             _ser(getattr(spec, "lens_fov_b", None)),
             _ser(getattr(spec, "roll_b_deg", 0.0)),
             _ser(getattr(spec, "yaw_b_deg", 0.0)),
+            _ser(getattr(spec, "seam_bias_deg", 0.0)),
             _ser(getattr(spec, "ramp_deg", None)),
             _ser(getattr(spec, "seam", None)),
             _ser(getattr(spec, "seam_path", None)),
@@ -1622,6 +1795,7 @@ def segment_trim_masks(source, spec, gain, start, duration, fps,
             "trim_certs": bool(getattr(spec, "trim_certs", True)),
             "roll_b_deg": float(getattr(spec, "roll_b_deg", 0.0)),
             "yaw_b_deg": float(getattr(spec, "yaw_b_deg", 0.0)),
+            "seam_bias_deg": float(getattr(spec, "seam_bias_deg", 0.0)),
             "segments": [], "probe_cache": {"hits": 0, "misses": 0}}
     # Effective snapped bake start: None = bake from frame 0 (0.0);
     # never a representative-frame guess. Negative is refused loudly.
@@ -1646,6 +1820,7 @@ def segment_trim_masks(source, spec, gain, start, duration, fps,
                          rim_trim_bin=rim_bin,
                          roll_b_deg=getattr(spec, "roll_b_deg", 0.0),
                          yaw_b_deg=getattr(spec, "yaw_b_deg", 0.0),
+                         seam_bias_deg=getattr(spec, "seam_bias_deg", 0.0),
                          trim_rects=rects, trim_validity=validity)
 
     if duration is None or float(duration) <= 0:
@@ -1661,9 +1836,13 @@ def segment_trim_masks(source, spec, gain, start, duration, fps,
     from steadycut.render.sphere_maps import blend_weight, routed_weight
     if polys is not None:
         det_wgt, _ = routed_weight(w, h, spec.ramp_deg, fa, fb,
-                                   polylines=polys)
+                                   polylines=polys,
+                                   seam_bias_deg=getattr(
+                                       spec, "seam_bias_deg", 0.0))
     else:
-        det_wgt, _ = blend_weight(w, h, spec.ramp_deg, fa, fb)
+        det_wgt, _ = blend_weight(w, h, spec.ramp_deg, fa, fb,
+                                  seam_bias_deg=getattr(
+                                      spec, "seam_bias_deg", 0.0))
     seg_masks = []
     for (s0, s1) in bounds:
         entry = {"t0": s0, "t1": s1, "t_mid": (s0 + s1) / 2, "rects": [],
@@ -1801,7 +1980,8 @@ def sphere_filtergraph(spec: StitchSpec, gain: tuple,
         polylines=polys,
         rim_trim_bin=getattr(spec, "rim_trim_bin", 92),
         roll_b_deg=getattr(spec, "roll_b_deg", 0.0),
-        yaw_b_deg=getattr(spec, "yaw_b_deg", 0.0))
+        yaw_b_deg=getattr(spec, "yaw_b_deg", 0.0),
+        seam_bias_deg=getattr(spec, "seam_bias_deg", 0.0))
     gb, gg, gr = gain
     roll_b = _roll_suffix(getattr(spec, "roll_b_deg", 0.0))
     yaw_b = _yaw_b_param(getattr(spec, "yaw_b_deg", 0.0))

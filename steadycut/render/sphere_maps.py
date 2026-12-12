@@ -53,35 +53,190 @@ def lens_geometry(w=2048, h=1024, fov_a=185.6, fov_b=197.5):
             "valid_b": valid_b, "yaw": np.arctan2(dx, dz)}
 
 
-def blend_weight(w=2048, h=1024, ramp_deg=4.0, fov_a=185.6, fov_b=197.5,
-                 incidence_cap_deg=100.0):
-    """Blend weight 0..1 (1 = lens A) + validity mask.
+def seam_bias_px(seam_bias_deg: float, w: int) -> float:
+    """Seam-bias azimuth in pano pixels at build width w."""
+    return float(seam_bias_deg) * float(w) / 360.0
 
-    Ramp of constant width in sphere yaw around both seam meridians
-    (+-90 deg) — constant pixel width at every latitude, so the pole rows
-    get a hard meridian switch instead of a full-row 0.5 smear. Above the
-    incidence cap the better lens is hard-selected (no rim-vs-rim blend).
-    Where a lens has no pixels the other wins outright (never blend black).
+
+def seam_bias_limits_deg(fov_a: float, fov_b: float,
+                         ramp_deg: float = 4.0) -> tuple[float, float]:
+    """Coverage-safe seam-bias range (lo, hi) in degrees for a FOV pair.
+
+    Positive bias moves both seams toward lens A's territory: A
+    incidence at the seam falls to 90-bias, B rises to 90+bias
+    (delivered frame). The ramp's far edge on the rising side must
+    stay inside that lens's fitted FOV or the ramp blends pixels a
+    lens does not have (validity snapping hardens the ramp edge into
+    a cut), so hi = fov_b/2 - 90 - ramp_deg/2 and lo mirrors it with
+    fov_a. An equal-FOV pair leaves only ~0.8 deg at 185.6/185.6 with
+    a 4 deg ramp: the clean-fringe window is shut there (bias trades
+    one lens's fringe for the other's), which is why stored
+    equal-FOV profiles keep bias 0.
     """
-    g = lens_geometry(w, h, fov_a, fov_b)
-    yaw = g["yaw"]
-    half = np.radians(ramp_deg) / 2.0
-    # signed distance to nearest seam: seams at +-pi/2; A owns |yaw| < pi/2.
-    d = np.abs(np.abs(yaw) - np.pi / 2)
-    side = np.where(np.abs(yaw) < np.pi / 2, 1.0, -1.0)
-    # 0.5 at the seam, full ownership a half-width out.
-    wgt = np.clip(0.5 + side * d / (2 * half), 0, 1)
-    wgt = np.where(d >= half, (side + 1) / 2, wgt)
-    # incidence cap: hard-select where both lenses are deep rim.
+    half_ramp = float(ramp_deg) / 2.0
+    return (-(float(fov_a) / 2.0 - 90.0 - half_ramp),
+            float(fov_b) / 2.0 - 90.0 - half_ramp)
+
+
+def derive_seam_bias_deg(fov_a: float, fov_b: float, onset_a,
+                         onset_b, ramp_deg: float = 4.0) -> float:
+    """Per-body seam bias derived from measured rim-fringe onsets.
+
+    Inputs are per-body profile measurements (rim_onset_a_deg /
+    rim_onset_b_deg: delivered-frame incidence where each lens's rim
+    colour fringe starts, e.g. rim blue excess past a threshold),
+    the served FOV pair, and the ramp. No camera-specific numbers
+    live here: a body with no onset measurement gets bias 0.
+
+    Rule: centring the bias puts the clean window's centre at
+    delta = (onset_b - onset_a)/2 (equal fringe margin both sides).
+    The bias is only served when a clean window exists at all:
+    A-side ramp-max incidence 90-delta+ramp_half must stay below
+    onset_a and B-side 90+delta+ramp_half must stay below onset_b,
+    intersected with the coverage-safe range of
+    seam_bias_limits_deg. An empty window (equal-FOV bodies, where
+    coverage leaves < ramp_half headroom) yields 0 -- no harm, the
+    seams stay at the meridians. The sign flips automatically when
+    onset_a > onset_b. A centre outside the window clamps to the
+    nearest interior edge (small inset, so the ramp edge never sits
+    exactly on an onset or a coverage edge).
+    """
+    if onset_a is None or onset_b is None:
+        return 0.0
+    try:
+        fa, fb = float(fov_a), float(fov_b)
+        oa, ob = float(onset_a), float(onset_b)
+        ramp = float(ramp_deg)
+    except (TypeError, ValueError):
+        return 0.0
+    if not (np.isfinite(fa) and np.isfinite(fb) and np.isfinite(oa)
+            and np.isfinite(ob) and np.isfinite(ramp)):
+        return 0.0
+    # Incidence is an arccos range: an onset outside (0, 180] is not
+    # a measurement (poisoned/mis-scaled profile data) and derives
+    # 0 rather than a bias clamped to the coverage edge off garbage.
+    # A physical onset past a lens's FOV edge (fringe never reached
+    # in view) is inside this range and still clamps via coverage.
+    if not (0.0 < oa <= 180.0 and 0.0 < ob <= 180.0):
+        return 0.0
+    half = ramp / 2.0
+    lo = max(90.0 + half - oa, seam_bias_limits_deg(fa, fb, ramp)[0])
+    hi = min(ob - 90.0 - half, seam_bias_limits_deg(fa, fb, ramp)[1])
+    if hi <= lo:
+        return 0.0
+    centre = (ob - oa) / 2.0
+    inset = min(0.25, (hi - lo) / 4.0)
+    return float(min(max(centre, lo + inset), hi - inset))
+
+
+def check_seam_bias(fov_a: float, fov_b: float, ramp_deg: float,
+                    seam_bias_deg: float) -> None:
+    """Refuse a seam bias outside the coverage-safe range, loudly.
+
+    0.0 always passes (the uncorrected path). Any other value beyond
+    seam_bias_limits_deg raises ValueError: serving a ramp whose far
+    edge falls outside a lens's fitted FOV would silently harden
+    into a cut plus smear.
+    """
+    if not seam_bias_deg:
+        return
+    lo, hi = seam_bias_limits_deg(fov_a, fov_b, ramp_deg)
+    if seam_bias_deg < lo or seam_bias_deg > hi:
+        raise ValueError(
+            f"seam_bias_deg {seam_bias_deg:g} outside coverage-safe "
+            f"range [{lo:g}, {hi:g}] for FOV {fov_a:g}/{fov_b:g} "
+            f"ramp {ramp_deg:g}: ramp edge would leave a lens's "
+            f"fitted coverage")
+
+
+def offset_polylines(polylines: dict | None, seam_bias_deg: float,
+                     w: int) -> dict | None:
+    """Shift routed seam polylines by the seam bias at width w.
+
+    Seam keys below the panorama midpoint move +bias_px, keys above
+    move -bias_px: both seams move toward lens A's territory (A owns
+    the delivered centre half), so A incidence at each seam falls by
+    the bias and B incidence rises by it. Keys are the meridian
+    columns (512/1536 at w=2048). Returns a new dict; the router's
+    stored polylines are never mutated (the .npz stays unbiased, the
+    offset applies at every mask consumer). Values wrap modulo w.
+    """
+    import numpy as np
+    if polylines is None:
+        return None
+    if not seam_bias_deg:
+        return dict(polylines)
+    px = seam_bias_px(seam_bias_deg, w)
+    out = {}
+    for k, v in polylines.items():
+        sgn = 1.0 if float(k) < w / 2.0 else -1.0
+        out[k] = (np.asarray(v, dtype=float) + sgn * px) % float(w)
+    return out
+
+
+def _validity_forcing(wgt, g, fov_a, fov_b, incidence_cap_deg,
+                      seam_bias_deg):
+    """Apply the incidence cap + lens-validity forcing to a ramp.
+
+    At bias 0 this is the historical analytic-frame forcing byte for
+    byte. A nonzero bias moves the ramp into the band where the
+    analytic frame's validity labels (FOVs swapped against the
+    delivered tracks: analytic inc_a is delivered B incidence at
+    fov_a) would hard-cut the ramp at the biased centre, so the
+    biased path forces on delivered-frame validity instead: lens A
+    (track 0, fov_a, axis at w/2) invalid shows B, lens B (track 1,
+    fov_b, axis at 0) invalid shows A. Delivered incidences are the
+    analytic pair swapped (lens_geometry inc_a == delivered inc_b).
+    """
+    import numpy as np
     cap = np.radians(incidence_cap_deg)
     better_a = g["inc_a"] <= g["inc_b"]
     wgt = np.where(np.minimum(g["inc_a"], g["inc_b"]) > cap,
                    better_a.astype(float), wgt)
-    # validity: never blend pixels a lens does not have.
+    if seam_bias_deg:
+        valid_a = g["inc_b"] <= np.radians(fov_a) / 2
+        valid_b = g["inc_a"] <= np.radians(fov_b) / 2
+        wgt = np.where(~valid_a, 1.0, wgt)
+        wgt = np.where(~valid_b, 0.0, wgt)
+        wgt = np.where(~valid_a & ~valid_b, 0.0, wgt)
+        return wgt, valid_a | valid_b
     wgt = np.where(~g["valid_a"], 0.0, wgt)
     wgt = np.where(~g["valid_b"], 1.0, wgt)
     wgt = np.where(~g["valid_a"] & ~g["valid_b"], 0.0, wgt)
-    valid = g["valid_a"] | g["valid_b"]
+    return wgt, g["valid_a"] | g["valid_b"]
+
+
+def blend_weight(w=2048, h=1024, ramp_deg=4.0, fov_a=185.6, fov_b=197.5,
+                 incidence_cap_deg=100.0, seam_bias_deg=0.0):
+    """Blend weight 0..1 (1 = lens A) + validity mask.
+
+    Ramp of constant width in sphere yaw around both seam meridians
+    (+-90 deg) — constant pixel width at every latitude, so the pole
+    rows get a hard meridian switch instead of a full-row 0.5 smear. Above the
+    incidence cap the better lens is hard-selected (no rim-vs-rim blend).
+    Where a lens has no pixels the other wins outright (never blend black).
+
+    seam_bias_deg moves both seam meridians toward lens A's
+    territory (seam at w/4 +bias_px, seam at 3w/4 -bias_px in the
+    delivered array frame, so delivered A incidence at the seam
+    falls to 90-bias). 0.0 is the historical meridian ramp,
+    byte-identical. A bias outside the coverage-safe range for the
+    FOV pair raises (check_seam_bias).
+    """
+    check_seam_bias(fov_a, fov_b, ramp_deg, seam_bias_deg)
+    g = lens_geometry(w, h, fov_a, fov_b)
+    yaw = g["yaw"]
+    half = np.radians(ramp_deg) / 2.0
+    seam = np.pi / 2 + np.radians(seam_bias_deg)
+    # signed distance to nearest seam: seams at +-seam; A owns
+    # |yaw| < seam in the array frame (bias 0: |yaw| < pi/2).
+    d = np.abs(np.abs(yaw) - seam)
+    side = np.where(np.abs(yaw) < seam, 1.0, -1.0)
+    # 0.5 at the seam, full ownership a half-width out.
+    wgt = np.clip(0.5 + side * d / (2 * half), 0, 1)
+    wgt = np.where(d >= half, (side + 1) / 2, wgt)
+    wgt, valid = _validity_forcing(wgt, g, fov_a, fov_b,
+                                   incidence_cap_deg, seam_bias_deg)
     return wgt.astype(np.float32), valid
 
 
@@ -144,7 +299,8 @@ def lens_to_sphere(fov, size=2880, w=2048, h=1024, back=False,
 
 
 def routed_weight(w=2048, h=1024, ramp_deg=4.0, fov_a=185.6, fov_b=197.5,
-                  incidence_cap_deg=100.0, polylines=None, corridor_px=64):
+                  incidence_cap_deg=100.0, polylines=None, corridor_px=64,
+                  seam_bias_deg=0.0):
     """Incidence weight gated by routed corridors (Task 3.2).
 
     Routing gates incidence, never replaces it: the ramp is recentered on
@@ -152,18 +308,28 @@ def routed_weight(w=2048, h=1024, ramp_deg=4.0, fov_a=185.6, fov_b=197.5,
     better-hemisphere lens is hard-selected. Meridian polylines reproduce
     blend_weight byte-identically (pinned). polylines: {512: arr(1024,),
     1536: arr} in pano-x at width w, or None for both-meridian.
+
+    seam_bias_deg offsets the polylines (offset_polylines) and, for
+    the meridian case, the seam meridians themselves, all toward lens
+    A's territory; the side boundary moves with the bias so the ramp
+    stays monotone across the biased centre (at bias 0 every rule
+    here is the historical one, byte-identical). Validity forcing
+    follows _validity_forcing.
     """
+    check_seam_bias(fov_a, fov_b, ramp_deg, seam_bias_deg)
     g = lens_geometry(w, h, fov_a, fov_b)
     yaw = g["yaw"]
     half = np.radians(ramp_deg) / 2.0
+    seam = np.pi / 2 + np.radians(seam_bias_deg)
     yaw_px = ((yaw / (2 * np.pi)) % 1.0) * w  # 0..w, 0 = front
-    side = np.where(np.abs(yaw) < np.pi / 2, 1.0, -1.0)
+    side = np.where(np.abs(yaw) < seam, 1.0, -1.0)
     if polylines is None:
         # meridian distances in yaw radians: identical to blend_weight
         # (pinned byte-identical); pixel distances would need a 2π/w scale.
-        d = np.minimum(np.abs(np.abs(yaw) - np.pi / 2),
-                       np.pi - np.abs(np.abs(yaw) - np.pi / 2))
+        d = np.minimum(np.abs(np.abs(yaw) - seam),
+                       np.pi - np.abs(np.abs(yaw) - seam))
     else:
+        polylines = offset_polylines(polylines, seam_bias_deg, w)
         d = np.full((h, w), np.inf)
         for s, arr in polylines.items():
             rows = np.clip((np.arange(h) * len(arr) // h), 0, len(arr) - 1)
@@ -172,14 +338,8 @@ def routed_weight(w=2048, h=1024, ramp_deg=4.0, fov_a=185.6, fov_b=197.5,
             d = np.minimum(d, dd)
     wgt = np.clip(0.5 + side * d / (2 * half), 0, 1)
     wgt = np.where(d >= half, (side + 1) / 2, wgt)
-    cap = np.radians(incidence_cap_deg)
-    better_a = g["inc_a"] <= g["inc_b"]
-    wgt = np.where(np.minimum(g["inc_a"], g["inc_b"]) > cap,
-                   better_a.astype(float), wgt)
-    wgt = np.where(~g["valid_a"], 0.0, wgt)
-    wgt = np.where(~g["valid_b"], 1.0, wgt)
-    wgt = np.where(~g["valid_a"] & ~g["valid_b"], 0.0, wgt)
-    valid = g["valid_a"] | g["valid_b"]
+    wgt, valid = _validity_forcing(wgt, g, fov_a, fov_b,
+                                   incidence_cap_deg, seam_bias_deg)
     return wgt.astype(np.float32), valid
 
 

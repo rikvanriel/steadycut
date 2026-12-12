@@ -721,6 +721,7 @@ def main(argv=None) -> int:
     from steadycut.render.stitch import StitchSpec
     stitch = StitchSpec(method=a.stitch)
     fresh_fit = None
+    rim_onsets = {}  # per-body measured onsets behind seam_bias_deg
     if a.stitch == "blend":
         import dataclasses
         # Per-recording optics: serial -> profile -> spec. No serial (model
@@ -766,6 +767,22 @@ def main(argv=None) -> int:
             if yaw_b:
                 stitch = dataclasses.replace(
                     stitch, yaw_b_deg=float(yaw_b))
+            # Seam bias is DERIVED per body from the profile's
+            # measured rim onsets (rim_onset_a_deg/rim_onset_b_deg)
+            # and served FOV pair -- generic code, per-body profile
+            # data. A profile without onsets derives 0.0 (unbiased
+            # seams, no harm); an empty clean window also derives
+            # 0.0. A stored seam_bias_deg field is never trusted:
+            # the derivation recomputes from onsets so the served
+            # bias stays auditable from its inputs.
+            from steadycut.render.optics_select import derive_seam_bias
+            seam_bias = derive_seam_bias(prof, ramp_deg=stitch.ramp_deg)
+            for _k in ("rim_onset_a_deg", "rim_onset_b_deg"):
+                if prof.get(_k) is not None:
+                    rim_onsets[_k] = float(prof[_k])
+            if seam_bias:
+                stitch = dataclasses.replace(
+                    stitch, seam_bias_deg=float(seam_bias))
             optics_name = (prof.get("id") or prof.get("fov_source")
                            or "fresh fit")
             print(f"CLI| optics {optics_name} (fresh={fresh_fit})")
@@ -776,6 +793,9 @@ def main(argv=None) -> int:
                                                   0.0)),
                       "yaw_b_deg": float(getattr(stitch, "yaw_b_deg",
                                                  0.0)),
+                      "seam_bias_deg": float(getattr(
+                          stitch, "seam_bias_deg", 0.0)),
+                      **rim_onsets,
                       "lens_fov_a": float(stitch.lens_fov_a),
                       "lens_fov_b": float(stitch.lens_fov_b),
                       # Absent fov_source = the spec's global defaults
@@ -819,7 +839,9 @@ def main(argv=None) -> int:
                    for s, p in polys.items()}
             stitch = dataclasses.replace(stitch, seam="routed",
                                          seam_path=str(save_polylines(polys)))
-            cert["seam"] = {"mode": "routed", "max_dev_px": dev}
+            cert["seam"] = {"mode": "routed", "max_dev_px": dev,
+                            "bias_deg": float(getattr(
+                                stitch, "seam_bias_deg", 0.0))}
             print(f"CLI| seam routed dev={dev}")
         except Exception as exc:
             cert["seam"] = {"mode": "meridian",
@@ -833,7 +855,7 @@ def main(argv=None) -> int:
         try:
             from steadycut.render.stitch import (leveling_frames,
                                                  load_polylines,
-                                                 measure_step, sphere_still,
+                                                 sphere_still,
                                                  video_step_probe)
             from steadycut.render.sphere_maps import blend_weight
             if eqdir is None or not (eqdir / "eqA.png").exists():
@@ -852,13 +874,14 @@ def main(argv=None) -> int:
             # probe falls back to the uncorrected frame with a note.
             tone = None
             try:
-                from steadycut.render.stitch import (measure_gain,
-                                                     tone_fields)
+                from steadycut.render.stitch import (
+                    measure_gain, tone_fields, tone_fit_seam_label)
                 gain_blend = measure_gain(a.source, float(a.start))
                 tone, tone_info = tone_fields(a.source, stitch,
                                               gain_blend, float(a.start))
+                _sb = float(getattr(stitch, "seam_bias_deg", 0.0))
                 cert["tone"] = {"t_rep": float(a.start), "info": tone_info,
-                                "fit_seam": "meridian (d3 open)"}
+                                "fit_seam": tone_fit_seam_label(_sb)}
             except Exception as exc:
                 cert["tone"] = {"t_rep": None,
                                 "reason": f"tone fit failed: {exc}"}
@@ -870,14 +893,56 @@ def main(argv=None) -> int:
             try:
                 cv2 = __import__("cv2")
                 polys = None
+                _bias = getattr(stitch, "seam_bias_deg", 0.0)
+                plateau = (10, 40)
+                probe_seams = (512, 1536)
                 if (getattr(stitch, "seam", "meridian") == "routed"
                         and stitch.seam_path):
-                    polys = load_polylines(stitch.seam_path)
-                wgt, _ = blend_weight(2048, 1024, stitch.ramp_deg,
-                                      stitch.lens_fov_a, stitch.lens_fov_b)
-                if polys:
-                    from steadycut.render.seam_route import route_weight
-                    wgt = route_weight(polys, wgt)
+                    from steadycut.render.sphere_maps import (
+                        offset_polylines)
+                    polys = offset_polylines(
+                        load_polylines(stitch.seam_path), _bias, 2048)
+                if _bias:
+                    # Biased probe: serving ramp (not route_weight's
+                    # 46 px stills carrier) and an onset-derived
+                    # plateau. The historical (10, 40) window would
+                    # reach into the rising lens's rim fringe at the
+                    # biased seam and measure fringe blue as a tone
+                    # step (leveling then refuses). No safe window
+                    # (bias at a limit) raises here, and the fallback
+                    # below then refuses under bias (never measures
+                    # at the unbiased seams) rather than measuring
+                    # fringe.
+                    from steadycut.render.stitch import (
+                        probe_plateau_for_bias)
+                    plateau = probe_plateau_for_bias(
+                        stitch.lens_fov_a, stitch.lens_fov_b, _bias,
+                        ramp_deg=stitch.ramp_deg,
+                        onset_a=rim_onsets.get("rim_onset_a_deg"),
+                        onset_b=rim_onsets.get("rim_onset_b_deg"))
+                    if plateau is None:
+                        raise ValueError(
+                            "no fringe-safe leveling plateau for seam "
+                            f"bias {_bias:g} deg")
+                    from steadycut.render.sphere_maps import (
+                        routed_weight, seam_bias_px)
+                    polys_raw = load_polylines(stitch.seam_path) \
+                        if stitch.seam_path else None
+                    wgt, _ = routed_weight(
+                        2048, 1024, stitch.ramp_deg, stitch.lens_fov_a,
+                        stitch.lens_fov_b, polylines=polys_raw,
+                        seam_bias_deg=_bias)
+                    if not polys:
+                        _px = seam_bias_px(_bias, 2048)
+                        probe_seams = (512 + _px, 1536 - _px)
+                else:
+                    wgt, _ = blend_weight(2048, 1024, stitch.ramp_deg,
+                                          stitch.lens_fov_a,
+                                          stitch.lens_fov_b,
+                                          seam_bias_deg=_bias)
+                    if polys:
+                        from steadycut.render.seam_route import route_weight
+                        wgt = route_weight(polys, wgt)
                 eqA = cv2.imread(str(eqdir / "eqA.png")).astype(np.float32)
                 eqB = cv2.imread(str(eqdir / "eqB.png")).astype(np.float32)
                 if tone is not None:
@@ -893,12 +958,23 @@ def main(argv=None) -> int:
                     smeared_tone = "pre-lobe(tone-failed)"
                 steps, _merged = video_step_probe(
                     eqA.astype(np.uint8), eqB.astype(np.uint8), wgt,
-                    polylines=polys)
+                    seams=probe_seams, polylines=polys, plateau=plateau)
                 smeared = (f"video-singleband/{smeared_tone}/routed"
                            if polys else
                            f"video-singleband/{smeared_tone}/meridian")
+                if _bias:
+                    smeared += f"/plateau{plateau}"
             except Exception as exc:
-                steps = measure_step(still)
+                # Meridian-still fallback (bias 0 only): under a
+                # nonzero seam bias it would measure/feather at
+                # the unbiased seams, so leveling_fallback_steps
+                # refuses loudly and the outer handler records
+                # leveling not applied -- never a wrong-seam paint.
+                from steadycut.render.stitch import (
+                    leveling_fallback_steps)
+                steps = leveling_fallback_steps(
+                    still, seam_bias_deg=float(getattr(
+                        stitch, "seam_bias_deg", 0.0)))
                 smeared = f"multiband-meridian-fallback ({exc})"
             pp, nn, lcert = leveling_frames(stitch, steps)
             if pp is not None:

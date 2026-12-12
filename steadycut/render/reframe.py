@@ -486,6 +486,7 @@ def render(
                 getattr(stitch, "superseded_optics", ()) or ()),
             "roll_b_deg": float(getattr(stitch, "roll_b_deg", 0.0)),
             "yaw_b_deg": float(getattr(stitch, "yaw_b_deg", 0.0)),
+            "seam_bias_deg": float(getattr(stitch, "seam_bias_deg", 0.0)),
             "ramp_deg": stitch.ramp_deg,
             "deflare_poly": list(stitch.deflare_poly),
             "deflare_scale": getattr(stitch, "deflare_scale", None),

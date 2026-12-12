@@ -40,6 +40,25 @@ def _score_profile(pairs, fa, fb):
     return sum(s[0] for s in scores) / len(scores)
 
 
+def derive_seam_bias(prof, ramp_deg=4.0):
+    """Per-body seam bias (deg) derived from a served optics profile.
+
+    Reads the profile's measured rim-fringe onsets
+    (rim_onset_a_deg / rim_onset_b_deg) and served FOV pair and
+    applies sphere_maps.derive_seam_bias_deg. A profile without
+    onsets (fresh/default servings, bodies never rim-measured)
+    derives 0.0 -- no code literal ever substitutes for a missing
+    per-body measurement. A stored seam_bias_deg field, if a profile
+    carries one, is not trusted: the derivation always recomputes
+    from onsets, so the served bias is auditable from its inputs.
+    """
+    from steadycut.render.sphere_maps import derive_seam_bias_deg
+    return derive_seam_bias_deg(prof.get("fov_a"), prof.get("fov_b"),
+                                prof.get("rim_onset_a_deg"),
+                                prof.get("rim_onset_b_deg"),
+                                ramp_deg=ramp_deg)
+
+
 def select_optics(source, serial, fw, serial_known):
     """Returns (profile_dict, fresh_fit_bool). profile_dict carries fov_a,
     fov_b, deflare_poly, gain_default, id (or None when refused), and
@@ -49,17 +68,24 @@ def select_optics(source, serial, fw, serial_known):
     Fitted-pair rule: for FITTED_FOV_SERIAL the plateau-null pair is
     served directly, mirroring the ROLL_B_DEG serial gate in the CLI.
     A stored profile for that body (e.g. the superseded 184/186.5
-    candidate) never overrides it, is never confirmed or enrolled over,
+    profile never overrides it, is never confirmed or enrolled over,
     and is left untouched on disk; its ids ride along as
     superseded_optics and a WARNING names them. Non-FOV stored fields
     carry over through a whitelist (deflare_poly, gain_default,
-    roll_b_deg, yaw_b_deg from the first stored profile only):
-    anything else a stored profile carries -- fw, status,
+    roll_b_deg, yaw_b_deg, rim_onset_a_deg, rim_onset_b_deg from the
+    first stored profile only -- stored[0]: record_rim_onsets
+    writes every stored profile for the body, so [0] carries the
+    current onset measurement; a later profile's onsets never
+    silently replace it in this serving): anything else a
+    stored profile carries -- fw, status,
     confirmation, or FOV-derived keys such as narrow_joint or a
     score -- does not leak into this serving. The yaw_b_deg entry
     is a dead carry: the prof.update below overwrites yaw_b_deg
     unconditionally with the fitted value, so a stored yaw never
-    survives for this serial. Stored roll_b_deg has no such
+    survives for this serial. The rim onsets have no such overwrite:
+    they are per-body measurements the seam-bias derivation reads
+    (see derive_seam_bias) -- carried through, never replaced by a
+    code literal. Stored roll_b_deg has no such
     overwrite and would win, so a stored roll would pair with the
     yaw fitted at roll=1.34; that asymmetry is latent only, as no
     stored profile carries either field today. The short-circuit
@@ -90,12 +116,17 @@ def select_optics(source, serial, fw, serial_known):
             # the stored 184/186.5 profile happens to carry.
             prof = {k: stored[0][k]
                     for k in ("deflare_poly", "gain_default", "roll_b_deg",
-                              "yaw_b_deg")
+                              "yaw_b_deg", "rim_onset_a_deg",
+                              "rim_onset_b_deg")
                     if k in stored[0]}
         superseded = [p.get("id") for p in stored if p.get("id")]
         # The fitted yaw_b wins for this serial over any stored value
         # carried above: it is the per-body fit this gate exists to
         # serve, measured on this body, not a stored-profile guess.
+        # The rim onsets carried above are NOT overwritten: the seam
+        # bias is derived from them generically (derive_seam_bias),
+        # so this body's measured onsets in its stored profile are
+        # the input, and a body without them derives bias 0.
         prof.update({"id": None, "fov_a": FITTED_FOV_A,
                      "fov_b": FITTED_FOV_B, "fov_source": "fitted-pair",
                      "yaw_b_deg": YAW_B_DEG,

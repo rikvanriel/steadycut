@@ -455,7 +455,8 @@ def multiband_merge(A, Bc, wgt, validA, validBc, bands=5):
 
 
 def repair_spans(eqA, eqB, wgt, spans, fov_a=185.6, fov_b=197.5,
-                 halfw=150, reroute=True, multiband=True):
+                 halfw=150, reroute=True, multiband=True,
+                 seam_bias_deg=0.0):
     """Merge eqA/eqB under weight wgt (1 = A) with spans repaired.
 
     spans: list of (rect, dx, seam_x) with rect = (y0, y1, x0, x1) the
@@ -544,7 +545,8 @@ def repair_spans(eqA, eqB, wgt, spans, fov_a=185.6, fov_b=197.5,
                                seams=tuple(seams), halfw=48, width=W,
                                fov_a=fov_a, fov_b=fov_b)
             w2, _ = routed_weight(W, H, 4.0, fov_a, fov_b,
-                                  polylines=polys)
+                                  polylines=polys,
+                                  seam_bias_deg=seam_bias_deg)
             w2 = apply_trim(np.asarray(w2, dtype=float), trim_rects)
         except Exception:
             w2 = apply_trim(np.asarray(wgt, dtype=float), trim_rects)
@@ -611,7 +613,7 @@ def load_spans(path):
 
 
 def auto_repair(eqA, eqB, wgt, fov_a=185.6, fov_b=197.5,
-                seams=(512, 1536)):
+                seams=(512, 1536), seam_bias_deg=0.0):
     """Detect double spans and repair them; gated, cert-logged.
 
     Returns (merged, cert) with cert['spans'] listing per-span dicts
@@ -783,7 +785,8 @@ def auto_repair(eqA, eqB, wgt, fov_a=185.6, fov_b=197.5,
         # a single-band merge here would OVERWRITE its
         # validity/residual_level work on every skipped frame.
         return None, cert
-    merged = repair_spans(eqA, eqB, wgt, fixed, fov_a, fov_b)
+    merged = repair_spans(eqA, eqB, wgt, fixed, fov_a, fov_b,
+                          seam_bias_deg=seam_bias_deg)
     # runtime post-trim gate: B-score to baseline (+-2 DN tol) AND
     # step <= pre-trim per trim span, else revert that span and
     # re-run once. Logged in cert; A4 histogram reads it.
@@ -834,5 +837,6 @@ def auto_repair(eqA, eqB, wgt, fov_a=185.6, fov_b=197.5,
         fixed = [f for f in fixed if f not in bad]
         if not fixed:
             return None, cert
-        merged = repair_spans(eqA, eqB, wgt, fixed, fov_a, fov_b)
+        merged = repair_spans(eqA, eqB, wgt, fixed, fov_a, fov_b,
+                          seam_bias_deg=seam_bias_deg)
     return merged, cert

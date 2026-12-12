@@ -180,6 +180,39 @@ def record_optics(key: str, profile: dict, *, serial_known: bool) -> dict:
     return store.update(key, _add)
 
 
+def record_rim_onsets(key: str, onset_a_deg, onset_b_deg, *,
+                      serial_known: bool = True, note: str | None = None) -> dict:
+    """Store a body's measured rim-fringe onsets on its optics profiles.
+
+    Onsets are per-lens measured properties of the body (delivered
+    incidence where rim colour fringe starts, e.g. rim blue excess
+    past a threshold), independent of any candidate FOV pair, so
+    they are written onto every stored optics profile for the body
+    and ride the fitted-pair whitelist carry in optics_select.
+    Goes through store.update (registry lock, atomic write); a body
+    with no stored optics profile gets none here -- onsets land
+    when a profile is enrolled, and a profile without onsets simply
+    derives seam bias 0 downstream.
+    """
+    if not serial_known or not _optics_usable_key(key):
+        raise ValueError(
+            f"refusing rim onsets for key {key!r}: onsets are per-body, "
+            "keyed by trailer serial")
+
+    def _add(item):
+        profiles = [p for p in (item.get("optics") or [])
+                    if isinstance(p, dict)]
+        for p in profiles:
+            p["rim_onset_a_deg"] = float(onset_a_deg)
+            p["rim_onset_b_deg"] = float(onset_b_deg)
+            if note is not None:
+                p["rim_onset_note"] = note
+        item["optics"] = profiles
+        return item
+
+    return store.update(key, _add)
+
+
 def confirm_optics(key: str, profile_id: str, source: str) -> dict:
     """Promote a candidate after a second recording fits within tolerance.
 
