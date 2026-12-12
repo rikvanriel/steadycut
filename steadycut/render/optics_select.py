@@ -53,10 +53,17 @@ def select_optics(source, serial, fw, serial_known):
     and is left untouched on disk; its ids ride along as
     superseded_optics and a WARNING names them. Non-FOV stored fields
     carry over through a whitelist (deflare_poly, gain_default,
-    roll_b_deg from the first stored profile only): anything else a
-    stored profile carries -- fw, status, confirmation, or FOV-derived
-    keys such as narrow_joint or a score -- does not leak into this
-    serving. The short-circuit also skips frame extraction and the
+    roll_b_deg, yaw_b_deg from the first stored profile only):
+    anything else a stored profile carries -- fw, status,
+    confirmation, or FOV-derived keys such as narrow_joint or a
+    score -- does not leak into this serving. The yaw_b_deg entry
+    is a dead carry: the prof.update below overwrites yaw_b_deg
+    unconditionally with the fitted value, so a stored yaw never
+    survives for this serial. Stored roll_b_deg has no such
+    overwrite and would win, so a stored roll would pair with the
+    yaw fitted at roll=1.34; that asymmetry is latent only, as no
+    stored profile carries either field today. The short-circuit
+    also skips frame extraction and the
     fresh grid fit: re-measuring a body whose pair is already fitted
     would only risk enrolling a worse candidate beside it.
 
@@ -72,7 +79,7 @@ def select_optics(source, serial, fw, serial_known):
     defaults. Narrow joints (< 4 deg ramp) serve but cert-flag narrow_joint
     (blend ramp eats past coverage: cut + smear, eye-rejected on fb177)."""
     from steadycut.render.stitch import (FITTED_FOV_A, FITTED_FOV_B,
-                                         FITTED_FOV_SERIAL)
+                                         FITTED_FOV_SERIAL, YAW_B_DEG)
     if serial_known and serial == FITTED_FOV_SERIAL:
         stored = optics_for(serial, fw)
         prof = {}
@@ -82,11 +89,16 @@ def select_optics(source, serial, fw, serial_known):
             # would leak any FOV-derived key (narrow_joint, score, ...)
             # the stored 184/186.5 profile happens to carry.
             prof = {k: stored[0][k]
-                    for k in ("deflare_poly", "gain_default", "roll_b_deg")
+                    for k in ("deflare_poly", "gain_default", "roll_b_deg",
+                              "yaw_b_deg")
                     if k in stored[0]}
         superseded = [p.get("id") for p in stored if p.get("id")]
+        # The fitted yaw_b wins for this serial over any stored value
+        # carried above: it is the per-body fit this gate exists to
+        # serve, measured on this body, not a stored-profile guess.
         prof.update({"id": None, "fov_a": FITTED_FOV_A,
                      "fov_b": FITTED_FOV_B, "fov_source": "fitted-pair",
+                     "yaw_b_deg": YAW_B_DEG,
                      "superseded_optics": superseded})
         if superseded:
             print(f"CLI| WARNING optics {superseded} superseded by the "

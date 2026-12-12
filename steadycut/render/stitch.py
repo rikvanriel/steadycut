@@ -42,6 +42,20 @@ LENS_FOV_B = 197.5
 # path and renders bit-identically to no roll term at all.
 ROLL_B_DEG = 1.34
 ROLL_B_SERIAL = "IBMYA2410M3EB5"  # the body ROLL_B_DEG was fitted on
+# Fitted B-lens yaw for the same bench body: a rigid azimuth rotation
+# of lens B (delta added to its v360 yaw=180) that nulls the common-mode
+# horizontal seam step left by the FOV pair. Dose-response at
+# 185.6/197.5, roll 1.34: crest/B4/horizon1536 move together at
+# -5.58 px/deg (the azimuth scale 2048/360 within 2%), per-band zeros
+# +0.625/+0.540/+0.561 deg, pooled +0.575 deg; dy stays <=0.5 px in the
+# sweep. Factory offset_v3 triplets do NOT corroborate it (relative
+# 0.147 deg, no matching component), so like roll_b it is per-body
+# fitted data, not a factory datum: other bodies refit by the same
+# dose-null procedure and carry their value in their optics profile.
+# 0.0 -- the StitchSpec default -- is the uncorrected path and emits
+# yaw=180 exactly, bit-identical to pre-yaw graphs.
+YAW_B_DEG = 0.575
+YAW_B_SERIAL = ROLL_B_SERIAL  # the body YAW_B_DEG was fitted on
 # The fitted FOV pair is per-body data for this same bench body.
 # optics_select serves it for FITTED_FOV_SERIAL regardless of any
 # stored registry profile (which stays on disk, superseded, never
@@ -112,6 +126,23 @@ def _roll_token(roll_b_deg: float) -> str:
     return f"_roll{roll_b_deg:g}" if roll_b_deg else ""
 
 
+def _yaw_b_param(yaw_b_deg: float) -> float:
+    """v360 yaw value for lens B: 180 + delta wrapped into [-180, 180]
+    (ffmpeg rejects yaw outside that range, so the fitted +0.575deg
+    dose emits yaw=-179.425). Delta 0.0 returns exactly 180.0, so the
+    default graph spelling is unchanged. rorder is never set: ffmpeg's
+    default ypr composition is required (see sphere_maps)."""
+    if not yaw_b_deg:
+        return 180.0
+    return ((180.0 + float(yaw_b_deg) + 180.0) % 360.0) - 180.0
+
+
+def _yaw_token(yaw_b_deg: float) -> str:
+    """Cache-key token for a nonzero yaw delta; "" at 0.0 so every
+    default key keeps its pre-yaw spelling (roll_token precedent)."""
+    return f"_yaw{yaw_b_deg:g}" if yaw_b_deg else ""
+
+
 @dataclass(frozen=True)
 class StitchSpec:
     """How the sphere is assembled. method="blend" is production."""
@@ -136,6 +167,11 @@ class StitchSpec:
     roll_b_deg: float = 0.0  # fitted B clocking (deg, v360 roll sign at
     # yaw=180); 0.0 = no roll term anywhere, bit-identical to pre-roll.
     # The serving CLI sets ROLL_B_DEG for ROLL_B_SERIAL's profile.
+    yaw_b_deg: float = 0.0  # fitted B yaw DELTA (deg added to v360
+    # yaw=180, wrapped on emit); 0.0 = yaw=180 exactly, bit-identical
+    # to pre-yaw graphs. Sold as a delta so default-0 identity is
+    # auditable (roll_b_deg precedent). The serving CLI sets
+    # YAW_B_DEG for YAW_B_SERIAL's profile.
     lens_centers: tuple | None = None  # ((cx0,cy0),(cx1,cy1)) optical centers
     ramp_deg: float = RAMP_DEG
     deflare_poly: tuple = DEFLARE_POLY
@@ -278,7 +314,8 @@ def mask_path(lens_fov_a: float, ramp_deg: float,
               w: int = 2048, h: int = 1024, fov_b: float | None = None,
               polylines: dict | None = None,
               rim_trim_bin: int | None = 92, trim_rects=(),
-              trim_validity=None, roll_b_deg: float = 0.0) -> Path:
+              trim_validity=None, roll_b_deg: float = 0.0,
+              yaw_b_deg: float = 0.0) -> Path:
     """Cached blend ramp mask: 255 at sphere front, 0 at sphere back.
 
     Generated analytically from sphere yaw (sphere_maps.blend_weight), NOT
@@ -306,6 +343,10 @@ def mask_path(lens_fov_a: float, ramp_deg: float,
     roll_b_deg rides the key only when nonzero (mask content is
     roll-invariant -- rotation about B's axis leaves incidence and
     validity unchanged -- but the serving spec identity differs).
+    yaw_b_deg likewise rides the key only when nonzero (mask content
+    is the sphere-frame ramp: seam meridians and sphere yaw do not
+    move with B content, so the ramp itself is yaw-invariant -- but
+    the serving spec identity differs).
     """
     from steadycut.render.sphere_maps import MASK_VERSION, blend_weight
     import numpy as np
@@ -336,7 +377,8 @@ def mask_path(lens_fov_a: float, ramp_deg: float,
     dst = (cache_dir() /
            _bounded_name(f"mask_{MASK_VERSION}_F{lens_fov_a:g}-{fb:g}"
                          f"_R{ramp_deg:g}_{w}x{h}{tag}{prep_tag}"
-                         f"{_roll_token(roll_b_deg)}.png"))
+                         f"{_roll_token(roll_b_deg)}"
+                         f"{_yaw_token(yaw_b_deg)}.png"))
     if dst.exists():
         try:
             dst.touch()
@@ -1017,6 +1059,7 @@ def sphere_still(source: str, spec: StitchSpec, t: float = 5.0,
                _bounded_name(f"still_{Path(source).stem}_t{t:g}_"
                              f"F{spec.lens_fov_a:g}-{spec.lens_fov_b:g}"
                              f"{_roll_token(getattr(spec, 'roll_b_deg', 0.0))}"
+                             f"{_yaw_token(getattr(spec, 'yaw_b_deg', 0.0))}"
                              f"_R{spec.ramp_deg:g}"
                              f"_S{getattr(spec, 'seam', 'meridian')}.png"))
         cv2.imwrite(str(dst), img)
@@ -1087,14 +1130,15 @@ def lens_equirects(source, spec, gain, t, tmp, sphere_size=(2048, 1024),
     cv2.imwrite(f"{tmp}/pb.png", b.astype(np.uint8))
     eq = []
     roll_b = _roll_suffix(getattr(spec, "roll_b_deg", 0.0))
+    yaw_b = _yaw_b_param(getattr(spec, "yaw_b_deg", 0.0))
     for tag, fov, yaw, roll in (("pa", spec.lens_fov_a, 0, ""),
-                                ("pb", spec.lens_fov_b, 180, roll_b)):
+                                ("pb", spec.lens_fov_b, yaw_b, roll_b)):
         q = f"{tmp}/eq_{tag}.png"
         eq.append(q)
         subprocess.run(
             f"ffmpeg -hide_banner -v error -i {tmp}/{tag}.png -vf "
             f"\"v360=input=fisheye:output=e:ih_fov={fov}:iv_fov={fov}"
-            f":yaw={yaw}{roll}:w={w}:h={h}\" -frames:v 1 -y {q}",
+            f":yaw={yaw:g}{roll}:w={w}:h={h}\" -frames:v 1 -y {q}",
             shell=True, check=True, timeout=120)
     ea = cv2.imread(eq[0]).astype(np.float32)
     eb = cv2.imread(eq[1]).astype(np.float32)
@@ -1130,6 +1174,9 @@ def tone_fields(source: str, spec, gain: tuple, t: float,
     _rb = getattr(spec, "roll_b_deg", 0.0)
     if _rb:
         key_src += f"|roll{_rb:g}"
+    _yb = getattr(spec, "yaw_b_deg", 0.0)
+    if _yb:
+        key_src += f"|yaw{_yb:g}"
     try:
         db = None
         cache = cache_dir() / "gains.json"
@@ -1281,7 +1328,9 @@ def leveling_frames(spec: StitchSpec, steps: dict, size=2880, w=2048,
     sx, _, valid = lens_to_sphere(spec.lens_fov_b, size=size, w=w,
                                   h=w // 2, back=True,
                                   roll_b_deg=getattr(spec, "roll_b_deg",
-                                                     0.0))
+                                                     0.0),
+                                  yaw_b_deg=getattr(spec, "yaw_b_deg",
+                                                    0.0))
     sx_o = (sx + w / 2) % w  # analytic coords -> O (delivered) frame
     # Per-seam feathers (never one combined f: steps differ per seam and a
     # shared feather mixes them — measured: 1536's +6 leaked into 512's -5).
@@ -1320,13 +1369,15 @@ def leveling_frames(spec: StitchSpec, steps: dict, size=2880, w=2048,
         for s in steps)
     key = (f"{spec.lens_fov_b:g}_oframe2_{len(steps)}seam_{seam_sig}_"
            + "_".join(f"{v:+.1f}" for s in steps.values() for v in s)
-           + _roll_token(getattr(spec, "roll_b_deg", 0.0)))
+           + _roll_token(getattr(spec, "roll_b_deg", 0.0))
+           + _yaw_token(getattr(spec, "yaw_b_deg", 0.0)))
     pp = cache_dir() / _bounded_name(f"level_pos_{key}_{size}.png")
     np_ = cache_dir() / _bounded_name(f"level_neg_{key}_{size}.png")
     cv2.imwrite(str(pp), pos)
     cv2.imwrite(str(np_), neg)
     cert.update({"applied": True, "worst_dn": round(float(worst), 2)})
     cert["roll_b_deg"] = float(getattr(spec, "roll_b_deg", 0.0))
+    cert["yaw_b_deg"] = float(getattr(spec, "yaw_b_deg", 0.0))
     return pp, np_, cert
 
 
@@ -1353,7 +1404,9 @@ def sphere_delta_to_lens(spec: StitchSpec, delta, size=2880) -> tuple:
     sx, sy, valid = lens_to_sphere(spec.lens_fov_b, size=size, w=dw, h=dh,
                                    back=True,
                                    roll_b_deg=getattr(spec, "roll_b_deg",
-                                                      0.0))
+                                                      0.0),
+                                   yaw_b_deg=getattr(spec, "yaw_b_deg",
+                                                     0.0))
     sx_o = (sx + dw / 2) % dw  # analytic coords -> O (delivered) frame
     lens = cv2.remap(delta.astype(np.float32), sx_o, sy, cv2.INTER_LINEAR,
                      borderMode=cv2.BORDER_CONSTANT, borderValue=0)
@@ -1365,7 +1418,8 @@ def sphere_delta_to_lens(spec: StitchSpec, delta, size=2880) -> tuple:
     # concurrent runs / other cache readers against a pre-fix swapped
     # frame under a stale name, not a sequential rerun (overwritten anyway).
     key = (f"{spec.lens_fov_b:g}_delta_oframe2_{dw}x{dh}_{size}"
-           + _roll_token(getattr(spec, "roll_b_deg", 0.0)))
+           + _roll_token(getattr(spec, "roll_b_deg", 0.0))
+           + _yaw_token(getattr(spec, "yaw_b_deg", 0.0)))
     pp = cache_dir() / _bounded_name(f"flow_pos_{key}.png")
     nn = cache_dir() / _bounded_name(f"flow_neg_{key}.png")
     cv2.imwrite(str(pp), pos)
@@ -1454,6 +1508,7 @@ def _probe_cache_key(source, spec, gain, t, sphere_size, rim_bin):
             _ser(getattr(spec, "lens_fov_a", None)),
             _ser(getattr(spec, "lens_fov_b", None)),
             _ser(getattr(spec, "roll_b_deg", 0.0)),
+            _ser(getattr(spec, "yaw_b_deg", 0.0)),
             _ser(getattr(spec, "ramp_deg", None)),
             _ser(getattr(spec, "seam", None)),
             _ser(getattr(spec, "seam_path", None)),
@@ -1566,6 +1621,7 @@ def segment_trim_masks(source, spec, gain, start, duration, fps,
     info = {"rim_trim_bin": rim_bin, "cadence_s": SEGMENT_S,
             "trim_certs": bool(getattr(spec, "trim_certs", True)),
             "roll_b_deg": float(getattr(spec, "roll_b_deg", 0.0)),
+            "yaw_b_deg": float(getattr(spec, "yaw_b_deg", 0.0)),
             "segments": [], "probe_cache": {"hits": 0, "misses": 0}}
     # Effective snapped bake start: None = bake from frame 0 (0.0);
     # never a representative-frame guess. Negative is refused loudly.
@@ -1589,6 +1645,7 @@ def segment_trim_masks(source, spec, gain, start, duration, fps,
         return mask_path(fa, spec.ramp_deg, w, h, fb, polylines=polys,
                          rim_trim_bin=rim_bin,
                          roll_b_deg=getattr(spec, "roll_b_deg", 0.0),
+                         yaw_b_deg=getattr(spec, "yaw_b_deg", 0.0),
                          trim_rects=rects, trim_validity=validity)
 
     if duration is None or float(duration) <= 0:
@@ -1743,14 +1800,16 @@ def sphere_filtergraph(spec: StitchSpec, gain: tuple,
         spec.lens_fov_a, spec.ramp_deg, w, h, spec.lens_fov_b,
         polylines=polys,
         rim_trim_bin=getattr(spec, "rim_trim_bin", 92),
-        roll_b_deg=getattr(spec, "roll_b_deg", 0.0))
+        roll_b_deg=getattr(spec, "roll_b_deg", 0.0),
+        yaw_b_deg=getattr(spec, "yaw_b_deg", 0.0))
     gb, gg, gr = gain
     roll_b = _roll_suffix(getattr(spec, "roll_b_deg", 0.0))
+    yaw_b = _yaw_b_param(getattr(spec, "yaw_b_deg", 0.0))
     fg = (
         f"[0:v]v360=input=fisheye:output=e:ih_fov={spec.lens_fov_a}"
         f":iv_fov={spec.lens_fov_a}:w={w}:h={h},format=yuv444p[c];"
         f"[1:v]v360=input=fisheye:output=e:ih_fov={spec.lens_fov_b}"
-        f":iv_fov={spec.lens_fov_b}:yaw=180{roll_b}:w={w}:h={h},format=yuv444p[d];"
+        f":iv_fov={spec.lens_fov_b}:yaw={yaw_b:g}{roll_b}:w={w}:h={h},format=yuv444p[d];"
         f"[2:v]format=gbrp[e];[c][d][e]maskedmerge,format=yuv444p[s]")
     if tone is not None:
         # static tone corrections post-v360 (GBRP: corrections are BGR),
@@ -1761,7 +1820,7 @@ def sphere_filtergraph(spec: StitchSpec, gain: tuple,
             f"[3:v]format=gbrp[tAp];[c0][tAp]blend=all_mode=addition[c1];"
             f"[4:v]format=gbrp[tAn];[c1][tAn]blend=all_mode=subtract[c];"
             f"[1:v]v360=input=fisheye:output=e:ih_fov={spec.lens_fov_b}"
-            f":iv_fov={spec.lens_fov_b}:yaw=180{roll_b}:w={w}:h={h},format=gbrp[d0];"
+            f":iv_fov={spec.lens_fov_b}:yaw={yaw_b:g}{roll_b}:w={w}:h={h},format=gbrp[d0];"
             f"[5:v]format=gbrp[tBp];[d0][tBp]blend=all_mode=addition[d1];"
             f"[6:v]format=gbrp[tBn];[d1][tBn]blend=all_mode=subtract[d];"
             f"[2:v]format=gbrp[e];[c][d][e]maskedmerge,format=yuv444p[s]")

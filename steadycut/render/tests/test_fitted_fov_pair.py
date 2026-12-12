@@ -101,8 +101,8 @@ def test_fitted_carry_over_is_a_whitelist(cfg, monkeypatch):
     entry = R.record_optics(
         SERIAL,
         _prof(184.0, 186.5, deflare_poly=[1.0, 2.0], gain_default=[1.1],
-              roll_b_deg=2.5, narrow_joint=True, score=0.42,
-              status="confirmed"),
+              roll_b_deg=2.5, yaw_b_deg=9.9, narrow_joint=True,
+              score=0.42, status="confirmed"),
         serial_known=True)
     stored_id = entry["optics"][-1]["id"]
     monkeypatch.setattr(S, "_frames", lambda source, times=None: [])
@@ -110,6 +110,9 @@ def test_fitted_carry_over_is_a_whitelist(cfg, monkeypatch):
     assert prof["deflare_poly"] == [1.0, 2.0]
     assert prof["gain_default"] == [1.1]
     assert prof["roll_b_deg"] == 2.5
+    # yaw_b_deg is whitelisted for carry-over but the fitted per-body
+    # value wins for this serial over any stored yaw.
+    assert prof["yaw_b_deg"] == 0.575
     for poison in ("narrow_joint", "score", "status", "fw"):
         assert poison not in prof
     assert prof["superseded_optics"] == [stored_id]
@@ -274,6 +277,9 @@ def test_cli_cert_records_fitted_pair_and_superseded(cfg, monkeypatch,
     assert optics["lens_fov_a"] == 185.6
     assert optics["lens_fov_b"] == 197.5
     assert optics["superseded_optics"] == [stored_id]
+    assert optics["roll_b_deg"] == 1.34
+    assert optics["yaw_b_deg"] == 0.575
     # The stitch record main() copied into the same cert agrees.
     assert cert["stitch"]["superseded_optics"] == [stored_id]
+    assert cert["stitch"]["yaw_b_deg"] == 0.575
     assert cert["stitch"]["fov_source"] == "fitted-pair"

@@ -86,7 +86,7 @@ def blend_weight(w=2048, h=1024, ramp_deg=4.0, fov_a=185.6, fov_b=197.5,
 
 
 def lens_to_sphere(fov, size=2880, w=2048, h=1024, back=False,
-                   roll_b_deg=0.0):
+                   roll_b_deg=0.0, yaw_b_deg=0.0):
     """Sphere coords per lens pixel (inverse of build_maps).
 
     For each fisheye pixel: equidistant-inverse to ray, then equirectangular
@@ -104,6 +104,16 @@ def lens_to_sphere(fov, size=2880, w=2048, h=1024, back=False,
     delta, leveling) landing where the rolled serving projection puts
     them; without it they land off by up to roll*sin(incidence) --
     ~7.6 sphere px at corridor incidence for 1.34 deg.
+
+    yaw_b_deg (lens B only, back=True): fitted B yaw delta (deg) added
+    to serving's v360 yaw=180. Measured on ffmpeg 8.1.3 with a dot
+    probe: increasing the yaw parameter moves B content by -delta in
+    azimuth (-5.69 px/deg at w=2048, the azimuth scale), elevation
+    unchanged at roll=0. The fold rotates (dx, dz) so azimuth drops by
+    delta (dy untouched), applied BEFORE the roll fold above --
+    ffmpeg's default ypr composition (yaw, then roll), measured at
+    large angles where the two orders differ by ~19 px; at the fitted
+    0.575deg/1.34deg they differ by <0.2 px. rorder must stay unset.
     """
     C = size / 2.0
     f = C / (np.radians(fov) / 2)
@@ -117,6 +127,10 @@ def lens_to_sphere(fov, size=2880, w=2048, h=1024, back=False,
     dy = -oy * s
     dz = np.where(back, -np.cos(np.minimum(inc, np.pi)),
                   np.cos(np.minimum(inc, np.pi)))
+    if back and yaw_b_deg:
+        d = np.radians(yaw_b_deg)
+        cd, sd = np.cos(d), np.sin(d)
+        dx, dz = dx * cd - dz * sd, dx * sd + dz * cd
     if back and roll_b_deg:
         phi = np.radians(roll_b_deg)
         cphi, sphi = np.cos(phi), np.sin(phi)
@@ -170,7 +184,7 @@ def routed_weight(w=2048, h=1024, ramp_deg=4.0, fov_a=185.6, fov_b=197.5,
 
 
 def build_maps(w=2048, h=1024, fov_a=185.6, fov_b=197.5, feather_deg=3.0,
-               roll_b_deg=0.0):
+               roll_b_deg=0.0, yaw_b_deg=0.0):
     """Per-lens fisheye remap tables + incidence weight (lifts select_source).
 
     Returns (map_a, map_b, weight, inc_a, inc_b) with maps as (mx, my)
@@ -181,6 +195,12 @@ def build_maps(w=2048, h=1024, fov_a=185.6, fov_b=197.5, feather_deg=3.0,
     is counter-rotated by R_z(-phi) before lens B coords are taken, so
     map_b samples the lens pixel whose rolled serving projection lands
     on this sphere pixel. Incidence/validity are roll-invariant.
+
+    yaw_b_deg: inverse of lens_to_sphere's B yaw fold (forward order is
+    yaw, then roll, so the inverse undoes roll first, then yaw: azimuth
+    +delta). Yaw does NOT preserve incidence to the B axis, so map_b's
+    radius uses the incidence of the yaw-undone ray, not inc_b of the
+    target sphere pixel. Lens A is untouched at any yaw_b_deg.
     """
     ys, xs = np.mgrid[0:h, 0:w].astype(np.float64)
     az = (xs / w) * 2 * np.pi
@@ -194,8 +214,8 @@ def build_maps(w=2048, h=1024, fov_a=185.6, fov_b=197.5, feather_deg=3.0,
     fb = (C / (np.radians(fov_b) / 2))
     out = {}
     for tag, inc, f in (("A", inc_a, fa), ("B", inc_b, fb)):
-        r = f * inc
         if tag == "A":
+            r = f * inc
             lx, ly = dx, -dy
         else:
             rx, ry = dx, dy
@@ -203,6 +223,16 @@ def build_maps(w=2048, h=1024, fov_a=185.6, fov_b=197.5, feather_deg=3.0,
                 phi = np.radians(roll_b_deg)
                 cphi, sphi = np.cos(phi), np.sin(phi)
                 rx, ry = dx * cphi + dy * sphi, -dx * sphi + dy * cphi
+            if yaw_b_deg:
+                d = np.radians(yaw_b_deg)
+                cd, sd = np.cos(d), np.sin(d)
+                # Forward yaw drops azimuth by delta; inverse raises
+                # it by delta on (dx, dz), leaving dy (post-roll) alone.
+                rz = -rx * sd + dz * cd
+                rx = rx * cd + dz * sd
+                r = f * np.arccos(np.clip(-rz, -1, 1))
+            else:
+                r = f * inc
             lx, ly = -rx, -ry
         norm = np.hypot(lx, ly) + 1e-12
         mx = (C + r * lx / norm).astype(np.float32)

@@ -754,6 +754,18 @@ def main(argv=None) -> int:
             if roll_b:
                 stitch = dataclasses.replace(
                     stitch, roll_b_deg=float(roll_b))
+            # Fitted B yaw delta is per body like roll_b: prof's value
+            # wins (the fitted value for the bench serial, courtesy of
+            # the optics_select gate; a stored value for other serials);
+            # the bench body's fitted value (YAW_B_DEG) is the fallback
+            # for its serial only -- never shared across bodies.
+            from steadycut.render.stitch import YAW_B_DEG, YAW_B_SERIAL
+            yaw_b = prof.get("yaw_b_deg")
+            if yaw_b is None and serial == YAW_B_SERIAL:
+                yaw_b = YAW_B_DEG
+            if yaw_b:
+                stitch = dataclasses.replace(
+                    stitch, yaw_b_deg=float(yaw_b))
             optics_name = (prof.get("id") or prof.get("fov_source")
                            or "fresh fit")
             print(f"CLI| optics {optics_name} (fresh={fresh_fit})")
@@ -762,6 +774,8 @@ def main(argv=None) -> int:
     cert["optics"] = {"id": stitch.optics_id, "fresh_fit": fresh_fit,
                       "roll_b_deg": float(getattr(stitch, "roll_b_deg",
                                                   0.0)),
+                      "yaw_b_deg": float(getattr(stitch, "yaw_b_deg",
+                                                 0.0)),
                       "lens_fov_a": float(stitch.lens_fov_a),
                       "lens_fov_b": float(stitch.lens_fov_b),
                       # Absent fov_source = the spec's global defaults
