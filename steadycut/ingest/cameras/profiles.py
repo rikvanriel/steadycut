@@ -39,9 +39,15 @@ class LensGeometry:
     """What the renderer needs to know about the lens arrangement.
 
     projection: the ffmpeg v360 input name (dfisheye, fisheye, rectilinear).
-    lens_fov_deg: the full field of view of ONE lens. The renderer derives
-    v360's id_fov from it in one place, including the sqrt(2) diagonal
-    convention for a circular fisheye inscribed in a square frame.
+    lens_fov_deg: the full field of view of ONE lens (the mean over lenses
+    for a dual-lens body). The renderer derives v360's id_fov from it in
+    one place, including the sqrt(2) diagonal convention for a circular
+    fisheye inscribed in a square frame.
+    lens_fov_a_deg / lens_fov_b_deg: per-lens nominal full FOVs in track
+    order (lens 0 / lens 1 maker blocks), when the model documents them
+    separately. These are MODEL facts -- the nominal pair a body without
+    a per-body fitted profile falls back to -- never a fitted value for
+    one body (those live in the user's per-serial registry).
     stack_order: which video track feeds which side of the hstack for a
     dual-lens body. The wrong order rotates the stitched sphere by 180
     degrees, which reads as a framing problem (the X4 lesson).
@@ -52,6 +58,19 @@ class LensGeometry:
     lens_fov_deg: float
     stack_order: str
     travel_yaw: float = 0.0
+    lens_fov_a_deg: float | None = None
+    lens_fov_b_deg: float | None = None
+
+    def fov_pair(self) -> tuple[float, float]:
+        """Per-lens nominal FOV pair (track 0, track 1).
+
+        Falls back to the single-lens mean for a side the model does not
+        document separately, so a one-FOV geometry serves an equal pair.
+        """
+        a = self.lens_fov_a_deg
+        b = self.lens_fov_b_deg
+        return (self.lens_fov_deg if a is None else float(a),
+                self.lens_fov_deg if b is None else float(b))
 
 
 @dataclass(frozen=True)

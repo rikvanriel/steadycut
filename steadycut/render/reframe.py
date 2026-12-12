@@ -103,7 +103,6 @@ def source_size(source) -> tuple[int, int]:
 # inscribed in a square frame, so the frame diagonal spans sqrt(2) times the
 # angle the circle does. Computed in ONE place, here.
 DIAGONAL_FOV = math.sqrt(2.0)
-X4_LENS_FOV_DEG = 181.37   # legacy default: the X4 makernotes mean
 
 STACK_ORDERS = {
     "rear_first": "[0:v:1][0:v:0]hstack=inputs=2,",
@@ -115,8 +114,9 @@ def resolve_input(geometry=None, input_projection=None, input_fov=None,
                   dual_stream=None, travel_yaw=None):
     """Resolve the input stage of the reproject filtergraph.
 
-    Priority: an explicit kwarg wins over the camera profile, and the X4-era
-    defaults stand when neither is given (so old callers render unchanged).
+    Priority: an explicit kwarg wins over the camera profile; with neither,
+    the registered model profile's geometry stands (so old callers render
+    unchanged).
     Returns (projection, id_fov, dual_stream, travel_yaw, stack_order) where
     stack_order is a key of STACK_ORDERS or "single".
 
@@ -134,9 +134,12 @@ def resolve_input(geometry=None, input_projection=None, input_fov=None,
         tyaw = travel_yaw if travel_yaw is not None else geometry.travel_yaw
         order = geometry.stack_order if dual else "single"
     else:
+        # No geometry: fall back to the registered model profile (the
+        # only model this tree serves), never a literal here.
+        from steadycut.ingest.cameras.insta360_x4 import PROFILE as _MODEL
         proj = input_projection if input_projection is not None else "dfisheye"
         fov = (input_fov if input_fov is not None
-               else DIAGONAL_FOV * X4_LENS_FOV_DEG)
+               else DIAGONAL_FOV * _MODEL.lens.lens_fov_deg)
         dual = dual_stream if dual_stream is not None else True
         tyaw = travel_yaw if travel_yaw is not None else 0.0
         order = "rear_first" if dual else "single"
@@ -477,11 +480,22 @@ def render(
                 str(source), stitch, gain,
                 snap_to_frame(start, source) if start is not None else None,
                 duration, bake_dir, fps=f"{source_fps(str(source)):g}")
+        # Cert fallback: an explicit spec pair differing from the model
+        # nominal defaults did not come from the model fallback, so it
+        # certs as "spec"; a default/None pair is the model nominal
+        # pair resolved downstream and certs as "model-fallback".
+        from steadycut.render.stitch import LENS_FOV_A, LENS_FOV_B
+        _fa = getattr(stitch, "lens_fov_a", None)
+        _fb = getattr(stitch, "lens_fov_b", None)
+        _spec_pair = ((_fa is not None and _fa != LENS_FOV_A)
+                      or (_fb is not None and _fb != LENS_FOV_B))
         stitch_record = {
             "method": "blend", "gain": [round(g, 4) for g in gain],
             "gain_measured": gain_measured,
             "lens_fov": [stitch.lens_fov_a, stitch.lens_fov_b],
-            "fov_source": getattr(stitch, "fov_source", None) or "default",
+            "fov_source": (getattr(stitch, "fov_source", None)
+                           or ("spec" if _spec_pair
+                               else "model-fallback")),
             "superseded_optics": list(
                 getattr(stitch, "superseded_optics", ()) or ()),
             "roll_b_deg": float(getattr(stitch, "roll_b_deg", 0.0)),

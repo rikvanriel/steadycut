@@ -60,7 +60,7 @@ def main():
 
     # Measurement pin (both renders): the closed loop converts measured
     # drift with the PX_PER_DEG_* constants, measured under legacy.
-    # Blend's per-lens FOVs (185.6/197.5) change the px-per-degree scale
+    # Blend's per-lens FOVs change the px-per-degree scale
     # those gains are in, and the far-field shift read cannot see the seam.
     from steadycut.render.stitch import StitchSpec
     _legacy = StitchSpec(method="legacy")

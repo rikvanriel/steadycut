@@ -725,8 +725,8 @@ def main(argv=None) -> int:
     if a.stitch == "blend":
         import dataclasses
         # Per-recording optics: serial -> profile -> spec. No serial (model
-        # fallback, missing trailer) serves the bench defaults and says so —
-        # optics are never shared across bodies.
+        # fallback, missing trailer) serves the model nominal pair and
+        # says so -- optics are never shared across bodies.
         serial = ident.get("serial")
         serial_known = (ident.get("via") == "trailer" and bool(serial)
                         and serial != "missing")
@@ -745,25 +745,15 @@ def main(argv=None) -> int:
             if prof.get("deflare_poly"):
                 stitch = dataclasses.replace(
                     stitch, deflare_poly=tuple(prof["deflare_poly"]))
-            # Fitted B clocking is per body: a stored profile value wins;
-            # the bench body's fitted value (ROLL_B_DEG) applies to its
-            # serial only -- never shared across bodies as a guess.
-            from steadycut.render.stitch import ROLL_B_DEG, ROLL_B_SERIAL
+            # Fitted B clocking / yaw deltas are per-body profile data:
+            # the served profile's values apply to this body only. A
+            # profile without them serves the 0.0 defaults -- never a
+            # guess borrowed from another body.
             roll_b = prof.get("roll_b_deg")
-            if roll_b is None and serial == ROLL_B_SERIAL:
-                roll_b = ROLL_B_DEG
             if roll_b:
                 stitch = dataclasses.replace(
                     stitch, roll_b_deg=float(roll_b))
-            # Fitted B yaw delta is per body like roll_b: prof's value
-            # wins (the fitted value for the bench serial, courtesy of
-            # the optics_select gate; a stored value for other serials);
-            # the bench body's fitted value (YAW_B_DEG) is the fallback
-            # for its serial only -- never shared across bodies.
-            from steadycut.render.stitch import YAW_B_DEG, YAW_B_SERIAL
             yaw_b = prof.get("yaw_b_deg")
-            if yaw_b is None and serial == YAW_B_SERIAL:
-                yaw_b = YAW_B_DEG
             if yaw_b:
                 stitch = dataclasses.replace(
                     stitch, yaw_b_deg=float(yaw_b))
@@ -787,7 +777,8 @@ def main(argv=None) -> int:
                            or "fresh fit")
             print(f"CLI| optics {optics_name} (fresh={fresh_fit})")
         else:
-            print("CLI| optics: no body serial, bench defaults (no registry)")
+            print("CLI| optics: no body serial, model nominal pair "
+                  "(no registry)")
     cert["optics"] = {"id": stitch.optics_id, "fresh_fit": fresh_fit,
                       "roll_b_deg": float(getattr(stitch, "roll_b_deg",
                                                   0.0)),
@@ -798,12 +789,13 @@ def main(argv=None) -> int:
                       **rim_onsets,
                       "lens_fov_a": float(stitch.lens_fov_a),
                       "lens_fov_b": float(stitch.lens_fov_b),
-                      # Absent fov_source = the spec's global defaults
-                      # served without selection (no serial / legacy).
+                      # Absent fov_source = the spec's model nominal
+                      # defaults served without selection (no serial /
+                      # legacy).
                       "fov_source": getattr(stitch, "fov_source", None)
-                      or "default",
-                      # Registry ids the fitted-pair gate superseded;
-                      # [] on every non-fitted path.
+                      or "model-fallback",
+                      # Every other stored registry id beside the
+                      # served fitted profile; [] on non-fitted paths.
                       "superseded_optics": list(
                           getattr(stitch, "superseded_optics", ()) or ())}
     cert["leveling"] = {"applied": False, "reason": "legacy or unmeasured"}

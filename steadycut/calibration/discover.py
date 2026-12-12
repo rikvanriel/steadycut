@@ -49,7 +49,7 @@ def probe_frames(source, start: float, duration: float, workdir: Path,
 
     clip = Path(workdir) / "_discover_base.mp4"
     # Measurement pin: discovery runs before this body's optics are known,
-    # so it must not assume the X4 bench blend FOVs (185.6/197.5). It
+    # so it must not assume this body's bench blend FOVs. It
     # measures gyro-axis correlation from image motion -- the seam and any
     # per-window tone fit are invisible to that, and the |r| gate was
     # validated under legacy.

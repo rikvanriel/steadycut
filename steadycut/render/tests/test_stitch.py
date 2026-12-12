@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 
 from steadycut.ingest.footage import footage_root
+from steadycut.ingest.cameras.insta360_x4 import PROFILE as X4
 from steadycut.render.stitch import (GAIN_DEFAULT, StitchSpec, cache_dir,
                                      deflare_frame, mask_path)
 
@@ -55,12 +56,12 @@ def test_gain_default_is_near_unity_and_bounded():
     assert all(0.9 < g < 1.1 for g in GAIN_DEFAULT)
 
 
-def test_stitch_spec_defaults_are_bench_geometry():
-    """Geometry defaults are the bench winner; the METHOD default is
-    blend (the working seam), legacy explicit-only. A legacy-for-cost default
-    measures ~80x off the real bake wall."""
+def test_stitch_spec_defaults_are_model_geometry():
+    """Geometry defaults are the model nominal pair; the METHOD default is
+    blend (the working seam), legacy explicit-only. A legacy-for-cost default measures
+    ~80x off the real bake wall."""
     s = StitchSpec()
-    assert (s.lens_fov_a, s.lens_fov_b, s.ramp_deg) == (185.6, 197.5, 4.0)
+    assert (s.lens_fov_a, s.lens_fov_b, s.ramp_deg) == (*X4.lens.fov_pair(), 4.0)
     assert s.method == "blend"
     assert StitchSpec(method="legacy").method == "legacy"
     assert s.gain is None  # measured per clip, never carried

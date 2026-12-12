@@ -18,7 +18,7 @@ FOV = 100.0
 # Measurement renders pin legacy explicitly: these sweeps render many
 # windows of one scene and judge inter-frame shake/roll, which the seam
 # cannot affect, and every published baseline (cutoff optimum, per-channel
-# signs) was measured under legacy -- blend's per-lens FOVs (185.6/197.5)
+# signs) was measured under legacy -- blend's per-lens FOVs
 # would silently change the pixel-motion scale those numbers are in.
 _MEASURE_STITCH = StitchSpec(method="legacy")
 

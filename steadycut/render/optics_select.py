@@ -62,85 +62,77 @@ def derive_seam_bias(prof, ramp_deg=4.0):
 def select_optics(source, serial, fw, serial_known):
     """Returns (profile_dict, fresh_fit_bool). profile_dict carries fov_a,
     fov_b, deflare_poly, gain_default, id (or None when refused), and
-    fov_source: where the served pair came from -- "fitted-pair" (the
-    per-body plateau-null fit), "stored", "fresh", or "default".
+    fov_source: where the served pair came from -- "stored-fitted" (the
+    body's own fitted profile), "stored", "fresh", or "model-fallback"
+    (the model profile's nominal per-lens pair). The certs add "spec"
+    for an explicit StitchSpec pair certed without a fov_source.
 
-    Fitted-pair rule: for FITTED_FOV_SERIAL the plateau-null pair is
-    served directly, mirroring the ROLL_B_DEG serial gate in the CLI.
-    A stored profile for that body (e.g. the superseded 184/186.5
-    profile never overrides it, is never confirmed or enrolled over,
-    and is left untouched on disk; its ids ride along as
-    superseded_optics and a WARNING names them. Non-FOV stored fields
-    carry over through a whitelist (deflare_poly, gain_default,
-    roll_b_deg, yaw_b_deg, rim_onset_a_deg, rim_onset_b_deg from the
-    first stored profile only -- stored[0]: record_rim_onsets
-    writes every stored profile for the body, so [0] carries the
-    current onset measurement; a later profile's onsets never
-    silently replace it in this serving): anything else a
-    stored profile carries -- fw, status,
-    confirmation, or FOV-derived keys such as narrow_joint or a
-    score -- does not leak into this serving. The yaw_b_deg entry
-    is a dead carry: the prof.update below overwrites yaw_b_deg
-    unconditionally with the fitted value, so a stored yaw never
-    survives for this serial. The rim onsets have no such overwrite:
-    they are per-body measurements the seam-bias derivation reads
-    (see derive_seam_bias) -- carried through, never replaced by a
-    code literal. Stored roll_b_deg has no such
-    overwrite and would win, so a stored roll would pair with the
-    yaw fitted at roll=1.34; that asymmetry is latent only, as no
-    stored profile carries either field today. The short-circuit
-    also skips frame extraction and the
-    fresh grid fit: re-measuring a body whose pair is already fitted
-    would only risk enrolling a worse candidate beside it.
+    Fitted-profile rule (generic, data-driven): a stored profile carrying
+    the fitted marker (registry.record_fitted_optics: "fitted": True,
+    with its fitted FOV pair / roll / yaw / rim onsets) is served
+    directly for its body, ahead of any scoring, provided it passes the
+    full-globe guard. No serial is named in code: the marker in the
+    body's own registry entry is the gate, so any body fitted the same
+    way serves the same way, and a body with no fitted entry falls
+    through to the scoring contest below. When several fitted entries
+    are stored and not superseded, the most recently recorded one serves
+    (fitted[-1]): record_fitted_optics appends fitted-2 for a different
+    pair and moves a same-pair re-recorded entry to the end, marking
+    only the profiles its caller names in supersedes as superseded, so
+    serving fitted[0] would keep a stale fitted-1 ahead of an
+    un-superseded fitted-2. Every other stored profile for the body
+    rides along as superseded_optics (all stored ids except the served
+    entry's -- the list records what did not serve, not that the fitted
+    entry superseded them in the registry) with a WARNING naming them; a
+    deflare_poly / gain_default the fitted entry lacks carries over
+    from the first superseded profile that has it. The short-circuit
+    also skips frame extraction and the fresh grid fit: re-measuring a
+    body whose pair is already fitted would only risk enrolling a worse
+    candidate beside it.
 
-    The fitted-pair gate is firmware-unconditional: the pair was
-    fitted on fw v1.9.21 and is served on any firmware. Stored
-    profiles are firmware-gated by optics_for, so a stored profile
-    under a different firmware simply does not surface here -- no
-    WARNING, nothing superseded, harmless; the pair serves either way.
+    Fitted profiles surface through optics_for, so they are
+    firmware-gated like every stored profile: a body whose firmware
+    changed past the fitted entry's is re-fit on the scoring path
+    rather than served a stale fit, and its rim onsets (carried on
+    every stored profile) only derive a seam bias there.
 
     Full-globe guard: stabilization sweeps the view window anywhere, so a
     profile whose FOVs sum below 360 deg (true coverage holes) is never
-    served — stored holes are skipped, a fresh hole falls back to bench
-    defaults. Narrow joints (< 4 deg ramp) serve but cert-flag narrow_joint
-    (blend ramp eats past coverage: cut + smear, eye-rejected on fb177)."""
-    from steadycut.render.stitch import (FITTED_FOV_A, FITTED_FOV_B,
-                                         FITTED_FOV_SERIAL, YAW_B_DEG)
-    if serial_known and serial == FITTED_FOV_SERIAL:
-        stored = optics_for(serial, fw)
-        prof = {}
-        if stored:
-            # Whitelist carry-over: only these non-FOV fields cross
-            # from the superseded profile into this serving. A drop-list
-            # would leak any FOV-derived key (narrow_joint, score, ...)
-            # the stored 184/186.5 profile happens to carry.
-            prof = {k: stored[0][k]
-                    for k in ("deflare_poly", "gain_default", "roll_b_deg",
-                              "yaw_b_deg", "rim_onset_a_deg",
-                              "rim_onset_b_deg")
-                    if k in stored[0]}
-        superseded = [p.get("id") for p in stored if p.get("id")]
-        # The fitted yaw_b wins for this serial over any stored value
-        # carried above: it is the per-body fit this gate exists to
-        # serve, measured on this body, not a stored-profile guess.
-        # The rim onsets carried above are NOT overwritten: the seam
-        # bias is derived from them generically (derive_seam_bias),
-        # so this body's measured onsets in its stored profile are
-        # the input, and a body without them derives bias 0.
-        prof.update({"id": None, "fov_a": FITTED_FOV_A,
-                     "fov_b": FITTED_FOV_B, "fov_source": "fitted-pair",
-                     "yaw_b_deg": YAW_B_DEG,
-                     "superseded_optics": superseded})
-        if superseded:
-            print(f"CLI| WARNING optics {superseded} superseded by the "
-                  f"fitted plateau-null pair ({FITTED_FOV_A:g}/"
-                  f"{FITTED_FOV_B:g}) for serial {serial}; stored "
-                  f"profile left on disk untouched")
-        return prof, False
-    from steadycut.render.sphere_maps import full_globe_ok
+    served — stored holes are skipped, a fresh hole falls back to the
+    model nominal pair. Narrow joints (< 4 deg ramp) serve but cert-flag
+    narrow_joint (blend ramp eats past coverage: cut + smear, eye-rejected
+    on fb177)."""
+    from steadycut.render.sphere_maps import full_globe_ok, resolve_fov_pair
+    if serial_known:
+        stored_all = optics_for(serial, fw)
+        fitted = [q for q in stored_all
+                  if q.get("fitted") and q.get("status") != "superseded"
+                  and "fov_a" in q and "fov_b" in q
+                  and full_globe_ok(q["fov_a"], q["fov_b"])[0]]
+        if fitted:
+            # Most recently recorded fitted entry serves (see docstring).
+            win = dict(fitted[-1])
+            superseded = [q.get("id") for q in stored_all
+                          if q.get("id") and q.get("id") != win.get("id")]
+            for q in stored_all:
+                if q.get("id") == win.get("id"):
+                    continue
+                for k in ("deflare_poly", "gain_default"):
+                    if k not in win and k in q:
+                        win[k] = q[k]
+            win["fov_source"] = "stored-fitted"
+            win["superseded_optics"] = superseded
+            if superseded:
+                print(f"CLI| WARNING optics {superseded} not served; "
+                      f"the fitted profile {win.get('id')} "
+                      f"({win['fov_a']:g}/{win['fov_b']:g}) serves for serial "
+                      f"{serial}; stored profiles left on disk untouched")
+            return win, False
     pairs = _frames(source)
     if not pairs:
-        return {"id": None, "fov_source": "default"}, True
+        fa, fb = resolve_fov_pair()
+        return {"id": None, "fov_a": fa, "fov_b": fb,
+                "fov_source": "model-fallback"}, True
     stored = (optics_for(serial, fw) if serial_known else [])
     fresh = fit(*pairs[0])
     ffa, ffb, _, _ = fresh
@@ -148,6 +140,7 @@ def select_optics(source, serial, fw, serial_known):
     scored = [(p, _score_profile(pairs, p["fov_a"], p["fov_b"]))
               for p in stored
               if "fov_a" in p and "fov_b" in p
+              and p.get("status") != "superseded"
               and full_globe_ok(p["fov_a"], p["fov_b"])[0]]
     scored.sort(key=lambda r: r[1])
     fresh_score = _score_profile(pairs, ffa, ffb)
@@ -162,11 +155,11 @@ def select_optics(source, serial, fw, serial_known):
         win["fov_source"] = "stored"
         return win, False
     if not fresh_ok:
-        # The fresh fit opened coverage holes: serve bench defaults (full
-        # globe), never the hole. Selection stays refused.
-        from steadycut.render.stitch import LENS_FOV_A, LENS_FOV_B
-        return {"id": None, "fov_a": LENS_FOV_A, "fov_b": LENS_FOV_B,
-                "fov_source": "default"}, True
+        # The fresh fit opened coverage holes: serve the model nominal
+        # pair (full globe), never the hole. Selection stays refused.
+        fa, fb = resolve_fov_pair()
+        return {"id": None, "fov_a": fa, "fov_b": fb,
+                "fov_source": "model-fallback"}, True
     if not serial_known:
         return {"id": None, "fov_a": ffa, "fov_b": ffb,
                 "fov_source": "fresh"}, True

@@ -33,17 +33,22 @@ from steadycut.render.sphere_maps import (blend_weight, check_seam_bias,
                                           seam_bias_limits_deg,
                                           seam_bias_px)
 from steadycut.render.stitch import StitchSpec
+from steadycut.ingest.cameras.insta360_x4 import PROFILE as _X4
 
-# The fitted-pair serial is imported, never spelled: the bias code
-# path must carry no serial literal (grep-proof pin below).
-SERIAL = stitch_mod.FITTED_FOV_SERIAL
+MODEL_FA, MODEL_FB = _X4.lens.fov_pair()
+
+# Synthetic fitted body (fixture data): derivation is generic over
+# any body's fitted profile; no serial or fitted value lives in code.
+SERIAL = "SYNTHBIAS01"
+FIT_FA, FIT_FB = 192.0, 196.0      # synthetic fitted pair fixture
+FIT_ROLL, FIT_YAW = 2.1, 0.7       # synthetic fitted deltas fixture
 _ffmpeg = pytest.mark.skipif(shutil.which("ffmpeg") is None,
                              reason="ffmpeg required for v360 probes")
 
-_PLAIN = ("[0:v]v360=input=fisheye:output=e:ih_fov=185.6"
-          ":iv_fov=185.6:w=2048:h=1024,format=yuv444p[c];"
-          "[1:v]v360=input=fisheye:output=e:ih_fov=197.5"
-          ":iv_fov=197.5:yaw=180:w=2048:h=1024,format=yuv444p[d];"
+_PLAIN = (f"[0:v]v360=input=fisheye:output=e:ih_fov={MODEL_FA:g}"
+          f":iv_fov={MODEL_FA:g}:w=2048:h=1024,format=yuv444p[c];"
+          f"[1:v]v360=input=fisheye:output=e:ih_fov={MODEL_FB:g}"
+          f":iv_fov={MODEL_FB:g}:yaw=180:w=2048:h=1024,format=yuv444p[d];"
           "[2:v]format=gbrp[e];[c][d][e]maskedmerge,format=yuv444p[s]")
 
 
@@ -66,6 +71,7 @@ def _crossing(row, near):
 
 def test_default_bias_zero_and_no_code_literal():
     assert StitchSpec().seam_bias_deg == 0.0
+    assert not hasattr(stitch_mod, "FITTED_FOV_SERIAL")
     # Generic derivation only: a spec built without the CLI profile
     # derivation is unbiased, whatever body it later serves.
     assert seam_bias_px(3.0, 2048) == pytest.approx(17.0667, abs=1e-3)
@@ -217,11 +223,11 @@ def test_cache_tokens_and_mask_names(tmp_path, monkeypatch):
     _isolate_cache(tmp_path, monkeypatch)
     assert stitch_mod._seam_bias_token(0.0) == ""
     assert stitch_mod._seam_bias_token(3.0) == "_seambias3"
-    m0 = stitch_mod.mask_path(185.6, 4.0, 256, 128, 197.5)
-    assert m0.name == "mask_v2_F185.6-197.5_R4_256x128_rim92.png"
-    m1 = stitch_mod.mask_path(185.6, 4.0, 256, 128, 197.5,
+    m0 = stitch_mod.mask_path(FIT_FA, 4.0, 256, 128, FIT_FB)
+    assert m0.name == f"mask_v2_F{FIT_FA:g}-{FIT_FB:g}_R4_256x128_rim92.png"
+    m1 = stitch_mod.mask_path(FIT_FA, 4.0, 256, 128, FIT_FB,
                               seam_bias_deg=3.0)
-    assert m1.name == ("mask_v2_F185.6-197.5_R4_256x128_rim92"
+    assert m1.name == (f"mask_v2_F{FIT_FA:g}-{FIT_FB:g}_R4_256x128_rim92"
                        "_seambias3.png")
     assert m1 != m0 and m1.exists()
     # out-of-coverage bias refuses before any file is written
@@ -233,12 +239,14 @@ def test_cache_tokens_and_mask_names(tmp_path, monkeypatch):
     delta = np.zeros((64, 128, 3), np.float32)
     p0, _ = stitch_mod.sphere_delta_to_lens(StitchSpec(), delta, size=180)
     p1, _ = stitch_mod.sphere_delta_to_lens(
-        StitchSpec(seam_bias_deg=3.0), delta, size=180)
+        StitchSpec(seam_bias_deg=3.0, lens_fov_a=FIT_FA,
+                   lens_fov_b=FIT_FB), delta, size=180)
     assert "_seambias" not in p0.name and "_seambias3" in p1.name
     pp0, _, cert0 = stitch_mod.leveling_frames(
         StitchSpec(), {512: [6.0, 0.0, 0.0]}, size=180)
     pp1, _, cert1 = stitch_mod.leveling_frames(
-        StitchSpec(seam_bias_deg=3.0), {512: [6.0, 0.0, 0.0]}, size=180)
+        StitchSpec(seam_bias_deg=3.0, lens_fov_a=FIT_FA,
+                   lens_fov_b=FIT_FB), {512: [6.0, 0.0, 0.0]}, size=180)
     assert "_seambias" not in pp0.name and "_seambias3" in pp1.name
     assert cert0["seam_bias_deg"] == 0.0
     assert cert1["seam_bias_deg"] == 3.0
@@ -247,14 +255,16 @@ def test_cache_tokens_and_mask_names(tmp_path, monkeypatch):
     k0 = stitch_mod._probe_cache_key(str(src), StitchSpec(), (1, 1, 1),
                                      0.0, (1024, 512), 92)
     k1 = stitch_mod._probe_cache_key(
-        str(src), StitchSpec(seam_bias_deg=3.0), (1, 1, 1),
-        0.0, (1024, 512), 92)
+        str(src), StitchSpec(seam_bias_deg=3.0, lens_fov_a=FIT_FA,
+                             lens_fov_b=FIT_FB), (1, 1, 1), 0.0,
+        (1024, 512), 92)
     assert k0 is not None and k0 != k1
 
 
 def test_segment_info_and_mask_carry_bias(tmp_path, monkeypatch):
     _isolate_cache(tmp_path, monkeypatch)
-    spec = StitchSpec(seam_bias_deg=3.0)
+    spec = StitchSpec(seam_bias_deg=3.0, lens_fov_a=FIT_FA,
+                      lens_fov_b=FIT_FB)
     mask, info = stitch_mod.segment_trim_masks(
         str(tmp_path / "clip.insv"), spec, (1.0, 1.0, 1.0), 0.0, None,
         "30", sphere_size=(256, 128))
@@ -321,7 +331,8 @@ def test_stills_filename_bias_token(tmp_path, monkeypatch):
         gain=(1.0, 1.0, 1.0), sphere_size=(512, 256))
     assert "_seambias" not in d0.name
     d1 = stitch_mod.sphere_still(
-        str(syn), StitchSpec(seam_bias_deg=3.0, deflare_scale=(0.0, 0.0)),
+        str(syn), StitchSpec(seam_bias_deg=3.0, deflare_scale=(0.0, 0.0),
+                             lens_fov_a=FIT_FA, lens_fov_b=FIT_FB),
         0.0, gain=(1.0, 1.0, 1.0), sphere_size=(512, 256))
     assert "_seambias3" in d1.name
 
@@ -351,7 +362,7 @@ def _prof(fa, fb, **kw):
     return d
 
 
-def test_fitted_gate_carries_onsets_derives_bias(cfg, monkeypatch):
+def test_fitted_profile_carries_onsets_derives_bias(cfg, monkeypatch):
     R.record_measured(SERIAL, model="Insta360 X4", fw="v1")
     entry = R.record_optics(
         SERIAL,
@@ -359,26 +370,39 @@ def test_fitted_gate_carries_onsets_derives_bias(cfg, monkeypatch):
               narrow_joint=True, score=0.42, status="confirmed"),
         serial_known=True)
     stored_id = entry["optics"][-1]["id"]
+    R.record_fitted_optics(
+        SERIAL, {"fov_a": FIT_FA, "fov_b": FIT_FB, "fw": "v1",
+                 "status": "confirmed", "roll_b_deg": FIT_ROLL,
+                 "yaw_b_deg": FIT_YAW}, supersedes=[stored_id])
     R.record_rim_onsets(SERIAL, 91.2, 97.0, note="synthetic fixture")
     monkeypatch.setattr(S, "_frames", lambda source, times=None: [])
     prof, fresh = S.select_optics("clip.insv", SERIAL, "v1", True)
-    # Onsets carry through the fitted whitelist untouched; the bias
-    # is derived from them, never served from a stored field or a
-    # code literal; poison keys still blocked.
+    # Onsets carry in the fitted profile; the bias is derived from
+    # them, never served from a stored field or a code literal;
+    # poison candidate keys (other than deflare/gain) still do not
+    # cross over, and the candidate's own roll/yaw lose to the
+    # fitted profile's.
+    assert (prof["fov_a"], prof["fov_b"]) == (FIT_FA, FIT_FB)
+    assert prof["fov_source"] == "stored-fitted"
     assert prof["rim_onset_a_deg"] == 91.2
     assert prof["rim_onset_b_deg"] == 97.0
     assert prof.get("seam_bias_deg") != 9.9
     assert S.derive_seam_bias(prof) == pytest.approx(2.9, abs=1e-9)
-    assert prof["yaw_b_deg"] == 0.575
-    for poison in ("narrow_joint", "score", "status", "fw"):
+    assert prof["roll_b_deg"] == FIT_ROLL
+    assert prof["yaw_b_deg"] == FIT_YAW
+    for poison in ("narrow_joint", "score"):
         assert poison not in prof
     assert prof["superseded_optics"] == [stored_id]
     assert fresh is False
 
 
-def test_fitted_gate_no_onsets_derives_zero(cfg, monkeypatch):
+def test_fitted_profile_no_onsets_derives_zero(cfg, monkeypatch):
+    R.record_measured(SERIAL, model="Insta360 X4", fw="v1")
+    R.record_fitted_optics(SERIAL, {"fov_a": FIT_FA, "fov_b": FIT_FB,
+                                    "fw": "v1", "status": "confirmed"})
     monkeypatch.setattr(S, "_frames", lambda source, times=None: [])
     prof, fresh = S.select_optics("clip.insv", SERIAL, "v1", True)
+    assert (prof["fov_a"], prof["fov_b"]) == (FIT_FA, FIT_FB)
     assert "rim_onset_a_deg" not in prof
     assert S.derive_seam_bias(prof) == 0.0
     assert fresh is False
@@ -386,8 +410,8 @@ def test_fitted_gate_no_onsets_derives_zero(cfg, monkeypatch):
 
 def test_cli_cert_records_seam_bias(cfg, monkeypatch, capsys):
     """Drive main() hermetically to the written certificate (pattern
-    from test_fitted_fov_pair): fitted serial with measured onsets
-    in its stored profile derives bias 2.9 in both the optics cert
+    from test_fitted_fov_pair): fitted profile with measured onsets
+    derives bias 2.9 in both the optics cert
     (with the onset inputs recorded) and the reframe stitch record."""
     import json
     from dataclasses import replace as dc_replace
@@ -404,6 +428,11 @@ def test_cli_cert_records_seam_bias(cfg, monkeypatch, capsys):
     R.record_measured(SERIAL, model="Insta360 X4", fw="v1")
     entry = R.record_optics(SERIAL, _prof(184.0, 186.5), serial_known=True)
     stored_id = entry["optics"][-1]["id"]
+    fitted_entry = R.record_fitted_optics(
+        SERIAL, {"fov_a": FIT_FA, "fov_b": FIT_FB, "fw": "v1",
+                 "status": "confirmed", "roll_b_deg": FIT_ROLL,
+                 "yaw_b_deg": FIT_YAW}, supersedes=[stored_id])
+    fitted_id = fitted_entry["optics"][-1]["id"]
     R.record_rim_onsets(SERIAL, 91.2, 97.0, note="synthetic fixture")
 
     profile = dc_replace(X4, axis_map=AxisMap(yaw=(1, -1), pitch=(2, -1),
@@ -448,16 +477,17 @@ def test_cli_cert_records_seam_bias(cfg, monkeypatch, capsys):
 
     cert = json.loads(out.with_suffix(".cert.json").read_text())
     optics = cert["optics"]
-    assert optics["fov_source"] == "fitted-pair"
-    assert optics["lens_fov_a"] == 185.6
-    assert optics["lens_fov_b"] == 197.5
-    assert optics["roll_b_deg"] == 1.34
-    assert optics["yaw_b_deg"] == 0.575
+    assert optics["id"] == fitted_id
+    assert optics["fov_source"] == "stored-fitted"
+    assert optics["lens_fov_a"] == FIT_FA
+    assert optics["lens_fov_b"] == FIT_FB
+    assert optics["roll_b_deg"] == FIT_ROLL
+    assert optics["yaw_b_deg"] == FIT_YAW
     assert optics["seam_bias_deg"] == pytest.approx(2.9, abs=1e-9)
     assert optics["rim_onset_a_deg"] == 91.2
     assert optics["rim_onset_b_deg"] == 97.0
     assert cert["stitch"]["seam_bias_deg"] == pytest.approx(2.9, abs=1e-9)
-    assert cert["stitch"]["yaw_b_deg"] == 0.575
+    assert cert["stitch"]["yaw_b_deg"] == FIT_YAW
 
 
 def test_probe_plateau_for_bias():
@@ -527,21 +557,25 @@ def test_derive_absurd_onsets_zero():
         pytest.approx(6.5, abs=1e-9)
 
 
-def test_fitted_gate_onsets_carry_from_stored0_only(monkeypatch):
-    # Pinned behaviour: the fitted-pair whitelist carries onsets
-    # from stored[0] only (record_rim_onsets writes every stored
-    # profile, so [0] carries the current measurement; a later
-    # profile's onsets never silently replace it here).
+def test_fitted_entry_onsets_served_not_transplanted(monkeypatch):
+    # Pinned behaviour (migrated semantics): the fitted registry
+    # entry serves its OWN rim onsets; superseded profiles' onsets
+    # are never transplanted into the serving (the pre-migration
+    # fitted gate carried stored[0]'s onsets through a whitelist --
+    # that rule died with the serial gate).
     profs = [{"id": "p0", **_prof(184.0, 186.5),
+              "rim_onset_a_deg": 80.0, "rim_onset_b_deg": 80.0},
+             {"id": "fit1", "fitted": True, **_prof(185.6, 197.5),
               "rim_onset_a_deg": 91.2, "rim_onset_b_deg": 97.0},
              {"id": "p1", **_prof(184.0, 186.5),
-              "rim_onset_a_deg": 80.0, "rim_onset_b_deg": 80.0}]
+              "rim_onset_a_deg": 85.0, "rim_onset_b_deg": 85.0}]
     monkeypatch.setattr(S, "optics_for", lambda serial, fw: profs)
     prof, fresh = S.select_optics("clip.insv", SERIAL, "v1", True)
     assert prof["rim_onset_a_deg"] == 91.2
     assert prof["rim_onset_b_deg"] == 97.0
     assert S.derive_seam_bias(prof) == pytest.approx(2.9, abs=1e-9)
     assert prof["superseded_optics"] == ["p0", "p1"]
+    assert prof["fov_source"] == "stored-fitted"
     assert fresh is False
 
 

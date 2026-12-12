@@ -20,22 +20,28 @@ import pytest
 import steadycut.render.stitch as stitch_mod
 from steadycut.render.sphere_maps import build_maps, lens_to_sphere
 from steadycut.render.stitch import StitchSpec
+from steadycut.ingest.cameras.insta360_x4 import PROFILE as _X4
+
+MODEL_FA, MODEL_FB = _X4.lens.fov_pair()
+# Wide-pair fixture for transport probes: an explicit spec input,
+# not a code default (defaults are the model pair above).
+FIXTURE_FA, FIXTURE_FB = 190.0, 194.0
 
 _ffmpeg = pytest.mark.skipif(shutil.which("ffmpeg") is None,
                              reason="ffmpeg required for v360 probes")
 
-# Exact default-spec serving graphs (pre-yaw spelling at 185.6/197.5).
-_PLAIN = ("[0:v]v360=input=fisheye:output=e:ih_fov=185.6"
-          ":iv_fov=185.6:w=2048:h=1024,format=yuv444p[c];"
-          "[1:v]v360=input=fisheye:output=e:ih_fov=197.5"
-          ":iv_fov=197.5:yaw=180:w=2048:h=1024,format=yuv444p[d];"
+# Exact default-spec serving graphs (pre-yaw spelling at the model pair).
+_PLAIN = (f"[0:v]v360=input=fisheye:output=e:ih_fov={MODEL_FA:g}"
+          f":iv_fov={MODEL_FA:g}:w=2048:h=1024,format=yuv444p[c];"
+          f"[1:v]v360=input=fisheye:output=e:ih_fov={MODEL_FB:g}"
+          f":iv_fov={MODEL_FB:g}:yaw=180:w=2048:h=1024,format=yuv444p[d];"
           "[2:v]format=gbrp[e];[c][d][e]maskedmerge,format=yuv444p[s]")
-_TONE = ("[0:v]v360=input=fisheye:output=e:ih_fov=185.6"
-         ":iv_fov=185.6:w=2048:h=1024,format=gbrp[c0];"
+_TONE = (f"[0:v]v360=input=fisheye:output=e:ih_fov={MODEL_FA:g}"
+         f":iv_fov={MODEL_FA:g}:w=2048:h=1024,format=gbrp[c0];"
          "[3:v]format=gbrp[tAp];[c0][tAp]blend=all_mode=addition[c1];"
          "[4:v]format=gbrp[tAn];[c1][tAn]blend=all_mode=subtract[c];"
-         "[1:v]v360=input=fisheye:output=e:ih_fov=197.5"
-         ":iv_fov=197.5:yaw=180:w=2048:h=1024,format=gbrp[d0];"
+         f"[1:v]v360=input=fisheye:output=e:ih_fov={MODEL_FB:g}"
+         f":iv_fov={MODEL_FB:g}:yaw=180:w=2048:h=1024,format=gbrp[d0];"
          "[5:v]format=gbrp[tBp];[d0][tBp]blend=all_mode=addition[d1];"
          "[6:v]format=gbrp[tBn];[d1][tBn]blend=all_mode=subtract[d];"
          "[2:v]format=gbrp[e];[c][d][e]maskedmerge,format=yuv444p[s]")
@@ -57,12 +63,14 @@ def _fg(spec, monkeypatch, tmp_path, tone=None):
     return fg, seen
 
 
-def test_default_yaw_is_zero_and_fitted_constant():
+def test_default_yaw_is_zero_and_no_fitted_constant():
     spec = StitchSpec()
     assert spec.yaw_b_deg == 0.0
-    assert stitch_mod.YAW_B_DEG == pytest.approx(0.575)
-    assert stitch_mod.YAW_B_SERIAL == "IBMYA2410M3EB5"
-    assert stitch_mod.YAW_B_SERIAL == stitch_mod.ROLL_B_SERIAL
+    # Fitted yaw/roll are per-body registry data, never code constants
+    # or serial gates.
+    assert not hasattr(stitch_mod, "YAW_B_DEG")
+    assert not hasattr(stitch_mod, "YAW_B_SERIAL")
+    assert not hasattr(stitch_mod, "ROLL_B_SERIAL")
 
 
 def test_serving_graph_bit_identical_at_default(tmp_path, monkeypatch):
@@ -207,7 +215,7 @@ def _blob_centroids(img):
 
 
 def _analytic_O(x, y, yaw, roll=0.0, w=2048, h=1024):
-    sx, sy, _ = lens_to_sphere(197.5, size=720, w=w, h=h, back=True,
+    sx, sy, _ = lens_to_sphere(FIXTURE_FB, size=720, w=w, h=h, back=True,
                                roll_b_deg=roll, yaw_b_deg=yaw)
     return (float(sx[y, x]) + w / 2) % w, float(sy[y, x])
 
@@ -227,7 +235,8 @@ def test_stills_equirect_dot_probe_yaw(tmp_path, monkeypatch):
     import tempfile
     xs = {}
     for yaw in (0.0, 0.575):
-        spec = StitchSpec(yaw_b_deg=yaw, deflare_scale=(0.0, 0.0))
+        spec = StitchSpec(yaw_b_deg=yaw, deflare_scale=(0.0, 0.0),
+                          lens_fov_a=FIXTURE_FA, lens_fov_b=FIXTURE_FB)
         with tempfile.TemporaryDirectory() as td:
             _, eb = stitch_mod.lens_equirects(
                 str(syn), spec, (1.0, 1.0, 1.0), 0.0, td,
@@ -250,7 +259,8 @@ def test_serving_filtergraph_dot_probe_yaw_roll(tmp_path, monkeypatch):
     _isolate_cache(tmp_path, monkeypatch)
     black, bimg = _dot_frame(tmp_path)
     spec = StitchSpec(yaw_b_deg=0.575, roll_b_deg=1.34,
-                      deflare_scale=(0.0, 0.0))
+                      deflare_scale=(0.0, 0.0),
+                      lens_fov_a=FIXTURE_FA, lens_fov_b=FIXTURE_FB)
     fg, mask = stitch_mod.sphere_filtergraph(
         spec, (1.0, 1.0, 1.0), sphere_size=(2048, 1024))
     assert "rorder=" not in fg
@@ -272,19 +282,19 @@ def test_serving_filtergraph_dot_probe_yaw_roll(tmp_path, monkeypatch):
 
 def test_cache_keys_yaw_token_and_zero_spelling(tmp_path, monkeypatch):
     _isolate_cache(tmp_path, monkeypatch)
-    m0 = stitch_mod.mask_path(185.6, 4.0, 256, 128, 197.5)
-    assert m0.name == "mask_v2_F185.6-197.5_R4_256x128_rim92.png"
-    m1 = stitch_mod.mask_path(185.6, 4.0, 256, 128, 197.5,
+    m0 = stitch_mod.mask_path(FIXTURE_FA, 4.0, 256, 128, FIXTURE_FB)
+    assert m0.name == f"mask_v2_F{FIXTURE_FA:g}-{FIXTURE_FB:g}_R4_256x128_rim92.png"
+    m1 = stitch_mod.mask_path(FIXTURE_FA, 4.0, 256, 128, FIXTURE_FB,
                               yaw_b_deg=0.575)
-    assert m1.name == ("mask_v2_F185.6-197.5_R4_256x128_rim92"
+    assert m1.name == (f"mask_v2_F{FIXTURE_FA:g}-{FIXTURE_FB:g}_R4_256x128_rim92"
                        "_yaw0.575.png")
     delta = np.zeros((64, 128, 3), np.float32)
     p0, _ = stitch_mod.sphere_delta_to_lens(
         StitchSpec(), delta, size=180)
     p1, _ = stitch_mod.sphere_delta_to_lens(
         StitchSpec(yaw_b_deg=0.575), delta, size=180)
-    assert p0.name == "flow_pos_197.5_delta_oframe2_128x64_180.png"
-    assert p1.name == ("flow_pos_197.5_delta_oframe2_128x64_180"
+    assert p0.name == f"flow_pos_{MODEL_FB:g}_delta_oframe2_128x64_180.png"
+    assert p1.name == (f"flow_pos_{MODEL_FB:g}_delta_oframe2_128x64_180"
                        "_yaw0.575.png")
     pp0, _, cert0 = stitch_mod.leveling_frames(
         StitchSpec(), {512: [6.0, 0.0, 0.0]}, size=180)
@@ -315,11 +325,11 @@ def test_stills_filename_yaw_token(tmp_path, monkeypatch):
     d0 = stitch_mod.sphere_still(
         str(syn), StitchSpec(deflare_scale=(0.0, 0.0)), 0.0,
         gain=(1.0, 1.0, 1.0), sphere_size=(512, 256))
-    assert d0.name == "still_syn_t0_F185.6-197.5_R4_Smeridian.png"
+    assert d0.name == f"still_syn_t0_F{MODEL_FA:g}-{MODEL_FB:g}_R4_Smeridian.png"
     d1 = stitch_mod.sphere_still(
         str(syn), StitchSpec(yaw_b_deg=0.575, deflare_scale=(0.0, 0.0)),
         0.0, gain=(1.0, 1.0, 1.0), sphere_size=(512, 256))
-    assert d1.name == ("still_syn_t0_F185.6-197.5_yaw0.575"
+    assert d1.name == (f"still_syn_t0_F{MODEL_FA:g}-{MODEL_FB:g}_yaw0.575"
                        "_R4_Smeridian.png")
 
 
@@ -379,7 +389,8 @@ def test_impulse_lands_own_seam_with_yaw(seam, tmp_path, monkeypatch):
     its own seam within 1 px. Without the analytic yaw fold it lands
     ~3.3 px off in x."""
     _isolate_cache(tmp_path, monkeypatch)
-    spec = StitchSpec(yaw_b_deg=0.575, roll_b_deg=1.34)
+    spec = StitchSpec(yaw_b_deg=0.575, roll_b_deg=1.34,
+                      lens_fov_a=FIXTURE_FA, lens_fov_b=FIXTURE_FB)
     pp, _ = stitch_mod.sphere_delta_to_lens(spec, _impulse_delta(seam))
     cx, cy = _served_centroid(pp, spec, tmp_path, f"d{seam}")
     dx = float((cx - seam + 1024) % 2048 - 1024)

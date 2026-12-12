@@ -201,7 +201,9 @@ def test_leveling_step_lands_at_its_own_seam(seam, tmp_path, monkeypatch):
     +/-2 px). Pre-fix the AN-vs-O comparison put the feather on the
     opposite seam (512 landed at ~1535)."""
     _isolate_cache(tmp_path, monkeypatch)
-    spec = StitchSpec(method="blend")
+    # Explicit wide-pair fixture: impulse landing pins need a wide
+    # joint (the model fallback pair's is only ~3 deg wide).
+    spec = StitchSpec(method="blend", lens_fov_a=190.0, lens_fov_b=194.0)
     pp, _nn, cert = leveling_frames(spec, {seam: [6.0, 6.0, 6.0]})
     assert cert["applied"] is True
     delivered = _served_centroid_x(pp, spec, tmp_path, f"lev{seam}")

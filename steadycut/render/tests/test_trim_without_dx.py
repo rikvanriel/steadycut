@@ -96,8 +96,10 @@ def test_detailed_threading_zero_behavior_change():
     A = (rng.random((256, 2048, 3)) * 255).astype(np.uint8)
     B = (rng.random((256, 2048, 3)) * 255).astype(np.uint8)
     B[100:160, 490:570] = A[100:160, 446:526]
-    plain = find_duplicates(A, B, seams=(512,))
-    spans = find_duplicates_detailed(A, B, seams=(512,))
+    # Explicit wide-pair fixture (wide joint; see test_dup_trim).
+    plain = find_duplicates(A, B, seams=(512,), fov_a=190.0, fov_b=194.0)
+    spans = find_duplicates_detailed(A, B, seams=(512,), fov_a=190.0,
+                                     fov_b=194.0)
     assert [tuple(s[:4]) for s in spans] == [tuple(r) for r in plain]
     assert all(isinstance(s, Span) and len(s) == 11 for s in spans)
     s = spans[0]
@@ -211,7 +213,8 @@ def test_tree_lookalike_skips_without_disp():
     orig = N.span_displacement
     N.span_displacement = lambda *a, **k: (None, 3)
     try:
-        M, cert = N.auto_repair(A, B, wgt, seams=(512,))
+        M, cert = N.auto_repair(A, B, wgt, seams=(512,), fov_a=190.0,
+                                fov_b=194.0)
     finally:
         N.span_displacement = orig
     assert cert["spans"], "detection must fire on the real spans"
@@ -254,7 +257,8 @@ def test_warp_consistency_fails_closed():
     A = cv2.imread(f"{eqdir}/eqA.png")
     B = cv2.imread(f"{eqdir}/eqB.png")
     assert A is not None
-    spans = find_duplicates_detailed(A, B, seams=(512,))
+    spans = find_duplicates_detailed(A, B, seams=(512,), fov_a=190.0,
+                                     fov_b=194.0)
     assert [s for s in spans if s.y0 < 200] == [], spans
     alias = spans[0]._replace(disp=spans[0].disp + 40.0,
                               disps=tuple(d + 40.0
@@ -302,7 +306,8 @@ def test_parallax_budget_veto():
     orig = N.span_displacement
     N.span_displacement = lambda *a, **k: (400.0, 5)
     try:
-        _, cert = N.auto_repair(A, B, wgt, seams=(512,))
+        _, cert = N.auto_repair(A, B, wgt, seams=(512,), fov_a=190.0,
+                                fov_b=194.0)
     finally:
         N.span_displacement = orig
     assert cert["spans"], "detection must fire"

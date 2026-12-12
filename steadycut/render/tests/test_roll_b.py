@@ -19,23 +19,29 @@ import pytest
 import steadycut.render.stitch as stitch_mod
 from steadycut.render.sphere_maps import build_maps, lens_to_sphere
 from steadycut.render.stitch import StitchSpec
+from steadycut.ingest.cameras.insta360_x4 import PROFILE as _X4
+
+MODEL_FA, MODEL_FB = _X4.lens.fov_pair()
+# Wide-pair fixture for transport probes: an explicit spec input,
+# not a code default (defaults are the model pair above).
+FIXTURE_FA, FIXTURE_FB = 190.0, 194.0
 
 _ffmpeg = pytest.mark.skipif(shutil.which("ffmpeg") is None,
                              reason="ffmpeg required for v360 probes")
 
 # Exact default-spec serving graphs (pre-roll HEAD spelling). roll_b_deg
 # defaults to 0.0 and must emit no roll term at all.
-_PLAIN = ("[0:v]v360=input=fisheye:output=e:ih_fov=185.6"
-          ":iv_fov=185.6:w=2048:h=1024,format=yuv444p[c];"
-          "[1:v]v360=input=fisheye:output=e:ih_fov=197.5"
-          ":iv_fov=197.5:yaw=180:w=2048:h=1024,format=yuv444p[d];"
+_PLAIN = (f"[0:v]v360=input=fisheye:output=e:ih_fov={MODEL_FA:g}"
+          f":iv_fov={MODEL_FA:g}:w=2048:h=1024,format=yuv444p[c];"
+          f"[1:v]v360=input=fisheye:output=e:ih_fov={MODEL_FB:g}"
+          f":iv_fov={MODEL_FB:g}:yaw=180:w=2048:h=1024,format=yuv444p[d];"
           "[2:v]format=gbrp[e];[c][d][e]maskedmerge,format=yuv444p[s]")
-_TONE = ("[0:v]v360=input=fisheye:output=e:ih_fov=185.6"
-         ":iv_fov=185.6:w=2048:h=1024,format=gbrp[c0];"
+_TONE = (f"[0:v]v360=input=fisheye:output=e:ih_fov={MODEL_FA:g}"
+         f":iv_fov={MODEL_FA:g}:w=2048:h=1024,format=gbrp[c0];"
          "[3:v]format=gbrp[tAp];[c0][tAp]blend=all_mode=addition[c1];"
          "[4:v]format=gbrp[tAn];[c1][tAn]blend=all_mode=subtract[c];"
-         "[1:v]v360=input=fisheye:output=e:ih_fov=197.5"
-         ":iv_fov=197.5:yaw=180:w=2048:h=1024,format=gbrp[d0];"
+         f"[1:v]v360=input=fisheye:output=e:ih_fov={MODEL_FB:g}"
+         f":iv_fov={MODEL_FB:g}:yaw=180:w=2048:h=1024,format=gbrp[d0];"
          "[5:v]format=gbrp[tBp];[d0][tBp]blend=all_mode=addition[d1];"
          "[6:v]format=gbrp[tBn];[d1][tBn]blend=all_mode=subtract[d];"
          "[2:v]format=gbrp[e];[c][d][e]maskedmerge,format=yuv444p[s]")
@@ -62,9 +68,9 @@ def _fg(spec, monkeypatch, tmp_path, tone=None):
 def test_default_roll_is_zero():
     spec = StitchSpec()
     assert spec.roll_b_deg == 0.0
-    # The fitted bench-body value exists as a constant, not a default:
+    # A fitted roll is per-body registry data, never a code constant:
     # an unconfigured spec must stay on the uncorrected path.
-    assert stitch_mod.ROLL_B_DEG == pytest.approx(1.34)
+    assert not hasattr(stitch_mod, "ROLL_B_DEG")
 
 
 def test_serving_graph_bit_identical_at_default(tmp_path, monkeypatch):
@@ -170,7 +176,7 @@ def _right_dot_y(blobs):
 
 
 def _analytic_O(x, y, roll, w=1024, h=512):
-    sx, sy, _ = lens_to_sphere(197.5, size=720, w=w, h=h, back=True,
+    sx, sy, _ = lens_to_sphere(FIXTURE_FB, size=720, w=w, h=h, back=True,
                                roll_b_deg=roll)
     return (float(sx[y, x]) + w / 2) % w, float(sy[y, x])
 
@@ -189,7 +195,8 @@ def test_stills_equirect_dot_probe(tmp_path, monkeypatch):
                    check=True)
     import tempfile
     for roll in (0.0, 1.34):
-        spec = StitchSpec(roll_b_deg=roll, deflare_scale=(0.0, 0.0))
+        spec = StitchSpec(roll_b_deg=roll, deflare_scale=(0.0, 0.0),
+                          lens_fov_a=FIXTURE_FA, lens_fov_b=FIXTURE_FB)
         with tempfile.TemporaryDirectory() as td:
             _, eb = stitch_mod.lens_equirects(
                 str(syn), spec, (1.0, 1.0, 1.0), 0.0, td,
@@ -209,7 +216,8 @@ def test_serving_filtergraph_dot_probe(tmp_path, monkeypatch):
     _isolate_cache(tmp_path, monkeypatch)
     black, bimg = _dot_frame(tmp_path)
     for roll in (0.0, 1.34):
-        spec = StitchSpec(roll_b_deg=roll, deflare_scale=(0.0, 0.0))
+        spec = StitchSpec(roll_b_deg=roll, deflare_scale=(0.0, 0.0),
+                          lens_fov_a=FIXTURE_FA, lens_fov_b=FIXTURE_FB)
         fg, mask = stitch_mod.sphere_filtergraph(
             spec, (1.0, 1.0, 1.0), sphere_size=(1024, 512))
         out = tmp_path / f"fg_{roll}.png"
@@ -228,11 +236,11 @@ def test_serving_filtergraph_dot_probe(tmp_path, monkeypatch):
 def test_cache_keys_roll_token_and_zero_spelling(tmp_path, monkeypatch):
     _isolate_cache(tmp_path, monkeypatch)
     # Mask: exact pre-roll spelling at 0; token appended when nonzero.
-    m0 = stitch_mod.mask_path(185.6, 4.0, 256, 128, 197.5)
-    assert m0.name == "mask_v2_F185.6-197.5_R4_256x128_rim92.png"
-    m1 = stitch_mod.mask_path(185.6, 4.0, 256, 128, 197.5,
+    m0 = stitch_mod.mask_path(FIXTURE_FA, 4.0, 256, 128, FIXTURE_FB)
+    assert m0.name == f"mask_v2_F{FIXTURE_FA:g}-{FIXTURE_FB:g}_R4_256x128_rim92.png"
+    m1 = stitch_mod.mask_path(FIXTURE_FA, 4.0, 256, 128, FIXTURE_FB,
                               roll_b_deg=1.34)
-    assert m1.name == ("mask_v2_F185.6-197.5_R4_256x128_rim92"
+    assert m1.name == (f"mask_v2_F{FIXTURE_FA:g}-{FIXTURE_FB:g}_R4_256x128_rim92"
                        "_roll1.34.png")
     # Delta transport keys.
     delta = np.zeros((64, 128, 3), np.float32)
@@ -240,8 +248,8 @@ def test_cache_keys_roll_token_and_zero_spelling(tmp_path, monkeypatch):
         StitchSpec(), delta, size=180)
     p1, _ = stitch_mod.sphere_delta_to_lens(
         StitchSpec(roll_b_deg=1.34), delta, size=180)
-    assert p0.name == "flow_pos_197.5_delta_oframe2_128x64_180.png"
-    assert p1.name == ("flow_pos_197.5_delta_oframe2_128x64_180"
+    assert p0.name == f"flow_pos_{MODEL_FB:g}_delta_oframe2_128x64_180.png"
+    assert p1.name == (f"flow_pos_{MODEL_FB:g}_delta_oframe2_128x64_180"
                        "_roll1.34.png")
     # Leveling keys + cert.
     pp0, _, cert0 = stitch_mod.leveling_frames(
@@ -274,11 +282,11 @@ def test_stills_filename_roll_token(tmp_path, monkeypatch):
     d0 = stitch_mod.sphere_still(
         str(syn), StitchSpec(deflare_scale=(0.0, 0.0)), 0.0,
         gain=(1.0, 1.0, 1.0), sphere_size=(512, 256))
-    assert d0.name == "still_syn_t0_F185.6-197.5_R4_Smeridian.png"
+    assert d0.name == f"still_syn_t0_F{MODEL_FA:g}-{MODEL_FB:g}_R4_Smeridian.png"
     d1 = stitch_mod.sphere_still(
         str(syn), StitchSpec(roll_b_deg=1.34, deflare_scale=(0.0, 0.0)),
         0.0, gain=(1.0, 1.0, 1.0), sphere_size=(512, 256))
-    assert d1.name == ("still_syn_t0_F185.6-197.5_roll1.34"
+    assert d1.name == (f"still_syn_t0_F{MODEL_FA:g}-{MODEL_FB:g}_roll1.34"
                        "_R4_Smeridian.png")
 
 
@@ -331,7 +339,8 @@ def test_impulse_lands_own_seam_with_roll(seam, tmp_path, monkeypatch):
     is pinned in the equator corridor band (full-height centroids are
     skewed by pole-row validity, not by seam landing)."""
     _isolate_cache(tmp_path, monkeypatch)
-    spec = StitchSpec(roll_b_deg=1.34)
+    spec = StitchSpec(roll_b_deg=1.34, lens_fov_a=FIXTURE_FA,
+                      lens_fov_b=FIXTURE_FB)
     pp, _ = stitch_mod.sphere_delta_to_lens(spec, _impulse_delta(seam))
     cx, cy = _served_centroid(pp, spec, tmp_path, f"d{seam}")
     assert abs(_wrap_diff(cx, seam)) <= 1.0, (seam, cx)

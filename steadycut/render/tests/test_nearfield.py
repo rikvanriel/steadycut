@@ -67,7 +67,8 @@ def test_auto_repair_fires_on_shifted_pair():
     h, w = A.shape[:2]
     wgt = np.zeros((h, w), np.float32)
     wgt[:, 1536:] = 1.0
-    M, cert = auto_repair(A, B, wgt)
+    # Explicit wide-pair fixture: the span sits in a wide joint.
+    M, cert = auto_repair(A, B, wgt, fov_a=190.0, fov_b=194.0)
     assert M is not None
     assert cert["spans"], "detection must still fire"
     assert all(s["action"] == "warp+trim+patch" for s in cert["spans"]), \

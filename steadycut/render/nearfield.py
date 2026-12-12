@@ -80,7 +80,7 @@ def span_displacement(eqA, eqB, rect, min_dx=8, max_dx=150, max_dy=10):
     return float(med), n
 
 
-def lens_validity(h, w, fov_a=185.6, fov_b=197.5):
+def lens_validity(h, w, fov_a=None, fov_b=None):
     """Per-lens output-frame validity (axis A at x=w/2, B at x=0).
 
     Renders show pixels past the calibrated FOV (unrectified rim:
@@ -88,6 +88,8 @@ def lens_validity(h, w, fov_a=185.6, fov_b=197.5):
     those directions onto the other lens, which sees them well inside
     its calibration. Returns (validA, validB).
     """
+    from steadycut.render.sphere_maps import resolve_fov_pair
+    fov_a, fov_b = resolve_fov_pair(fov_a, fov_b)
     ys, xs = np.mgrid[0:h, 0:w].astype(float)
     az = (xs / w) * 2 * np.pi
     el = (0.5 - ys / h) * np.pi
@@ -454,7 +456,7 @@ def multiband_merge(A, Bc, wgt, validA, validBc, bands=5):
     return np.clip(res, 0, 255).astype(np.uint8)
 
 
-def repair_spans(eqA, eqB, wgt, spans, fov_a=185.6, fov_b=197.5,
+def repair_spans(eqA, eqB, wgt, spans, fov_a=None, fov_b=None,
                  halfw=150, reroute=True, multiband=True,
                  seam_bias_deg=0.0):
     """Merge eqA/eqB under weight wgt (1 = A) with spans repaired.
@@ -475,7 +477,9 @@ def repair_spans(eqA, eqB, wgt, spans, fov_a=185.6, fov_b=197.5,
     from steadycut.render.corridor_flow import (compose_corrected_B,
                                                 dest_src_window)
     from steadycut.render.dup_trim import apply_trim
-    from steadycut.render.sphere_maps import joint_valid_strip
+    from steadycut.render.sphere_maps import (joint_valid_strip,
+                                              resolve_fov_pair)
+    fov_a, fov_b = resolve_fov_pair(fov_a, fov_b)
     A = np.asarray(eqA)
     B = np.asarray(eqB)
     H, W = A.shape[:2]
@@ -612,7 +616,7 @@ def load_spans(path):
             for it in items]
 
 
-def auto_repair(eqA, eqB, wgt, fov_a=185.6, fov_b=197.5,
+def auto_repair(eqA, eqB, wgt, fov_a=None, fov_b=None,
                 seams=(512, 1536), seam_bias_deg=0.0):
     """Detect double spans and repair them; gated, cert-logged.
 
@@ -625,16 +629,20 @@ def auto_repair(eqA, eqB, wgt, fov_a=185.6, fov_b=197.5,
                                            find_duplicates_sift,
                                            parallax_budget,
                                            ramp_duplication)
-    from steadycut.render.sphere_maps import joint_valid_strip
+    from steadycut.render.sphere_maps import (joint_valid_strip,
+                                              resolve_fov_pair)
+    fov_a, fov_b = resolve_fov_pair(fov_a, fov_b)
     H, W = np.asarray(eqA).shape[:2]
     modelA, _ = lens_validity(H, W, fov_a, fov_b)
     gA = np.asarray(eqA)
     validA = (eroded_validity(_gray(gA), color=gA) & modelA)
     found = []
     for sx in seams:
-        for sp in find_duplicates_detailed(eqA, eqB, seams=(sx,)):
+        for sp in find_duplicates_detailed(eqA, eqB, seams=(sx,),
+                                           fov_a=fov_a, fov_b=fov_b):
             found.append((sx, sp))
-        for r in find_duplicates_sift(eqA, eqB, seams=(sx,)):
+        for r in find_duplicates_sift(eqA, eqB, seams=(sx,),
+                                      fov_a=fov_a, fov_b=fov_b):
             found.append((sx, r))
     cert = {"spans": []}
     if not found:

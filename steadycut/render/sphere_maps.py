@@ -28,8 +28,25 @@ import numpy as np
 C = 1440.0  # lens center px (2880 frame)
 MASK_VERSION = "v2"
 
+_MODEL_FOV_PAIR = None
 
-def lens_geometry(w=2048, h=1024, fov_a=185.6, fov_b=197.5):
+
+def resolve_fov_pair(fov_a=None, fov_b=None):
+    """(fov_a, fov_b) with any None side resolved to the model-nominal
+    pair from the camera model profile (LensGeometry per-lens nominal
+    FOVs -- the single source for the fallback pair). Callers that know
+    a body's fitted or stored pair pass it explicitly; None means "no
+    per-body pair", never a guess at one body's fit."""
+    global _MODEL_FOV_PAIR
+    if _MODEL_FOV_PAIR is None:
+        from steadycut.ingest.cameras.insta360_x4 import PROFILE as _X4
+        _MODEL_FOV_PAIR = _X4.lens.fov_pair()
+    a, b = _MODEL_FOV_PAIR
+    return (a if fov_a is None else float(fov_a),
+            b if fov_b is None else float(fov_b))
+
+
+def lens_geometry(w=2048, h=1024, fov_a=None, fov_b=None):
     """Per-pixel lens incidence + validity for both lenses.
 
     Returns dict with inc_a, inc_b (radians from each lens axis), valid_a,
@@ -37,6 +54,7 @@ def lens_geometry(w=2048, h=1024, fov_a=185.6, fov_b=197.5):
     Pure equidistant model, centered, untilted — the mismatch budget is
     stated in test_fov_fit, not hidden here.
     """
+    fov_a, fov_b = resolve_fov_pair(fov_a, fov_b)
     ys, xs = np.mgrid[0:h, 0:w].astype(np.float64)
     az = (xs / w) * 2 * np.pi
     el = (0.5 - ys / h) * np.pi
@@ -68,9 +86,9 @@ def seam_bias_limits_deg(fov_a: float, fov_b: float,
     stay inside that lens's fitted FOV or the ramp blends pixels a
     lens does not have (validity snapping hardens the ramp edge into
     a cut), so hi = fov_b/2 - 90 - ramp_deg/2 and lo mirrors it with
-    fov_a. An equal-FOV pair leaves only ~0.8 deg at 185.6/185.6 with
-    a 4 deg ramp: the clean-fringe window is shut there (bias trades
-    one lens's fringe for the other's), which is why stored
+    fov_a. An equal-FOV pair leaves only fov/2 - 90 - ramp/2 deg of
+    headroom with a 4 deg ramp: the clean-fringe window is shut there
+    (bias trades one lens's fringe for the other's), which is why stored
     equal-FOV profiles keep bias 0.
     """
     half_ramp = float(ramp_deg) / 2.0
@@ -206,7 +224,7 @@ def _validity_forcing(wgt, g, fov_a, fov_b, incidence_cap_deg,
     return wgt, g["valid_a"] | g["valid_b"]
 
 
-def blend_weight(w=2048, h=1024, ramp_deg=4.0, fov_a=185.6, fov_b=197.5,
+def blend_weight(w=2048, h=1024, ramp_deg=4.0, fov_a=None, fov_b=None,
                  incidence_cap_deg=100.0, seam_bias_deg=0.0):
     """Blend weight 0..1 (1 = lens A) + validity mask.
 
@@ -223,6 +241,7 @@ def blend_weight(w=2048, h=1024, ramp_deg=4.0, fov_a=185.6, fov_b=197.5,
     byte-identical. A bias outside the coverage-safe range for the
     FOV pair raises (check_seam_bias).
     """
+    fov_a, fov_b = resolve_fov_pair(fov_a, fov_b)
     check_seam_bias(fov_a, fov_b, ramp_deg, seam_bias_deg)
     g = lens_geometry(w, h, fov_a, fov_b)
     yaw = g["yaw"]
@@ -258,7 +277,7 @@ def lens_to_sphere(fov, size=2880, w=2048, h=1024, back=False,
     untouched). Folding it here keeps lens-space transports (sphere
     delta, leveling) landing where the rolled serving projection puts
     them; without it they land off by up to roll*sin(incidence) --
-    ~7.6 sphere px at corridor incidence for 1.34 deg.
+    ~7.6 sphere px at corridor incidence for the fitted roll dose.
 
     yaw_b_deg (lens B only, back=True): fitted B yaw delta (deg) added
     to serving's v360 yaw=180. Measured on ffmpeg 8.1.3 with a dot
@@ -268,7 +287,7 @@ def lens_to_sphere(fov, size=2880, w=2048, h=1024, back=False,
     delta (dy untouched), applied BEFORE the roll fold above --
     ffmpeg's default ypr composition (yaw, then roll), measured at
     large angles where the two orders differ by ~19 px; at the fitted
-    0.575deg/1.34deg they differ by <0.2 px. rorder must stay unset.
+    doses they differ by <0.2 px. rorder must stay unset.
     """
     C = size / 2.0
     f = C / (np.radians(fov) / 2)
@@ -298,7 +317,7 @@ def lens_to_sphere(fov, size=2880, w=2048, h=1024, back=False,
     return sx, sy, valid
 
 
-def routed_weight(w=2048, h=1024, ramp_deg=4.0, fov_a=185.6, fov_b=197.5,
+def routed_weight(w=2048, h=1024, ramp_deg=4.0, fov_a=None, fov_b=None,
                   incidence_cap_deg=100.0, polylines=None, corridor_px=64,
                   seam_bias_deg=0.0):
     """Incidence weight gated by routed corridors (Task 3.2).
@@ -316,6 +335,7 @@ def routed_weight(w=2048, h=1024, ramp_deg=4.0, fov_a=185.6, fov_b=197.5,
     here is the historical one, byte-identical). Validity forcing
     follows _validity_forcing.
     """
+    fov_a, fov_b = resolve_fov_pair(fov_a, fov_b)
     check_seam_bias(fov_a, fov_b, ramp_deg, seam_bias_deg)
     g = lens_geometry(w, h, fov_a, fov_b)
     yaw = g["yaw"]
@@ -343,7 +363,7 @@ def routed_weight(w=2048, h=1024, ramp_deg=4.0, fov_a=185.6, fov_b=197.5,
     return wgt.astype(np.float32), valid
 
 
-def build_maps(w=2048, h=1024, fov_a=185.6, fov_b=197.5, feather_deg=3.0,
+def build_maps(w=2048, h=1024, fov_a=None, fov_b=None, feather_deg=3.0,
                roll_b_deg=0.0, yaw_b_deg=0.0):
     """Per-lens fisheye remap tables + incidence weight (lifts select_source).
 
@@ -362,6 +382,7 @@ def build_maps(w=2048, h=1024, fov_a=185.6, fov_b=197.5, feather_deg=3.0,
     radius uses the incidence of the yaw-undone ray, not inc_b of the
     target sphere pixel. Lens A is untouched at any yaw_b_deg.
     """
+    fov_a, fov_b = resolve_fov_pair(fov_a, fov_b)
     ys, xs = np.mgrid[0:h, 0:w].astype(np.float64)
     az = (xs / w) * 2 * np.pi
     el = (0.5 - ys / h) * np.pi
@@ -416,7 +437,7 @@ def full_globe_ok(fov_a, fov_b, ramp_deg=4.0):
     return joint >= 0.0, joint
 
 
-def joint_valid_strip(seam_x, halfw, fov_a=185.6, fov_b=197.5, h=1024,
+def joint_valid_strip(seam_x, halfw, fov_a=None, fov_b=None, h=1024,
                       w=2048):
     """Joint-valid mask for a sphere-coordinate corridor strip, in V360
     OUTPUT frame (measured: track0/yaw0 centers output-1024, track1/yaw180
@@ -427,6 +448,7 @@ def joint_valid_strip(seam_x, halfw, fov_a=185.6, fov_b=197.5, h=1024,
     (scene confounds those). The overlap is only ~24 px wide at fitted
     FOVs — strips wider than that are mostly one-sided, and DIS matched
     against black edges there (measured blue-smear failure)."""
+    fov_a, fov_b = resolve_fov_pair(fov_a, fov_b)
     ys, xs = np.mgrid[0:h, 0:w].astype(np.float64)
     az = (xs / w) * 2 * np.pi
     el = (0.5 - ys / h) * np.pi

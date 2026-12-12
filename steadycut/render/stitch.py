@@ -18,65 +18,40 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-# Per-lens FOVs fed to v360: plateau-null minimax pair fitted per body
-# (serial IBMYA2410M3EB5) from far-field crest/B4 seam scans -- slopes
-# ~3.0/-2.7 px/deg, cross-coupled (both seams track fa+fb), zero lines
-# near-parallel (equal-FOV sums 382.2 crest512 / 384.4 B4_1536), so no
-# exact joint null exists; (185.60, 197.50) minimises the worst seam
-# (crest512 +3.47 px, B4 +3.04 px at s2048). These are effective v360
-# registration parameters under the centers=None equidistant
-# assumption, NOT physical FOVs (factory 182.130/180.600; rim+focal
-# physical 182.12/180.59). History: previous defaults 195.9/197.5 came
-# from the Studio separation test (ratios 1.075/1.093) and sat ~35 px
-# off-null with the opposite sign to the 184/186.5 CLI profile.
-LENS_FOV_A = 185.6
-LENS_FOV_B = 197.5
-# Fitted B-lens clocking for the bench body: a rotation about lens B's
-# own optical axis that nulls the vertical seam step (dy dose zero
-# crossing, pooled 1.34 deg, both seams, dx untouched). The factory
-# inter-lens quaternions do not encode this rotation under any tested
-# frame map, so the value is fitted per body, not factory data: other
-# bodies refit by the same dy dose-null procedure (sweep roll, find
-# the zero crossing at both seams) and carry their value in their
-# optics profile. 0.0 -- the StitchSpec default -- is the uncorrected
-# path and renders bit-identically to no roll term at all.
-ROLL_B_DEG = 1.34
-ROLL_B_SERIAL = "IBMYA2410M3EB5"  # the body ROLL_B_DEG was fitted on
-# Fitted B-lens yaw for the same bench body: a rigid azimuth rotation
-# of lens B (delta added to its v360 yaw=180) that nulls the common-mode
-# horizontal seam step left by the FOV pair. Dose-response at
-# 185.6/197.5, roll 1.34: crest/B4/horizon1536 move together at
-# -5.58 px/deg (the azimuth scale 2048/360 within 2%), per-band zeros
-# +0.625/+0.540/+0.561 deg, pooled +0.575 deg; dy stays <=0.5 px in the
-# sweep. Factory offset_v3 triplets do NOT corroborate it (relative
-# 0.147 deg, no matching component), so like roll_b it is per-body
-# fitted data, not a factory datum: other bodies refit by the same
-# dose-null procedure and carry their value in their optics profile.
-# 0.0 -- the StitchSpec default -- is the uncorrected path and emits
-# yaw=180 exactly, bit-identical to pre-yaw graphs.
-YAW_B_DEG = 0.575
-YAW_B_SERIAL = ROLL_B_SERIAL  # the body YAW_B_DEG was fitted on
-# Seam-azimuth bias (StitchSpec.seam_bias_deg): both seams move toward
-# lens A's territory (seam512 +bias_px, seam1536 -bias_px at build
-# width; delivered A incidence at the seam 90->90-bias, B 90->90+bias),
-# so neither ramp source sits inside its rim fringe. The bias is
-# DERIVED per body from measured rim-fringe onsets in the body's
-# optics profile (rim_onset_a_deg/rim_onset_b_deg) by
-# sphere_maps.derive_seam_bias_deg -- no per-body value or serial
-# lives in code. Bodies without onsets, or with no clean window,
-# keep bias 0.0, the unbiased meridian/routed mask, bit-identical
-# to pre-bias masks.
-# The fitted FOV pair is per-body data for this same bench body.
-# optics_select serves it for FITTED_FOV_SERIAL regardless of any
-# stored registry profile (which stays on disk, superseded, never
-# silently rewritten by selection). The literals are independent of
-# LENS_FOV_A/B on purpose: the pair equals the bench defaults today
-# (test_fitted_fov_pair pins that equality as a drift guard), but the
-# defaults may move without moving the per-body fit -- move both, and
-# that pin, only together. Other bodies keep their stored profiles.
-FITTED_FOV_A = 185.6
-FITTED_FOV_B = 197.5
-FITTED_FOV_SERIAL = ROLL_B_SERIAL
+from steadycut.render.sphere_maps import resolve_fov_pair
+
+# Default per-lens FOVs fed to v360 when no per-body profile supplies a
+# pair: the camera MODEL's nominal per-lens pair (LensGeometry in the
+# model profile file, resolved in sphere_maps -- the single source for
+# the fallback pair). These are nominal documents, not any body's fit:
+# a body's fitted serving values -- its FOV pair, fitted B-lens roll
+# and yaw deltas, rim onsets -- live in that body's registry optics
+# profile (registry.record_fitted_optics) and are served generically
+# by optics_select. Bodies without a fitted profile serve this nominal
+# pair with roll/yaw/bias at their 0.0 (StitchSpec) defaults.
+#
+# The per-body fitted terms, when a profile carries them:
+# - roll_b_deg: rotation about lens B's own optical axis nulling the
+#   vertical seam step (dy dose zero crossing at both seams, dx
+#   untouched), fitted per body by that dose-null procedure -- the
+#   factory inter-lens quaternions do not encode it under any tested
+#   frame map. 0.0 is the uncorrected path, bit-identical to no roll.
+# - yaw_b_deg: rigid azimuth delta on lens B's v360 yaw=180 nulling the
+#   common-mode horizontal seam step a FOV pair leaves (an FOV change
+#   moves seams differentially, this residual moves them together).
+#   Factory offset triplets do not corroborate it. 0.0 emits yaw=180
+#   exactly, bit-identical to pre-yaw graphs.
+# - seam_bias_deg: both seams move toward lens A's territory (seam512
+#   +bias_px, seam1536 -bias_px at build width; delivered A incidence
+#   at the seam 90->90-bias, B 90->90+bias), so neither ramp source
+#   sits inside its rim fringe. DERIVED per body from measured
+#   rim-fringe onsets in the body's optics profile
+#   (rim_onset_a_deg/rim_onset_b_deg) by
+#   sphere_maps.derive_seam_bias_deg -- no per-body value or serial
+#   lives in code. Bodies without onsets, or with no clean window,
+#   keep bias 0.0, the unbiased meridian/routed mask, bit-identical
+#   to pre-bias masks.
+LENS_FOV_A, LENS_FOV_B = resolve_fov_pair()
 # Blend ramp matched to the measured overlap (~32 deg at serving FOV):
  # wide enough to dissolve the cut, narrow enough to starve the veil.
 RAMP_DEG = 4.0
@@ -138,8 +113,8 @@ def _roll_token(roll_b_deg: float) -> str:
 
 def _yaw_b_param(yaw_b_deg: float) -> float:
     """v360 yaw value for lens B: 180 + delta wrapped into [-180, 180]
-    (ffmpeg rejects yaw outside that range, so the fitted +0.575deg
-    dose emits yaw=-179.425). Delta 0.0 returns exactly 180.0, so the
+    (ffmpeg rejects yaw outside that range, so a fitted positive
+    dose emits a wrapped negative yaw). Delta 0.0 returns exactly 180.0, so the
     default graph spelling is unchanged. rorder is never set: ffmpeg's
     default ypr composition is required (see sphere_maps)."""
     if not yaw_b_deg:
@@ -214,12 +189,12 @@ class StitchSpec:
     lens_fov_b: float = LENS_FOV_B
     roll_b_deg: float = 0.0  # fitted B clocking (deg, v360 roll sign at
     # yaw=180); 0.0 = no roll term anywhere, bit-identical to pre-roll.
-    # The serving CLI sets ROLL_B_DEG for ROLL_B_SERIAL's profile.
+    # The serving CLI sets it from the body's optics profile, if any.
     yaw_b_deg: float = 0.0  # fitted B yaw DELTA (deg added to v360
     # yaw=180, wrapped on emit); 0.0 = yaw=180 exactly, bit-identical
     # to pre-yaw graphs. Sold as a delta so default-0 identity is
-    # auditable (roll_b_deg precedent). The serving CLI sets
-    # YAW_B_DEG for YAW_B_SERIAL's profile.
+    # auditable (roll_b_deg precedent). The serving CLI sets it from
+    # the body's optics profile, if any.
     seam_bias_deg: float = 0.0  # derived seam-azimuth bias (deg toward
     # lens A's territory: seam512 +bias_px, seam1536 -bias_px at build
     # width); 0.0 = unbiased meridian/routed mask, bit-identical to
@@ -238,12 +213,13 @@ class StitchSpec:
     # the static poly fits one sun, per-lens scale fits this one
     gain: tuple | None = None  # None = measure per clip; else (B,G,R) + flag
     optics_id: str | None = None  # registry optics profile serving this render
-    fov_source: str | None = None  # fitted-pair|stored|fresh|default: where
-    # lens_fov_a/b came from; recorded in the certs, pixel-irrelevant given
-    # the pair itself (absent from cache keys on purpose)
-    superseded_optics: tuple = ()  # registry ids the fitted-pair gate
-    # superseded for this serving (empty on every other path); cert-only
-    # like fov_source, absent from cache keys on purpose
+    fov_source: str | None = None  # stored-fitted|stored|fresh|
+    # model-fallback|spec (spec = explicit spec pair, cert fallback
+    # only): where lens_fov_a/b came from; recorded in the certs,
+    # pixel-irrelevant given the pair itself (absent from cache keys)
+    superseded_optics: tuple = ()  # every other stored registry id
+    # beside the served fitted profile (empty on every other path);
+    # cert-only like fov_source, absent from cache keys on purpose
     leveling: tuple | None = None  # (pos_frame, neg_frame) seam softener or None
     seam: str = "meridian"  # or "routed": Viterbi polyline mask
     seam_path: str | None = None  # npz {seam_x: polyline} when seam=routed
