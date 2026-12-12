@@ -523,11 +523,12 @@ def test_video_step_probe_plateau_forwarded():
     ea = np.full((64, 2048, 3), 100, np.uint8)
     eb = np.full((64, 2048, 3), 110, np.uint8)
     wgt, _ = blend_weight(2048, 64, 4.0, 185.6, 197.5)
-    steps, _ = stitch_mod.video_step_probe(ea, eb, wgt, seams=(512,),
+    steps, _, per_row = stitch_mod.video_step_probe(ea, eb, wgt, seams=(512,),
                                            plateau=(14, 24))
     # Left of the seam rides lens B (110), right rides lens A (100):
     # step = right - left = -10 DN.
     assert steps[512] == pytest.approx([-10.0, -10.0, -10.0], abs=1e-6)
+    assert per_row[512] == pytest.approx([-10.0, -10.0, -10.0], abs=1e-6)
 
 
 def test_record_rim_onsets_roundtrip_and_refusals(cfg):

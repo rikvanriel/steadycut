@@ -823,7 +823,7 @@ def test_real_footage_seam_parity_env_gated(tmp_path):
         # The probe returns its own primary-plateau steps with the
         # merged frame; the cells below re-measure every selected
         # plateau/band from that frame, so only the frame is kept.
-        _, video = stitch.video_step_probe(
+        _, video, _per_row = stitch.video_step_probe(
             ea_v.astype(np.uint8), eb_v.astype(np.uint8), wgt,
             seams=_REAL_SEAMS, polylines=polys, plateau=plateaus[0])
         scene = {"t": float(t), "gain": list(gain),

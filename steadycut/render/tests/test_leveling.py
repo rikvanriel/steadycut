@@ -4,6 +4,7 @@ import pytest
 
 from steadycut.render.stitch import (STEP_LIMIT_DN, StitchSpec, leveling_frames,
                                      measure_step, measure_step_on_seam,
+                                     measure_step_on_seam_per_row,
                                      video_step_probe)
 
 
@@ -40,6 +41,45 @@ def test_on_seam_follows_routed_polyline():
     assert got[0] == pytest.approx(6.0, abs=1.0)
 
 
+def _gradient_still():
+    """Vertical brightness gradient (row bands 0/40/100) whose top
+    band (40% of rows) carries a +80 DN step while the rest carry
+    +6 DN. The pooled per-side medians land in different bands
+    (left median in the 40-band, right median in the shifted
+    top band at 80), so the pooled estimator reads +40 DN of
+    gradient-crossing as seam step; per-row diffs pair each row
+    with itself and their median is the majority-band step, +6."""
+    h, w = 100, 2048
+    base = np.empty(h, np.float32)
+    step = np.empty(h, np.float32)
+    base[:40], step[:40] = 0.0, 80.0
+    base[40:60], step[40:60] = 40.0, 6.0
+    base[60:], step[60:] = 100.0, 6.0
+    img = np.repeat(base[:, None, None], w, axis=1)
+    img = np.repeat(img, 3, axis=2)
+    img[:, 1024:] += step[:, None, None]
+    return np.clip(img, 0, 255).astype(np.uint8)
+
+
+def test_per_row_probe_reads_true_step_where_pooled_misreads_gradient():
+    img = _gradient_still()
+    pooled = measure_step_on_seam(img, 1024)
+    assert pooled[0] == pytest.approx(40.0, abs=1.0)  # misread
+    assert pooled[0] > STEP_LIMIT_DN
+    per_row = measure_step_on_seam_per_row(img, 1024)
+    assert per_row[0] == pytest.approx(6.0, abs=1.0)
+    poly = np.full(img.shape[0], 1024.0)
+    assert measure_step_on_seam_per_row(img, poly)[0] == \
+        pytest.approx(6.0, abs=1.0)
+    # Cert-only: the gate still consumes the pooled step, so this
+    # fixture still refuses leveling even though the honest per-row
+    # step is inside the limit.
+    spec = StitchSpec(method="blend")
+    pp, np_, cert = leveling_frames(spec, {1024: pooled}, size=360)
+    assert (pp, np_) == (None, None)
+    assert cert["applied"] is False and "refused" in cert["reason"]
+
+
 def test_video_probe_keys_routed_polylines_hashable():
     import cv2
     A = np.full((64, 128, 3), 100, np.uint8)
@@ -47,12 +87,42 @@ def test_video_probe_keys_routed_polylines_hashable():
     wgt = np.zeros((64, 128))
     wgt[:, 64:] = 1.0
     poly = np.full(64, 64.0 * 2048 / 128)
-    steps, merged = video_step_probe(A, B, wgt, seams=(1024,),
+    steps, merged, per_row = video_step_probe(A, B, wgt, seams=(1024,),
                                      polylines={1024: poly})
     assert len(steps) == 1
     key = next(iter(steps))
     assert isinstance(key, tuple)  # hashable for leveling_frames
     assert steps[key][0] == pytest.approx(12.0, abs=1.0)
+    assert per_row[key][0] == pytest.approx(12.0, abs=1.0)
+
+
+def test_video_probe_per_row_failure_keeps_pooled(monkeypatch, capsys):
+    # Cert-only guard: a per-row failure must never abort the pooled
+    # serving probe. On the unguarded probe this raises out of
+    # video_step_probe and the pooled result is lost.
+    import steadycut.render.stitch as stitch_mod
+    A = np.full((64, 128, 3), 100, np.uint8)
+    B = np.full((64, 128, 3), 112, np.uint8)
+    wgt = np.zeros((64, 128))
+    wgt[:, 64:] = 1.0
+    clean_steps, clean_merged, clean_per_row = video_step_probe(
+        A, B, wgt, seams=(1024,))
+    assert clean_per_row[1024][0] == pytest.approx(12.0, abs=1.0)
+
+    def _boom(*args, **kwargs):
+        raise ValueError("no row has both plateaus on the seam")
+
+    monkeypatch.setattr(stitch_mod, "measure_step_on_seam_per_row", _boom)
+    steps, merged, per_row = video_step_probe(A, B, wgt, seams=(1024,))
+    # Pooled path byte-unchanged on the per-row failure.
+    assert steps == clean_steps
+    assert np.array_equal(merged, clean_merged)
+    # Cert-only field is None here; the caller filters None seams
+    # out of step_per_row_dn (absent when every seam failed).
+    assert per_row == {1024: None}
+    logged = capsys.readouterr().out
+    assert "per-row probe seam 1024 failed" in logged
+    assert "no row has both plateaus" in logged
 
 
 def test_zero_step_yields_empty_frames():

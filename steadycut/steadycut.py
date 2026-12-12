@@ -881,7 +881,12 @@ def main(argv=None) -> int:
             # at the delivered seam (routed polyline when routed), not on
             # the multiband still at the meridian. STEP_LIMIT unchanged.
             # Falls back to the meridian multiband measurement with a cert
-            # note when the probe cannot run.
+            # note when the probe cannot run. The per-row step rides the
+            # cert only (step_per_row_dn below): leveling_frames still
+            # consumes the pooled steps, so the refusal gate and applied
+            # behavior are unchanged until the leveling field is
+            # re-verified per seam.
+            steps_per_row = None
             try:
                 cv2 = __import__("cv2")
                 polys = None
@@ -948,7 +953,7 @@ def main(argv=None) -> int:
                     smeared_tone = "post-lobe"
                 else:
                     smeared_tone = "pre-lobe(tone-failed)"
-                steps, _merged = video_step_probe(
+                steps, _merged, steps_per_row = video_step_probe(
                     eqA.astype(np.uint8), eqB.astype(np.uint8), wgt,
                     seams=probe_seams, polylines=polys, plateau=plateau)
                 smeared = (f"video-singleband/{smeared_tone}/routed"
@@ -963,16 +968,28 @@ def main(argv=None) -> int:
                 # refuses loudly and the outer handler records
                 # leveling not applied -- never a wrong-seam paint.
                 from steadycut.render.stitch import (
-                    leveling_fallback_steps)
+                    leveling_fallback_steps, measure_step_per_row)
                 steps = leveling_fallback_steps(
                     still, seam_bias_deg=float(getattr(
                         stitch, "seam_bias_deg", 0.0)))
+                try:
+                    steps_per_row = measure_step_per_row(still)
+                except Exception as per_row_exc:
+                    steps_per_row = None
+                    print(f"CLI| WARNING per-row probe (fallback) "
+                          f"failed ({per_row_exc}); pooled step "
+                          f"unchanged")
                 smeared = f"multiband-meridian-fallback ({exc})"
             pp, nn, lcert = leveling_frames(stitch, steps)
             if pp is not None:
                 stitch = dataclasses.replace(stitch, leveling=(pp, nn))
             cert["leveling"] = lcert
             cert["leveling"]["measured_on"] = smeared
+            if steps_per_row is not None:
+                present = {str(k): v for k, v in steps_per_row.items()
+                           if v is not None}
+                if present:
+                    cert["leveling"]["step_per_row_dn"] = present
             print(f"CLI| leveling applied={lcert['applied']} "
                   f"worst={max(abs(v) for s in steps.values() for v in s):.1f} DN")
         except Exception as exc:

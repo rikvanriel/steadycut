@@ -1365,30 +1365,91 @@ def measure_step_on_seam(img, seam, plateau=(10, 40), width=2048):
     return [round(float(v), 2) for v in (right - left)]
 
 
+def measure_step_on_seam_per_row(img, seam, plateau=(10, 40), width=2048):
+    """Per-row tone step across one seam: median over rows of the
+    per-row plateau diff (right-plateau row median minus left, per
+    channel), the B-decider instrument. Pairing each row with itself
+    keeps elevation/azimuth gradients that move every row together
+    out of the step: the pooled form above takes one median per side
+    over all rows, so a gradient can move the two pooled medians to
+    different rows and read tens of DN of gradient as a seam step.
+    seam/plateau/width follow measure_step_on_seam; plateau columns
+    outside the frame are dropped per row, never wrapped. This is
+    the cert-only leveling probe: logged in the certificate, applied
+    nowhere (the pooled step still feeds the leveling refusal gate
+    until the leveling field is re-verified per seam)."""
+    import warnings
+
+    import numpy as np
+    f = np.asarray(img, dtype=np.float32)
+    h, w = f.shape[:2]
+    sx = w / width
+    p0, p1 = plateau
+    if np.ndim(seam) == 0:
+        xs = np.full(h, int(float(seam) * sx))
+    else:
+        xs = (np.asarray(seam, dtype=float) * sx).astype(int)
+    rows = np.arange(h)[:, None]
+
+    def _row_medians(off0, off1):
+        idx = xs[:, None] + np.arange(off0, off1)[None, :]
+        valid = (idx >= 0) & (idx < w)
+        vals = f[rows, np.clip(idx, 0, w - 1)]
+        if valid.all():
+            return np.median(vals, axis=1)
+        vals[~valid] = np.nan
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            return np.nanmedian(vals, axis=1)
+
+    diffs = _row_medians(p0, p1) - _row_medians(-p1, -p0)
+    diffs = diffs[~np.isnan(diffs).any(axis=1)]
+    if not len(diffs):
+        raise ValueError("no row has both plateaus on the seam")
+    return [round(float(v), 2) for v in np.median(diffs, axis=0)]
+
+
 def video_step_probe(eqA, eqB, wgt, seams=(512, 1536), polylines=None,
                      plateau=(10, 40)):
     """Single-band merge of delivered per-lens equirects + step measured
     at the delivered seam. This is the frame the video merge applies
     (single-band maskedmerge), not the multiband still: the step the
-    leveling stage must actually correct. Returns ({key: step}, merged).
+    leveling stage must actually correct. Returns ({key: step},
+    merged, {key: per_row_step}).
     Keys are meridian ints, or tuples of the routed polyline (hashable;
     leveling_frames accepts per-row arrays). plateau forwards to
     measure_step_on_seam (the CLI narrows it under seam bias so the
-    B-side window stays out of lens B's rim fringe)."""
+    B-side window stays out of lens B's rim fringe). Returns
+    (steps, merged, per_row_steps): steps is the pooled estimator
+    the leveling refusal gate consumes (unchanged); per_row_steps
+    is measure_step_on_seam_per_row on the same merged frame, for
+    the certificate only -- nothing is applied from it. The per-row
+    pass is guarded: a failure there (degenerate geometry no row
+    spans) records None for that seam and logs the reason, while the
+    pooled steps return unchanged -- a cert-only measurement must
+    never abort the serving probe."""
     import numpy as np
     w3 = np.asarray(wgt, dtype=np.float32)[..., None]
     A = np.asarray(eqA, dtype=np.float32)
     B = np.asarray(eqB, dtype=np.float32)
     merged = (A * (1 - w3) + B * w3).astype(np.uint8)
     out = {}
+    per_row = {}
     for s in seams:
         if polylines and s in polylines:
-            poly = np.asarray(polylines[s], dtype=float)
-            out[tuple(float(v) for v in poly)] = measure_step_on_seam(
-                merged, poly, plateau=plateau)
+            seam = np.asarray(polylines[s], dtype=float)
+            key = tuple(float(v) for v in seam)
         else:
-            out[s] = measure_step_on_seam(merged, s, plateau=plateau)
-    return out, merged
+            seam, key = s, s
+        out[key] = measure_step_on_seam(merged, seam, plateau=plateau)
+        try:
+            per_row[key] = measure_step_on_seam_per_row(
+                merged, seam, plateau=plateau)
+        except Exception as exc:
+            per_row[key] = None
+            print(f"CLI| WARNING per-row probe seam {s} failed "
+                  f"({exc}); pooled step unchanged")
+    return out, merged, per_row
 
 
 def probe_plateau_for_bias(fov_a: float, fov_b: float, seam_bias_deg: float,
@@ -1459,6 +1520,18 @@ def measure_step(still_path, width=2048, seams=(512, 1536),
         right = np.median(img[:, p1a:p1b].reshape(-1, 3), axis=0)
         out[s] = [round(float(v), 2) for v in (right - left)]
     return out
+
+
+def measure_step_per_row(still_path, width=2048, seams=(512, 1536),
+                         plateau=(10, 40)) -> dict:
+    """Per-row tone step across each seam on a still (see
+    measure_step_on_seam_per_row). Cert-only counterpart of
+    measure_step for the meridian-fallback leveling path."""
+    import numpy as np
+    cv2 = __import__("cv2")
+    img = cv2.imread(str(still_path)).astype(np.float32)
+    return {s: measure_step_on_seam_per_row(
+        img, s, plateau=plateau, width=width) for s in seams}
 
 
 def leveling_fallback_steps(still_path, seam_bias_deg: float = 0.0,
