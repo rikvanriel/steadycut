@@ -147,23 +147,32 @@ def _tone_field_name(stem: str, t: float, tag: str, nm: str,
     hit hands back B's lobes. The conditional _seambias token
     (absent at bias 0, so default names keep their pre-bias
     spelling bit-identical) makes stale cross-reuse impossible.
+
+    The _2seam token is UNconditional: the tone fit now spans both
+    delivered seams for every spec (before, the second seam's lobe
+    was identically zero), so lobe content near that seam changes
+    at every bias including 0 -- a conditional token would serve
+    stale one-seam lobes under the historical default names.
+    tone_fields' gains.json key carries the matching _tone2seam
+    segment so a pre-existing cache entry can never hit.
     """
     return (f"tone_{stem}_t{float(t):g}_{tag}_{nm}"
-            f"{_seam_bias_token(seam_bias_deg)}.png")
+            f"{_seam_bias_token(seam_bias_deg)}_2seam.png")
 
 
 def tone_fit_seam_label(seam_bias_deg: float) -> str:
-    """Cert label for the seam the tone fit ran at.
+    """Cert label for the seams the tone fit ran at.
 
-    tone_fields fits with blend_weight, i.e. at the meridian
-    shifted by the seam bias (never the routed polyline), so the
-    label names exactly that: the derived dose at nonzero bias,
-    plain meridian at 0. No hardcoded dose from an earlier draft.
+    tone_fields fits with blend_weight at BOTH delivered seams
+    (the meridians shifted by the seam bias, never the routed
+    polylines), so the label names both: the derived dose at
+    nonzero bias, plain meridians at 0. No hardcoded dose from an
+    earlier draft.
     """
     bias = float(seam_bias_deg or 0.0)
     if bias:
-        return f"biased-meridian fit (d{bias:g} derived)"
-    return "meridian fit (d0)"
+        return f"both-meridians fit (d{bias:g} derived)"
+    return "both-meridians fit (d0)"
 
 
 @dataclass(frozen=True)
@@ -1243,6 +1252,10 @@ def tone_fields(source: str, spec, gain: tuple, t: float,
     _sb = getattr(spec, "seam_bias_deg", 0.0)
     if _sb:
         key_src += f"|seambias{_sb:g}"
+    # unconditional: lobe content changes at the second seam for
+    # every spec (see _tone_field_name); a pre-two-seam gains.json
+    # entry must never hit and serve one-seam lobes
+    key_src += "|tone2seam"
     try:
         db = None
         cache = cache_dir() / "gains.json"

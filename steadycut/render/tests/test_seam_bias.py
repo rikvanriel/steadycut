@@ -600,7 +600,8 @@ def test_tone_fit_seam_label():
     # The cert label names the seam the tone fit actually used:
     # blend_weight at the (possibly biased) meridian. No stale
     # hardcoded dose from an earlier draft.
-    assert stitch_mod.tone_fit_seam_label(0.0) == "meridian fit (d0)"
+    assert stitch_mod.tone_fit_seam_label(0.0) == \
+        "both-meridians fit (d0)"
     lbl = stitch_mod.tone_fit_seam_label(2.9)
     assert "2.9" in lbl and "d3" not in lbl
     assert stitch_mod.tone_fit_seam_label(-1.5) != lbl
@@ -610,8 +611,10 @@ def test_tone_fields_cache_names_follow_bias(tmp_path, monkeypatch):
     # PNG filenames must carry the bias token whenever bias != 0:
     # gains.json keys already differ by bias, so without the token
     # a bias-B run overwrites bias-A's files and a later bias-A
-    # cache hit hands back B's lobes (stale cross-reuse). Default
-    # (bias 0) names stay bit-identical to the pre-bias spelling.
+    # cache hit hands back B's lobes (stale cross-reuse). The
+    # unconditional _2seam token rides every name: tone content
+    # changed at the second seam for every spec (it was identically
+    # zero there), so default names could not stay bit-identical.
     _isolate_cache(tmp_path, monkeypatch)
     rng = np.random.default_rng(0)
     ea = (rng.random((128, 256, 3)) * 255).astype(np.float32)
@@ -632,8 +635,10 @@ def test_tone_fields_cache_names_follow_bias(tmp_path, monkeypatch):
 
     outs0 = run(0.0)
     assert {p.name for p in outs0} == {
-        "tone_clip_t0_toneA_pos.png", "tone_clip_t0_toneA_neg.png",
-        "tone_clip_t0_toneB_pos.png", "tone_clip_t0_toneB_neg.png"}
+        "tone_clip_t0_toneA_pos_2seam.png",
+        "tone_clip_t0_toneA_neg_2seam.png",
+        "tone_clip_t0_toneB_pos_2seam.png",
+        "tone_clip_t0_toneB_neg_2seam.png"}
     outs1 = run(2.9)
     assert all("_seambias2.9" in p.name for p in outs1)
     assert {p.name for p in outs1} != {p.name for p in outs0}
@@ -648,7 +653,7 @@ def test_tone_fields_cache_names_follow_bias(tmp_path, monkeypatch):
     # Pure naming helper agrees with the filenames written.
     assert stitch_mod._tone_field_name("clip", 0.0, "toneA", "pos",
                                        0.0) == \
-        "tone_clip_t0_toneA_pos.png"
+        "tone_clip_t0_toneA_pos_2seam.png"
     assert stitch_mod._tone_field_name("clip", 0.0, "toneA", "pos",
                                        2.9) == \
-        "tone_clip_t0_toneA_pos_seambias2.9.png"
+        "tone_clip_t0_toneA_pos_seambias2.9_2seam.png"

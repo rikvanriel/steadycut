@@ -123,3 +123,71 @@ def test_edge_flatten_one_sided_ramp():
     assert abs(got) < 5.0, got
     # clean lens untouched
     assert abs(float((B2 - 180.0).max())) < 1.0
+
+
+def _two_seam_wgt(h=200, w=800, s1=200, s2=600, half=20):
+    # blend_weight miniature: exact 0/1 interiors, linear ramps at
+    # both seams (w=1 outside the span, w=0 between). argmin|w-0.5|
+    # collapses to s1 on every row (the pre-fix seam derivation);
+    # per-run candidates must still find s2.
+    x = np.arange(w, dtype=float)
+    wgt = np.where((x > s1) & (x < s2), 0.0, 1.0)
+    r1 = np.clip((x - (s1 - half)) / (2 * half), 0, 1)
+    wgt = np.where((x >= s1 - half) & (x <= s1 + half), 1 - r1, wgt)
+    r2 = np.clip((x - (s2 - half)) / (2 * half), 0, 1)
+    wgt = np.where((x >= s2 - half) & (x <= s2 + half), r2, wgt)
+    return np.repeat(wgt[None, :], h, axis=0)
+
+
+def test_seam_candidates_two_seam_argmin_collapse():
+    from steadycut.render.nearfield import _seam_candidates
+    wgt = _two_seam_wgt()
+    # premise: a whole-row argmin sees only the first seam
+    assert np.unique(np.argmin(np.abs(wgt - 0.5), axis=1)).tolist() == [200]
+    cands = _seam_candidates(wgt, (wgt > 0.02) & (wgt < 0.98))
+    assert [np.unique(c).tolist() for c in cands] == [[200], [600]]
+    # single-seam weight: exactly the historical candidate
+    _A, _B, w1 = _halves(6.0)
+    c1 = _seam_candidates(w1, (w1 > 0.02) & (w1 < 0.98))
+    assert [np.unique(c).tolist() for c in c1] == [[200]]
+
+
+def test_residual_level_two_seams_both_corrected():
+    # constant 6 DN step: each seam's columns meet at the mid-level
+    # (183) on BOTH seams; far field (0 / between seams / end) intact.
+    # On the pre-fix code seam600 stays 180/186 (feather at 200 only).
+    # Sides follow the multi-seam AN-frame assignment: seam200 falls
+    # (A correction left, B right), seam600 rises (A right, B left) --
+    # at seam200 that is the historical assignment, bit-identical.
+    h, w = 200, 800
+    A = np.full((h, w, 3), 180.0, np.float32)
+    B = np.full((h, w, 3), 186.0, np.float32)
+    A2, B2, _ = residual_level(A.copy(), B.copy(), _two_seam_wgt(),
+                               feather_frac=0.125)
+    assert abs(float(A2[:, 200].mean()) - 183.0) < 1.0
+    assert abs(float(B2[:, 201].mean()) - 183.0) < 1.0
+    assert abs(float(A2[:, 601].mean()) - 183.0) < 1.0
+    assert abs(float(B2[:, 600].mean()) - 183.0) < 1.0
+    for col, va, vb in ((0, 180.0, 186.0), (400, 180.0, 186.0),
+                        (w - 1, 180.0, 186.0)):
+        assert abs(float(A2[:, col].mean()) - va) < 0.5, col
+        assert abs(float(B2[:, col].mean()) - vb) < 0.5, col
+
+
+def test_edge_flatten_second_seam_anomaly_removed():
+    # one-lens red ramp at the SECOND seam's edge: flattened there
+    # (pre-fix: feather at seam200 only, excess survives ~15 DN);
+    # clean first seam and clean lens untouched.
+    from steadycut.render.nearfield import edge_flatten
+    h, w = 200, 800
+    x = np.arange(w, dtype=float)
+    ramp = 20.0 * np.clip((x - 560) / 40, 0, 1) * (x <= 600)
+    A = np.full((h, w, 3), 180.0, np.float32)
+    A[:, :, 2] += ramp[None, :].astype(np.float32)
+    B = np.full((h, w, 3), 180.0, np.float32)
+    A2, B2, _info = edge_flatten(A.copy(), B.copy(), _two_seam_wgt(),
+                                 feather_frac=0.125)
+    got = float((A2[:, 580:600, 2] - 180.0).mean())
+    assert abs(got) < 5.0, got
+    assert abs(float((A2[:, 180:200, 2] - 180.0).mean())) < 1.0
+    assert abs(float((B2 - 180.0).max())) < 1.0
