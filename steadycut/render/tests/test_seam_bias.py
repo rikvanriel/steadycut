@@ -615,6 +615,9 @@ def test_tone_fields_cache_names_follow_bias(tmp_path, monkeypatch):
     # unconditional _2seam token rides every name: tone content
     # changed at the second seam for every spec (it was identically
     # zero there), so default names could not stay bit-identical.
+    # The unconditional _elevgain2 token likewise: the elevation
+    # stage's B lobe is part of every fit's content (token versioned
+    # for the output-clip/brightness-cap fit change).
     _isolate_cache(tmp_path, monkeypatch)
     rng = np.random.default_rng(0)
     ea = (rng.random((128, 256, 3)) * 255).astype(np.float32)
@@ -635,10 +638,10 @@ def test_tone_fields_cache_names_follow_bias(tmp_path, monkeypatch):
 
     outs0 = run(0.0)
     assert {p.name for p in outs0} == {
-        "tone_clip_t0_toneA_pos_2seam.png",
-        "tone_clip_t0_toneA_neg_2seam.png",
-        "tone_clip_t0_toneB_pos_2seam.png",
-        "tone_clip_t0_toneB_neg_2seam.png"}
+        "tone_clip_t0_toneA_pos_2seam_elevgain2.png",
+        "tone_clip_t0_toneA_neg_2seam_elevgain2.png",
+        "tone_clip_t0_toneB_pos_2seam_elevgain2.png",
+        "tone_clip_t0_toneB_neg_2seam_elevgain2.png"}
     outs1 = run(2.9)
     assert all("_seambias2.9" in p.name for p in outs1)
     assert {p.name for p in outs1} != {p.name for p in outs0}
@@ -653,7 +656,7 @@ def test_tone_fields_cache_names_follow_bias(tmp_path, monkeypatch):
     # Pure naming helper agrees with the filenames written.
     assert stitch_mod._tone_field_name("clip", 0.0, "toneA", "pos",
                                        0.0) == \
-        "tone_clip_t0_toneA_pos_2seam.png"
+        "tone_clip_t0_toneA_pos_2seam_elevgain2.png"
     assert stitch_mod._tone_field_name("clip", 0.0, "toneA", "pos",
                                        2.9) == \
-        "tone_clip_t0_toneA_pos_seambias2.9_2seam.png"
+        "tone_clip_t0_toneA_pos_seambias2.9_2seam_elevgain2.png"

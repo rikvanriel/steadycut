@@ -155,9 +155,24 @@ def _tone_field_name(stem: str, t: float, tag: str, nm: str,
     stale one-seam lobes under the historical default names.
     tone_fields' gains.json key carries the matching _tone2seam
     segment so a pre-existing cache entry can never hit.
+
+    The _elevgain2 token is likewise unconditional. The elevation
+    stage runs on every fit and its B lobe carries the per-lens
+    elevation gain whenever the overlap is measurable (every real
+    scene), so B lobe content changes for every spec. It cannot
+    follow the conditional-token precedent (_seambias/_roll/_yaw
+    are functions of the spec, computable before any pixel is
+    read): whether a correction was measured is pixel content, and
+    a cache key that needs the frame read to decide its own name
+    would defeat the cache it names. tone_fields' gains.json key
+    carries the matching |toneelevgain2 segment. The token version
+    bumped from _elevgain when the fit gained its output clip and
+    upper brightness cap: lobes fitted without them (gain pulled
+    toward 1.0 by saturated pairs, correction unclipped above 255)
+    must never hit.
     """
     return (f"tone_{stem}_t{float(t):g}_{tag}_{nm}"
-            f"{_seam_bias_token(seam_bias_deg)}_2seam.png")
+            f"{_seam_bias_token(seam_bias_deg)}_2seam_elevgain2.png")
 
 
 def tone_fit_seam_label(seam_bias_deg: float) -> str:
@@ -1091,6 +1106,7 @@ def sphere_still(source: str, spec: StitchSpec, t: float = 5.0,
         # the content; wgt is 1.0 on A's sphere hemisphere. Both conventions
         # are pinned in test_sphere_maps/test_stitch — touch neither blindly.
         from steadycut.render.nearfield import (edge_flatten,
+                                                elevation_gain,
                                                 eroded_validity,
                                                 multiband_merge,
                                                 residual_level)
@@ -1098,24 +1114,29 @@ def sphere_still(source: str, spec: StitchSpec, t: float = 5.0,
         lumB = eb.mean(axis=2) if eb.ndim == 3 else eb
         vA, vB = eroded_validity(lumA, color=ea), eroded_validity(lumB,
                                                                   color=eb)
+        ea, eb, _ginfo = elevation_gain(ea, eb, wgt, vA, vB)
         ea, eb, _einfo = edge_flatten(ea, eb, wgt, vA, vB)
         ea, eb, _linfo = residual_level(ea, eb, wgt, vA, vB)
-        img = multiband_merge(ea.astype(np.uint8), eb.astype(np.uint8),
+        # clip before every uint8 cast: elevation_gain clips its own
+        # output, but the later stages can re-exceed 255 near a seam,
+        # and an unclipped cast wraps instead of saturating
+        ea8 = np.clip(ea, 0, 255).astype(np.uint8)
+        eb8 = np.clip(eb, 0, 255).astype(np.uint8)
+        img = multiband_merge(ea8, eb8,
                               wgt, vA, vB)
         if spans or repair:
             from steadycut.render.nearfield import (auto_repair, load_spans,
                                                     repair_spans)
             if spans:
                 parsed = load_spans(spans) if isinstance(spans, str) else spans
-                img = repair_spans(ea.astype(np.uint8), eb.astype(np.uint8),
+                img = repair_spans(ea8, eb8,
                                    wgt, parsed, spec.lens_fov_a,
                                    spec.lens_fov_b,
                                    seam_bias_deg=getattr(
                                        spec, "seam_bias_deg", 0.0))
                 print(f"CLI| nearfield {len(parsed)} explicit spans repaired")
             else:
-                img_r, ncert = auto_repair(ea.astype(np.uint8),
-                                           eb.astype(np.uint8), wgt,
+                img_r, ncert = auto_repair(ea8, eb8, wgt,
                                            spec.lens_fov_a, spec.lens_fov_b,
                                            seam_bias_deg=getattr(
                                                spec, "seam_bias_deg", 0.0))
@@ -1229,12 +1250,13 @@ def tone_fields(source: str, spec, gain: tuple, t: float,
                 sphere_size=(2048, 1024)):
     """Per-window static tone corrections for the VIDEO path (cached/file+t).
 
-    The still path corrects per frame in numpy (edge_flatten +
-    residual_level); video cannot afford per-frame Python, so the same two
-    stages run ONCE on a representative frame and the corrections ride as
-    four looped stills (pos/neg per lens: blend has no signed pixels),
-    subtracted in sphere_filtergraph like the leveling lobes. AE drift
-    across a window is small; static is honest. Returns
+    The still path corrects per frame in numpy (elevation_gain +
+    edge_flatten + residual_level); video cannot afford per-frame
+    Python, so the same stages run ONCE on a representative frame
+    and the corrections ride as four looped stills (pos/neg per
+    lens: blend has no signed pixels), subtracted in
+    sphere_filtergraph like the leveling lobes. AE drift across a
+    window is small; static is honest. Returns
     (posA, negA, posB, negB) Paths + info dict.
     """
     import numpy as np
@@ -1256,6 +1278,10 @@ def tone_fields(source: str, spec, gain: tuple, t: float,
     # every spec (see _tone_field_name); a pre-two-seam gains.json
     # entry must never hit and serve one-seam lobes
     key_src += "|tone2seam"
+    # unconditional, same reasoning: the elevation stage's B lobe
+    # is part of every fit's content (see _tone_field_name); the
+    # version bump excludes lobes fitted before the clip/cap
+    key_src += "|toneelevgain2"
     try:
         db = None
         cache = cache_dir() / "gains.json"
@@ -1270,7 +1296,9 @@ def tone_fields(source: str, spec, gain: tuple, t: float,
         ea, eb = lens_equirects(source, spec, gain, t, tmp, sphere_size)
         w, h = sphere_size
         from steadycut.render.sphere_maps import blend_weight
-        from steadycut.render.nearfield import (edge_flatten, eroded_validity,
+        from steadycut.render.nearfield import (edge_flatten,
+                                                elevation_gain,
+                                                eroded_validity,
                                                 residual_level)
         wgt, _ = blend_weight(w, h, spec.ramp_deg, spec.lens_fov_a,
                               spec.lens_fov_b,
@@ -1278,9 +1306,13 @@ def tone_fields(source: str, spec, gain: tuple, t: float,
                                   spec, "seam_bias_deg", 0.0))
         vA = eroded_validity(ea.mean(axis=2), color=ea)
         vB = eroded_validity(eb.mean(axis=2), color=eb)
-        ea2, eb2, einfo = edge_flatten(ea.copy(), eb.copy(), wgt, vA, vB)
+        # elevation first, measured on the raw equirects (see
+        # elevation_gain): on copies, so ea/eb stay the pre-tone
+        # originals the lobe diff below is taken against
+        ea1, eb1, ginfo = elevation_gain(ea.copy(), eb.copy(), wgt, vA, vB)
+        ea2, eb2, einfo = edge_flatten(ea1, eb1, wgt, vA, vB)
         ea3, eb3, linfo = residual_level(ea2, eb2, wgt, vA, vB)
-        info = {"edge": einfo, "level": linfo}
+        info = {"elev": ginfo, "edge": einfo, "level": linfo}
         outs = []
         for tag, before, after in (("toneA", ea, ea3), ("toneB", eb, eb3)):
             corr = after - before

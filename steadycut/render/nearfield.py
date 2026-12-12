@@ -176,6 +176,134 @@ def _seam_candidates(w1, joint):
     return out
 
 
+def elevation_gain(ea, eb, wgt, validA=None, validB=None, bins=3,
+                   band_frac=0.01, var_thresh=400.0, bright_dn=80.0,
+                   bright_max_dn=250.0, max_gain_dev=0.12):
+    """Per-lens elevation level equalization (runs before edge_flatten).
+
+    measure_gain is one neutral scalar for the whole frame, but the
+    overlap B-minus-A difference is a function of sphere elevation
+    (measured on X4 ski footage (file006): -7.2 DN at rows 0-192, -3.2 at 320-448,
+    -1.7 in the ground band, neutral in BGR), so no constant gain
+    closes the delivered sky step at both seams: a global dose that
+    closes one seam over-corrects the other band-crossingly. Fit,
+    per elevation tertile in the sphere frame, the median per-pixel
+    luma ratio A/B over flat both-valid bright overlap pixels,
+    interpolate the gain linearly in row between bin centres, and
+    apply it to lens B over its whole frame. The x dependence is
+    deliberately none: an elevation gain is a per-lens property,
+    and measure_gain's scalar already rides B globally on the same
+    convention; only the delivered plateau near a seam can observe
+    the mismatch, but the correction belongs to the lens. Bright
+    pixels only: a per-pixel ratio on dark pixels is noise, and the
+    nadir-cap rows (dark, both lenses at their rim) would drag a
+    pooled median level down and inflate the gain applied to
+    bright snow; a bin with no bright flat overlap fails open.
+    Measurement is also capped above (bright_max_dn): a pixel
+    clipped at the sensor ceiling in both lenses (252 = 252) carries
+    no ratio information, and saturated pairs that pass the bright
+    floor pull the median ratio toward 1.0, shrinking a correction
+    the unsaturated pixels measured. Output is clipped to
+    [0, 255]: the gain rides B over its whole frame, so blown snow
+    at 252 under a 1.03 sky gain would exceed 255 (260.7) and wrap
+    to near-black at every downstream uint8 cast instead of
+    saturating.
+
+    Measured on the RAW equirects, before edge_flatten and
+    residual_level, and run first in the chain. Post-tone the
+    overlap core carries those stages' own lobes (applied
+    asymmetrically per seam side), so a post-tone D in the core
+    measures the lobes, not the lenses (measured: post-tone core
+    ratios swing 0.93-1.10 per band where the raw profile is a
+    clean 1.03 -> 1.00). Run first, the later stages fit already
+    equalized lenses, and neither reintroduces a cross-row level
+    slope: edge_flatten references each lens to its own ramp, and
+    residual_level admits only the excess over its far-field level.
+
+    Measurement zone: flat (local variance as in the other tone
+    stages) both-valid pixels within band_frac of the width of any
+    seam candidate (_seam_candidates, so both delivered seams pool
+    -- the gain is per lens, identical at both). Fringe is fenced
+    out twice: callers pass eroded validity, and pixels must also
+    sit inside a distance inset of the both-valid edge. That keeps
+    the fit off the rim fringe the served (14, 20) probe samples
+    under bias (its B side reaches 96.4 deg, 0.6 deg under B's rim
+    onset -- a fringe/chroma reading, not this plateau).
+
+    Fail-open per bin: too few measured (bright, flat, both-valid)
+    pixels, or a gain beyond +/-max_gain_dev leaves that bin at
+    gain 1.0 (the centre still anchors the interpolation at exactly
+    1.0, so a missing sky bin cannot leak its correction into the
+    ground).
+    No joint, or no measured bin at all, returns the inputs
+    untouched. Lens A is never modified. Returns corrected
+    (ea, eb) float32 + info dict (per-bin gain/DN/counts).
+    """
+    cv2 = __import__("cv2")
+    A = np.asarray(ea, dtype=np.float32)
+    B = np.asarray(eb, dtype=np.float32)
+    h, w = A.shape[:2]
+    info = {"elev_gain": [1.0] * bins, "elev_dn": [0.0] * bins,
+            "elev_n": [0] * bins, "elev_applied": False}
+    w1 = np.asarray(wgt, dtype=float)
+    joint = (w1 > 0.02) & (w1 < 0.98)
+    if not joint.any():
+        return A, B, info
+    nch = A.shape[2] if A.ndim == 3 else 1
+    if validA is None:
+        validA = (A.mean(axis=2) if nch == 3 else A) > 8
+    if validB is None:
+        validB = (B.mean(axis=2) if nch == 3 else B) > 8
+    both = np.asarray(validA).astype(bool) & np.asarray(validB).astype(bool)
+    if not both.any():
+        return A, B, info
+    A3 = A.reshape(h, w, nch)
+    B3 = B.reshape(h, w, nch)
+    la = A3.mean(axis=2)
+    lb = B3.mean(axis=2)
+    mg = ((A3 + B3) / 2).mean(axis=2)
+    mu = cv2.blur(mg, (15, 15))
+    flat = cv2.blur((mg - mu) ** 2, (15, 15)) < var_thresh
+    xg = np.arange(w)[None, :].repeat(h, axis=0)
+    near = np.zeros((h, w), bool)
+    band_px = max(3.0, band_frac * w)
+    for cand in _seam_candidates(w1, joint):
+        cc = np.where(cand >= 0, cand, -10 ** 6)
+        near |= np.abs(xg - cc[:, None]) <= band_px
+    dist = cv2.distanceTransform(both.astype(np.uint8), cv2.DIST_L2, 3)
+    fringe_px = max(2.0, 0.002 * w)
+    meas = (flat & both & near & (dist > fringe_px)
+            & (la > bright_dn) & (lb > bright_dn)
+            & (la <= bright_max_dn) & (lb <= bright_max_dn))
+    if not meas.any():
+        return A, B, info
+    min_px = max(40, int(0.0002 * h * w))
+    edges = np.linspace(0, h, bins + 1).astype(int)
+    edges[-1] = h
+    centres = (edges[:-1] + edges[1:] - 1) / 2.0
+    gains = np.ones(bins)
+    for k in range(bins):
+        y0, y1 = int(edges[k]), int(edges[k + 1])
+        m = meas[y0:y1]
+        n = int(m.sum())
+        info["elev_n"][k] = n
+        if n < min_px:
+            continue
+        g = float(np.median(la[y0:y1][m] / lb[y0:y1][m]))
+        dn = float(np.median(lb[y0:y1][m] - la[y0:y1][m]))
+        if abs(g - 1.0) > max_gain_dev:
+            continue
+        gains[k] = g
+        info["elev_gain"][k] = float(g)
+        info["elev_dn"][k] = dn
+    if not (gains != 1.0).any():
+        return A, B, info
+    gy = np.interp(np.arange(h), centres, gains).astype(np.float32)
+    info["elev_applied"] = True
+    B2 = np.clip(B3 * gy[:, None, None], 0, 255)
+    return A, B2.reshape(A.shape).astype(np.float32), info
+
+
 def residual_level(ea, eb, wgt, validA=None, validB=None, max_dn=8.0,
                    feather_frac=0.07, rows_frac=0.03, sigma_mid=6.0,
                    sigma_scene_frac=0.03, var_thresh=400.0,
