@@ -483,13 +483,26 @@ def fit_drift(points: list[tuple[float, float]]) -> tuple[float, float]:
 
 
 def render_path(spec: ClipSpec, points, dst: str | Path,
-               preset: str = "ultrafast") -> Path:
-    """Render a clip along a correction path."""
+                preset: str = "ultrafast",
+                horizon_lock: bool = False,
+                horizon_pred_up=None,
+                horizon_coverage=None) -> Path:
+    """Render a clip along a correction path.
+
+    `horizon_lock` forwards to render()'s pixel corrective layer;
+    it stays off unless the caller is serving a subject track (the
+    CLI decides, with env STEADYCUT_NO_HORIZON_LOCK as opt-out), so
+    POV/base-path renders through here are bit-identical. The lock
+    acts only inside `horizon_coverage` (absolute-aim interval on
+    the points clock); no coverage means the lock stays off.
+    """
     from steadycut.render.reframe import render as _render
     _render(spec.source, dst, points, start=spec.start,
             duration=spec.duration, size=spec.size, preset=preset,
             geometry=spec.profile.lens if spec.profile is not None else None,
-            stitch=spec.stitch)
+            stitch=spec.stitch, horizon_lock=horizon_lock,
+            horizon_pred_up=horizon_pred_up,
+            horizon_coverage=horizon_coverage)
     return Path(dst)
 
 

@@ -385,3 +385,213 @@ def apply_absolute_aim(pts, world_anchors, t_stamps, q_w, time_offset=0.0,
         out[i] = dataclasses.replace(out[i], yaw=float(y), pitch=float(p),
                                      roll=float(r))
     return out, covered
+
+
+def predicted_up_series(query_t, t_stamps, q_w, up_w, gravity_body_transform=None):
+    """Slot-predicted gravity up in SPHERE coords at query times.
+
+    The same per-point construction apply_absolute_aim's gravity
+    branch levels against: u_body = T @ R_WORLD_TO_BODY(t) @ up_w.
+    Query times live on the t_stamps clock (absolute media). Returns
+    unit vectors (N, 3). This is the reference the pixel horizon
+    lock measures sphere content against -- it cannot be recovered
+    from the slots alone: levelling fixes only the delivered tilt
+    (one constraint), while at excursion pitch the predicted up
+    delivers u = (0, u_y~0.27, u_z~-0.96), a full vector the slot
+    triple does not determine.
+    """
+    r_w2b = np.transpose(_quat_to_mat(sample_attitude(
+        t_stamps, q_w, np.asarray(query_t, float))), (0, 2, 1))
+    up = np.asarray(up_w, float)
+    up = up / np.maximum(np.linalg.norm(up), 1e-300)
+    ub = np.einsum("nij,j->ni", r_w2b, up)
+    if gravity_body_transform is not None:
+        ub = ub * np.asarray(gravity_body_transform, float)
+    return ub / np.maximum(np.linalg.norm(ub, axis=1, keepdims=True), 1e-300)
+
+
+# Edge taper for the horizon-lock coverage mask (seconds, applied
+# INSIDE the coverage interval and past the first/last gated fit):
+# long enough to avoid a roll step at the seam, short next to the
+# ~0.8 s median window that shapes the correction itself.
+HORIZON_EDGE_TAPER_S = 0.5
+
+# Amplification cap on the horizon-lock roll increment (deg): the
+# delivered tilt change one point's correction may make. The
+# sphere-frame offset being projected is only a few degrees, but at
+# excursion pitch the predicted up sits at u_y ~ 0.27 in view coords
+# (vs ~0.85 level), so atan2(u_x, u_y) amplifies it ~3x into the
+# delivered frame: a ~5 deg sphere offset banks the frame >20 deg
+# while the gyro-levelled frame was already correct to ~0 deg at
+# the centre. Capping the DELIVERED change at 5 deg -- the same
+# tolerance the level spans are held to -- bounds that amplification
+# without touching the sphere-frame measurement or its smoothing.
+MAX_HORIZON_TILT_CHANGE_DEG = 5.0
+
+
+def _delivered_tilt_deg(rv_deg, n_pred, view):
+    """Delivered tilt (deg) of exp(rv) @ n_pred under `view`, or None
+    when the rotated up lands at/below the view plane (u_y <= 0.05)."""
+    q = _O.from_rotvec(np.radians(np.asarray(rv_deg, float)).reshape(1, 3))
+    u = view @ (_quat_to_mat(q)[0] @ n_pred)
+    if u[1] <= 0.05:
+        return None
+    return float(np.degrees(np.arctan2(u[0], u[1])))
+
+
+def _cap_horizon_rv(rv_deg, n_pred, view, cap_deg):
+    """Scale `rv_deg` down so its delivered tilt is exactly +/-cap.
+
+    Returns (scaled_rv, tilt) with |tilt| <= cap_deg, or (None, tilt)
+    when the point must be skipped: the full correction lands at/below
+    the view plane, or the predicted up ALONE already tilts past the
+    cap on the same side (scaling the rotvec toward zero tends to the
+    predicted tilt, which no scale can bring inside the cap, so the
+    honest answer is no correction at this point). Bisection keeps
+    the sign: the scale stays in [0, 1] and the tilt moves
+    monotonically from the predicted tilt toward the full tilt.
+    """
+    rv_deg = np.asarray(rv_deg, float)
+    full = _delivered_tilt_deg(rv_deg, n_pred, view)
+    if full is None:
+        return None, None
+    if abs(full) <= cap_deg:
+        return rv_deg, full
+    target = float(np.copysign(cap_deg, full))
+    base = _delivered_tilt_deg(np.zeros(3), n_pred, view)
+    if base is None or (base - target) * (full - target) > 0.0:
+        return None, base
+    lo, hi = 0.0, 1.0
+    for _ in range(48):
+        mid = 0.5 * (lo + hi)
+        tilt = _delivered_tilt_deg(rv_deg * mid, n_pred, view)
+        if tilt is None:
+            hi = mid
+            continue
+        if (tilt - target) * (base - target) < 0.0:
+            hi = mid
+        else:
+            lo = mid
+        if hi - lo < 1e-12:
+            break
+    scaled = rv_deg * lo
+    return scaled, _delivered_tilt_deg(scaled, n_pred, view)
+
+
+def _horizon_weight(t, coverage, corr_t, taper_s):
+    """Correction weight in [0, 1] for one point time.
+
+    Zero outside `coverage` (the absolute-aim interval on the pts
+    clock; None = all points covered, direct-call compatibility),
+    ramping linearly over `taper_s` inside each coverage edge.
+    Past the first/last correction sample the weight decays
+    linearly to zero over `taper_s` instead of holding the end
+    rotvec: beyond the gated fits there is no measurement, so the
+    honest correction there is none.
+    """
+    w = 1.0
+    if coverage is not None:
+        lo, hi = float(coverage[0]), float(coverage[1])
+        if t < lo or t > hi:
+            return 0.0
+        if taper_s > 0:
+            w = min(w, (t - lo) / taper_s, (hi - t) / taper_s, 1.0)
+    if len(corr_t):
+        if t < corr_t[0]:
+            w = min(w, max(0.0, 1.0 - (corr_t[0] - t) / taper_s)
+                    if taper_s > 0 else 0.0)
+        elif t > corr_t[-1]:
+            w = min(w, max(0.0, 1.0 - (t - corr_t[-1]) / taper_s)
+                    if taper_s > 0 else 0.0)
+    return max(0.0, min(1.0, w))
+
+
+def apply_horizon_correction(pts, corr_t, corr_rv_deg, pred_t=None,
+                             pred_dirs=None, coverage=None,
+                             taper_s=HORIZON_EDGE_TAPER_S):
+    """Pixel horizon-lock: level the FITTED sphere up, per point.
+
+    `corr_t`/`corr_rv_deg` are the smoothed sphere-frame correction
+    series from render.horizon_lock.build_correction: at time t the
+    rotvec (deg, sphere/body frame) rotates the slot-predicted up to
+    the pixel-fitted up. `pred_t`/`pred_dirs` are the predicted-up
+    series (predicted_up_series, pts clock). `coverage` is the
+    absolute-aim interval (first, last) on the pts clock: the
+    correction applies ONLY inside it, tapered to zero over
+    `taper_s` inside each edge, and decays to zero over `taper_s`
+    past the first/last gated fit instead of holding the end value
+    (see _horizon_weight). Points at zero weight -- outside
+    coverage chief among them -- are returned as the SAME objects,
+    bit-identical: only covered points whose projection lands off
+    vertical are replaced. `coverage=None` means every point is
+    covered (the serving path always passes an interval; the
+    measure entry degrades to no correction without one). An
+    empty/all-zero correction -- or no predicted-up series --
+    returns the points unchanged, bit for bit: the degrade path is
+    the uncorrected render.
+
+    Projection, per point: n_corr = exp(rv(t)) @ n_pred(t); its
+    delivered tilt under the CURRENT slot is atan2(u_x, u_y),
+    u = view_matrix(slot) @ n_corr, and the roll slot is incremented
+    by that tilt -- Rz(roll) rotates the delivered (u_x, u_y) by
+    -roll in atan2-from-up terms, the same sign apply_absolute_aim's
+    gravity branch uses (roll_b += atan2(u_x, u_y)) -- so the
+    corrected up lands vertical and nothing else moves (aim centre
+    unchanged). The 1/u_y amplification at excursion pitch happens
+    here, in the projection; the smoothed rotvec being projected
+    was shaped in the sphere frame, never in delivered tilt. The
+    roll increment is therefore capped at
+    MAX_HORIZON_TILT_CHANGE_DEG of delivered tilt: when the full
+    correction would deliver more, the rotvec is scaled down (never
+    sign-flipped) until it delivers exactly the cap
+    (_cap_horizon_rv). Points whose corrected up would land
+    at/below the view plane (u_y <= 0.05, slot pitch near the pole)
+    are left uncorrected rather than flipped: degrade per point,
+    never worse.
+    """
+    if corr_t is None or corr_rv_deg is None or len(corr_t) == 0:
+        return list(pts)
+    if pred_t is None or pred_dirs is None or len(pred_t) == 0:
+        return list(pts)
+    ct = np.asarray(corr_t, float)
+    crv = np.asarray(corr_rv_deg, float)
+    if crv.ndim == 1:
+        crv = crv.reshape(1, 3)
+    if not np.any(crv):
+        return list(pts)
+    pt_t = np.asarray(pred_t, float)
+    pt_d = np.asarray(pred_dirs, float)
+    from steadycut.render.reframe import unwrap_deg_series
+    out = list(pts)
+    changed = []
+    for i, p in enumerate(out):
+        w = _horizon_weight(float(p.t), coverage, ct, float(taper_s))
+        if w <= 0.0:
+            continue
+        rv = np.array([np.interp(p.t, ct, crv[:, k]) for k in range(3)]) * w
+        if not np.any(rv):
+            continue
+        n_pred = np.array([np.interp(p.t, pt_t, pt_d[:, k])
+                           for k in range(3)])
+        nn = np.linalg.norm(n_pred)
+        if nn < 1e-12:
+            continue
+        n_pred = n_pred / nn
+        view = view_matrix(p.yaw, p.pitch, p.roll)
+        _rv, delta = _cap_horizon_rv(rv, n_pred, view,
+                                     MAX_HORIZON_TILT_CHANGE_DEG)
+        if delta is None or delta == 0.0:
+            continue
+        out[i] = dataclasses.replace(out[i], roll=float(p.roll) + delta)
+        changed.append(i)
+    if not changed:
+        return list(pts)
+    # Unwrap along the whole roll series so a corrected roll stays
+    # continuous with its neighbours, then write back ONLY the
+    # changed points: untouched points (outside coverage, zero
+    # weight, skipped projections) keep their original objects and
+    # rolls bit-identical.
+    rolls = unwrap_deg_series([p.roll for p in out])
+    for i in changed:
+        out[i] = dataclasses.replace(out[i], roll=float(rolls[i]))
+    return out

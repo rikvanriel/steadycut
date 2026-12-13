@@ -334,6 +334,9 @@ def render(
     stitch=None,
     frames: int | None = None,
     include_audio: bool = True,
+    horizon_lock: bool = False,
+    horizon_pred_up=None,
+    horizon_coverage=None,
 ) -> list[str]:
     """Reproject `source` along `path` and encode to `output`.
 
@@ -353,6 +356,18 @@ def render(
     yaw is then offset by -travel_yaw so the framing follows the mount. Pitch
     works at every yaw including +-180 (re-measured 71.3 vs 45.9 mean pixel
     diff at yaw 180 vs 0 on ffmpeg 8.1.3), so no sphere reorientation is needed.
+
+    `horizon_lock` (subject-track serving only; default off so every
+    other caller renders bit-identical) adds the pixel corrective
+    layer from render.horizon_lock: sparse sphere-up fits on the
+    baked lens tracks are gated, smoothed in the sphere frame, and
+    projected per frame into the roll slots before the command file
+    is written. The correction acts only inside `horizon_coverage`
+    (the absolute-aim interval on the delivery clock, tapered at
+    its edges); without a coverage interval the layer stays off
+    and the record says why. Any measurement failure degrades to
+    the uncorrected path. The outcome is recorded on
+    render.horizon_record next to stitch_record.
 
     Returns the ffmpeg argument list, so a caller can inspect or re-run the
     exact command.  With dry_run set nothing is executed.
@@ -404,6 +419,17 @@ def render(
             else:
                 path = [replace(p, t=p.t + delta) for p in path]
                 start = snapped
+                if horizon_pred_up is not None:
+                    # Same re-reference as the path: pred times ride
+                    # the delivery clock from here on.
+                    _pt, _pd = horizon_pred_up
+                    import numpy as _np
+                    horizon_pred_up = (_np.asarray(_pt, float) + delta,
+                                       _pd)
+                if horizon_coverage is not None:
+                    # Coverage rides the delivery clock too.
+                    horizon_coverage = (float(horizon_coverage[0]) + delta,
+                                        float(horizon_coverage[1]) + delta)
 
     # The static filter options need a point inside the clip, since a path
     # built from telemetry can begin slightly before the first frame.
@@ -480,6 +506,34 @@ def render(
                 str(source), stitch, gain,
                 snap_to_frame(start, source) if start is not None else None,
                 duration, bake_dir, fps=f"{source_fps(str(source)):g}")
+        # Pixel horizon-lock (subject-track serving): measure the
+        # sphere-up correction on the just-baked lens tracks and
+        # rewrite the path dense+corrected BEFORE the command file.
+        # Degrade-safe: any failure leaves `path` untouched and the
+        # record says why -- the render is then the uncorrected one.
+        horizon_record = {"applied": False, "reason": "not requested"}
+        if horizon_lock:
+            if dry_run:
+                horizon_record = {"applied": False, "reason": "dry run"}
+            else:
+                try:
+                    from steadycut.render.horizon_lock import (
+                        measure_and_correct)
+                    horizon_record, path = measure_and_correct(
+                        path, lens_a, lens_b, stitch, gain,
+                        source_fps(str(source)), duration,
+                        pred_up=horizon_pred_up, tone=tone,
+                        mask_override=mask_override,
+                        coverage=horizon_coverage)
+                    if horizon_record.get("applied"):
+                        # Static v360 options below take the first
+                        # point; after a dense corrected rewrite that
+                        # is the t=0 grid point, not the knot point.
+                        first = path[0]
+                except Exception as exc:
+                    horizon_record = {
+                        "applied": False,
+                        "reason": f"measurement failed: {exc}"}
         # Cert fallback: an explicit spec pair differing from the model
         # nominal defaults did not come from the model fallback, so it
         # certs as "spec"; a default/None pair is the model nominal
@@ -510,7 +564,11 @@ def render(
             "seam": getattr(stitch, "seam", "meridian")}
     else:
         stitch_record = {"method": "legacy"}
+        horizon_record = {"applied": False,
+                          "reason": ("not requested" if not horizon_lock
+                                     else "legacy stitch: no sphere tap")}
     render.stitch_record = stitch_record
+    render.horizon_record = horizon_record
 
     commands = build_command_file(path, fps=source_fps(str(source)))
     handle = tempfile.NamedTemporaryFile(

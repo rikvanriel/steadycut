@@ -443,7 +443,9 @@ def test_cli_cert_records_seam_bias(cfg, monkeypatch, capsys):
             "status": "ok", "via": "trailer", "serial": SERIAL,
             "model": "Insta360 X4", "profile": profile, "fw": "v1"})
 
-    def fake_render_path(spec, pts, staged, preset=None):
+    def fake_render_path(spec, pts, staged, preset=None,
+                       horizon_lock=False, horizon_pred_up=None,
+                       horizon_coverage=None):
         render(str(spec.source), str(staged),
                [ControlPoint(t=0.0, fov=100.0)], geometry=X4.lens,
                stitch=spec.stitch, dry_run=True)

@@ -165,8 +165,23 @@ def apply_yaw_bias_track(pts, track_path):
              for p in pts], len(anchors))
 
 
+def horizon_lock_enabled(aim_coverage, no_lock_env):
+    """CLI horizon-lock gate: on only inside absolute-aim coverage.
+
+    `aim_coverage` is the (first, last) interval on the pts clock
+    or None when no absolute-aim/subject track ran; `no_lock_env`
+    is the raw STEADYCUT_NO_HORIZON_LOCK value (any value other
+    than "" or "0" opts out). No coverage -> lock off, whatever
+    the env says: the correction may only act where an aim was
+    actually applied (render.horizon_lock additionally requires
+    the interval itself, tapered at its edges).
+    """
+    return aim_coverage is not None and not (no_lock_env
+                                              and no_lock_env != "0")
+
+
 def apply_absolute_aim_track(pts, track_path, imu, axis_map, offset_ms,
-                             start=0.0):
+                             start=0.0, pred_up_out=None):
     """Absolute world aim track -> per-point slot override (subject_coords).
 
     Anchors are [[t, yaw_deg, pitch_deg], ...] in WORLD frame (body at
@@ -218,7 +233,8 @@ def apply_absolute_aim_track(pts, track_path, imu, axis_map, offset_ms,
     anchors = sorted((float(t), float(y), float(p))
                      for t, y, p in json.load(open(track_path)))
     return _apply_world_aim_anchors(pts, anchors, imu, axis_map,
-                                    offset_ms, start=start)
+                                    offset_ms, start=start,
+                                    pred_up_out=pred_up_out)
 
 
 def _gravity_body_transform(axis_map):
@@ -316,7 +332,7 @@ def _coverage_gravity_up_world(imu, axis_map, t_stamps, q_w, anchors,
 
 
 def _apply_world_aim_anchors(pts, anchors, imu, axis_map, offset_ms,
-                             start=0.0):
+                             start=0.0, pred_up_out=None):
     """Clip-relative WORLD aim anchors -> per-point slot override.
 
     Shared by `--absolute-aim-track` (anchors read from its JSON) and
@@ -364,12 +380,21 @@ def _apply_world_aim_anchors(pts, anchors, imu, axis_map, offset_ms,
         t_stamps, q_w, time_offset=start,
         gravity_up_world=gravity_up_world,
         gravity_body_transform=_gravity_body_transform(axis_map))
+    if pred_up_out is not None:
+        # Predicted-up series on the pts clock for the pixel
+        # horizon lock (render.horizon_lock): same construction
+        # apply_absolute_aim levelled against, at every point time.
+        from steadycut.framing.subject_coords import predicted_up_series
+        _qt = np.array([pt.t + start for pt in pts], float)
+        pred_up_out.append((_qt - start, predicted_up_series(
+            _qt, t_stamps, q_w, gravity_up_world,
+            _gravity_body_transform(axis_map))))
     return (out, len(anchors),
             (anchors[0][0], anchors[-1][0]), covered)
 
 
 def apply_subject_track(pts, track_path, imu, axis_map, offset_ms,
-                        start=0.0):
+                        start=0.0, pred_up_out=None):
     """Subject track format v1 -> absolute aim.
 
     Accepted samples become WORLD aim anchors via
@@ -396,7 +421,8 @@ def apply_subject_track(pts, track_path, imu, axis_map, offset_ms,
     spans = [(a - start, b - start) for a, b in lost_spans(samples)]
     anchors = track_to_aim_anchors(samples, start=start)
     out, n, cov, covered = _apply_world_aim_anchors(
-        pts, anchors, imu, axis_map, offset_ms, start=start)
+        pts, anchors, imu, axis_map, offset_ms, start=start,
+        pred_up_out=pred_up_out)
     return out, n, cov, covered, spans
 
 
@@ -1179,10 +1205,11 @@ def main(argv=None) -> int:
                     "(subject coordinates integrate the IMU attitude)")
             from steadycut.ingest.telemetry import read_telemetry as _rt3
             imu_subj = _rt3(str(spec.source), profile=spec.profile)
+            _pred_holder = []
             (pts, n_anchors, aim_coverage, aim_covered,
              subj_lost_spans) = apply_subject_track(
                 pts, a.subject_track, imu_subj, am, offset_ms,
-                start=spec.start)
+                start=spec.start, pred_up_out=_pred_holder)
             cert["subject_track"] = a.subject_track
             cert["subject_track_anchors"] = n_anchors
             cert["subject_track_lost_spans_s"] = [
@@ -1220,10 +1247,11 @@ def main(argv=None) -> int:
                     "(subject coordinates integrate the IMU attitude)")
             from steadycut.ingest.telemetry import read_telemetry as _rt2
             imu_aim = _rt2(str(spec.source), profile=spec.profile)
+            _pred_holder = []
             pts, n_anchors, aim_coverage, aim_covered = (
                 apply_absolute_aim_track(
                     pts, a.absolute_aim_track, imu_aim, am, offset_ms,
-                    start=spec.start))
+                    start=spec.start, pred_up_out=_pred_holder))
             cert["absolute_aim_track"] = a.absolute_aim_track
             cert["absolute_aim_anchors"] = n_anchors
             if aim_coverage is not None:
@@ -1235,6 +1263,7 @@ def main(argv=None) -> int:
         else:
             aim_coverage = None
             aim_covered = None
+            _pred_holder = []
         # level-vqf shifts ran before the aim and are replaced inside
         # coverage; the cert must not claim them there.
         if aim_coverage is not None and "level_vqf" in cert \
@@ -1277,9 +1306,35 @@ def main(argv=None) -> int:
         # 2D stages write a staged file under the lock, then publish()
         # moves it into place, so two renders never publish one file and
         # a crash never leaves a half-written clip behind.
+        # Pixel horizon-lock serves absolute-aim (subject-track)
+        # renders only, where slots level gyro prediction and the
+        # sphere content can sit degrees off it, and it acts only
+        # inside that aim's coverage interval (tapered at the
+        # edges -- see horizon_lock_enabled). Opt out with env
+        # STEADYCUT_NO_HORIZON_LOCK (any value other than "0"); the
+        # POV/base path never requests it.
+        _horizon_on = horizon_lock_enabled(
+            aim_coverage, os.environ.get("STEADYCUT_NO_HORIZON_LOCK", ""))
         with claim_out(out) as staged:
-            render_path(spec, pts, staged, preset=a.preset)
+            render_path(spec, pts, staged, preset=a.preset,
+                        horizon_lock=_horizon_on,
+                        horizon_pred_up=(_pred_holder[0]
+                                           if _pred_holder else None),
+                        horizon_coverage=(aim_coverage if _horizon_on
+                                              else None))
             from steadycut.render import reframe as _rf
+            if aim_coverage is not None:
+                cert["horizon_lock"] = dict(
+                    getattr(_rf.render, "horizon_record", {}))
+                _hr = cert["horizon_lock"]
+                if _hr.get("applied"):
+                    print(f"CLI| horizon-lock corr max "
+                          f"{_hr.get('max_corr_deg')}deg median "
+                          f"{_hr.get('median_corr_deg')}deg "
+                          f"({_hr.get('n_gated')}/{_hr.get('n_samples')} fits gated)")
+                else:
+                    print(f"CLI| horizon-lock off "
+                          f"({_hr.get('reason', 'not requested')})")
             cert["stitch"] = dict(_rf.render.stitch_record)
             st = cert["stitch"]
             if st["method"] == "blend":

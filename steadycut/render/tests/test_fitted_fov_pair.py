@@ -310,7 +310,9 @@ def test_cli_cert_records_fitted_profile_and_superseded(cfg, monkeypatch,
             "status": "ok", "via": "trailer", "serial": SERIAL,
             "model": "Insta360 X4", "profile": profile, "fw": "v1"})
 
-    def fake_render_path(spec, pts, staged, preset=None):
+    def fake_render_path(spec, pts, staged, preset=None,
+                       horizon_lock=False, horizon_pred_up=None,
+                       horizon_coverage=None):
         # Real dry-run record from the spec main() built (this is where
         # prof -> StitchSpec plumbing shows); the bake itself is the
         # double's job.
