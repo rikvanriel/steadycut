@@ -1108,6 +1108,7 @@ def sphere_still(source: str, spec: StitchSpec, t: float = 5.0,
         from steadycut.render.nearfield import (edge_flatten,
                                                 elevation_gain,
                                                 eroded_validity,
+                                                lens_validity,
                                                 multiband_merge,
                                                 residual_level)
         lumA = ea.mean(axis=2) if ea.ndim == 3 else ea
@@ -1122,8 +1123,9 @@ def sphere_still(source: str, spec: StitchSpec, t: float = 5.0,
         # and an unclipped cast wraps instead of saturating
         ea8 = np.clip(ea, 0, 255).astype(np.uint8)
         eb8 = np.clip(eb, 0, 255).astype(np.uint8)
+        anA, anB = lens_validity(h, w, spec.lens_fov_a, spec.lens_fov_b)
         img = multiband_merge(ea8, eb8,
-                              wgt, vA, vB)
+                              wgt, vA, vB, analyticA=anA, analyticB=anB)
         if spans or repair:
             from steadycut.render.nearfield import (auto_repair, load_spans,
                                                     repair_spans)

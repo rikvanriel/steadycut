@@ -645,7 +645,8 @@ def edge_flatten(ea, eb, wgt, validA=None, validB=None, max_dn=30.0,
     return A, B, info
 
 
-def multiband_merge(A, Bc, wgt, validA, validBc, bands=5):
+def multiband_merge(A, Bc, wgt, validA, validBc, bands=5,
+                    analyticA=None, analyticB=None):
     """Pyramid blend: tone across octaves, detail at the cut. Multiresolution
     spline after Burt & Adelson (https://persci.mit.edu/pub_pdfs/spline83.pdf):
     each band blends over a zone proportional to its own wavelength, so
@@ -658,6 +659,16 @@ def multiband_merge(A, Bc, wgt, validA, validBc, bands=5):
     the FEATHERED weights (not binary): hard mask edges ring in the
     Laplacian pyramid (bright halo + hairline core with texture continuing
     across — exactly the visible seam band).
+
+    Both-zero rescue: where the blurred partition sum is ~0 neither
+    eroded validity admitted a source, so the Blender renders black
+    even where a lens analytically covers the pixel (dark interiors
+    erode away in both lenses and read as jet-black blotches with
+    spiky overflow). There the analytic source shows instead,
+    feathered by the partition sum; pixels no lens analytically
+    covers keep the black fill. analyticA/analyticB are the analytic
+    (lens_validity) pair; omitted sides fall back to the default-FOV
+    pair for this frame shape.
     """
     cv2 = __import__("cv2")
     w = np.asarray(wgt, dtype=float)
@@ -679,7 +690,36 @@ def multiband_merge(A, Bc, wgt, validA, validBc, bands=5):
     bl.feed(np.asarray(A, dtype=np.int16), mA, (0, 0))
     bl.feed(np.asarray(Bc, dtype=np.int16), mB, (0, 0))
     res, _ = bl.blend(None, None)
-    return np.clip(res, 0, 255).astype(np.uint8)
+    out = np.clip(res, 0, 255).astype(float)
+    # Rescue only where the blurred partition sum is below half weight:
+    # there the Blender darkens materially (black at sum 0, ~1 DN at
+    # sum 128, measured), so the feather reaches zero correction
+    # exactly where the blend is already honest. Outside the rescue
+    # zone alpha is 0 and the output is the plain blend, unchanged.
+    if analyticA is None or analyticB is None:
+        defA, defB = lens_validity(h, W)
+        if analyticA is None:
+            analyticA = defA
+        if analyticB is None:
+            analyticB = defB
+    anA = np.asarray(analyticA).astype(bool)
+    anB = np.asarray(analyticB).astype(bool)
+    tot = mA.astype(float) + mB.astype(float)
+    alpha = np.clip(1.0 - tot / 128.0, 0.0, 1.0)
+    alpha = np.where(anA | anB, alpha, 0.0)
+    if alpha.any():
+        Af = np.asarray(A, dtype=float)
+        Bf = np.asarray(Bc, dtype=float)
+        wb = w[:, :, None] if Af.ndim == 3 else w
+        fb = (1.0 - wb) * Af + wb * Bf
+        a3 = anA[:, :, None] if Af.ndim == 3 else anA
+        b3 = anB[:, :, None] if Af.ndim == 3 else anB
+        fb = np.where(a3 & ~b3, Af, fb)
+        fb = np.where(b3 & ~a3, Bf, fb)
+        al = alpha[:, :, None] if Af.ndim == 3 else alpha
+        oh, ow = out.shape[:2]
+        out = al[:oh, :ow] * fb[:oh, :ow] + (1.0 - al[:oh, :ow]) * out
+    return np.clip(out, 0, 255).astype(np.uint8)
 
 
 def repair_spans(eqA, eqB, wgt, spans, fov_a=None, fov_b=None,
@@ -784,7 +824,8 @@ def repair_spans(eqA, eqB, wgt, spans, fov_a=None, fov_b=None,
     w2 = np.where(~validBc, 0.0, w2)
     A64 = A.astype(float)
     if multiband:
-        merged = multiband_merge(A, Bc, w2, validA, validBc).astype(float)
+        merged = multiband_merge(A, Bc, w2, validA, validBc,
+                                 analyticA=modelA, analyticB=modelB).astype(float)
     else:
         w3 = w2[:, :, None]
         merged = Bc.astype(float) * w3 + A64 * (1 - w3)

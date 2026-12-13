@@ -90,3 +90,77 @@ def test_reroute_flag_runs_and_keeps_single():
     assert (np.abs(M[zone].astype(float) - A[zone].astype(float)).mean()
             < np.abs(plain[zone].astype(float) - A[zone].astype(float)
                      ).mean())
+
+
+def test_multiband_merge_rescues_both_zero_partition():
+    # Both eroded masks zero over a non-black source that lens A
+    # analytically covers: the partition sums to zero, so a plain
+    # multiband merge renders jet black there. The rescue must show
+    # the analytic source instead (exact: the feather is saturated
+    # where the partition sum is zero).
+    from steadycut.render.nearfield import multiband_merge
+    h, w = 64, 96
+    A = np.full((h, w, 3), (30, 160, 90), np.uint8)  # BGR, non-black
+    Bc = np.full((h, w, 3), (200, 40, 40), np.uint8)
+    wgt = np.full((h, w), 0.25)
+    dead = np.zeros((h, w), bool)
+    out = multiband_merge(
+        A, Bc, wgt, dead, dead,
+        analyticA=np.ones((h, w), bool), analyticB=dead)
+    assert np.array_equal(out, A[:out.shape[0], :out.shape[1]])
+
+
+def test_multiband_merge_both_zero_stays_black_without_analytic_cover():
+    # The gate: pixels no lens analytically covers are true exterior
+    # (black fill) -- the rescue must not resurrect them.
+    from steadycut.render.nearfield import multiband_merge
+    h, w = 64, 96
+    A = np.full((h, w, 3), (30, 160, 90), np.uint8)
+    Bc = np.full((h, w, 3), (200, 40, 40), np.uint8)
+    wgt = np.full((h, w), 0.25)
+    dead = np.zeros((h, w), bool)
+    out = multiband_merge(
+        A, Bc, wgt, dead, dead, analyticA=dead, analyticB=dead)
+    assert not out.any()
+
+
+def test_multiband_merge_rescue_confined_where_partition_honest():
+    # Confinement pin: with both partition masks valid everywhere the
+    # blurred partition sum is 255 everywhere (>= 128), so the rescue
+    # feather is zero everywhere and analytic cover must not leak
+    # outside the rescue zone: all-ones analytic renders byte-identical
+    # to all-zeros analytic. (This guards a property the rescue
+    # already has; it fails only if the zone widens past the honest
+    # blend.)
+    from steadycut.render.nearfield import multiband_merge
+    rng = np.random.default_rng(7)
+    h, w = 64, 96
+    A = rng.integers(0, 256, (h, w, 3), dtype=np.uint8)
+    Bc = rng.integers(0, 256, (h, w, 3), dtype=np.uint8)
+    wgt = np.tile(np.linspace(0.0, 1.0, w), (h, 1))
+    alive = np.ones((h, w), bool)
+    dead = np.zeros((h, w), bool)
+    plain = multiband_merge(
+        A, Bc, wgt, alive, alive, analyticA=dead, analyticB=dead)
+    rescued = multiband_merge(
+        A, Bc, wgt, alive, alive, analyticA=alive, analyticB=alive)
+    assert np.array_equal(rescued, plain)
+
+
+def test_multiband_merge_both_zero_both_analytic_weighted_fallback():
+    # Both masks zero and both lenses analytic: no single lens wins,
+    # so the rescue shows the (1-w)A + wB weighted fallback. Exact
+    # (0 DN tolerance): the feather is saturated at partition sum
+    # zero, and the channel values keep the w=0.25 fallback integral
+    # so uint8 truncation cannot blur the pin.
+    from steadycut.render.nearfield import multiband_merge
+    h, w = 64, 96
+    A = np.full((h, w, 3), (32, 160, 88), np.uint8)  # BGR
+    Bc = np.full((h, w, 3), (200, 40, 44), np.uint8)
+    wgt = np.full((h, w), 0.25)
+    dead = np.zeros((h, w), bool)
+    alive = np.ones((h, w), bool)
+    out = multiband_merge(
+        A, Bc, wgt, dead, dead, analyticA=alive, analyticB=alive)
+    expect = np.full((h, w, 3), (74, 130, 77), np.uint8)
+    assert np.array_equal(out, expect[:out.shape[0], :out.shape[1]])
