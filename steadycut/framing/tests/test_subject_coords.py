@@ -1102,6 +1102,92 @@ def test_real_x4_render_path_roll_gate():
                 f"(p95abs {p95_mut:.1f} vs candidate {p95_cand:.1f})")
 
 
+def test_predicted_up_series_requires_body_transform():
+    """The sphere-frame reading transform has no default.
+
+    Both an explicit None and an omitted argument refuse, and
+    the identity diagonal is the explicit way to ask for the
+    untransformed (already sphere-frame) reading.
+    """
+    from steadycut.framing.subject_coords import predicted_up_series
+    t_stamps = np.array([0.0, 10.0])
+    q_w = np.array([[1., 0, 0, 0], [1., 0, 0, 0]])
+    with pytest.raises(ValueError, match="gravity_body_transform"):
+        predicted_up_series([0.0], t_stamps, q_w, [0., 1., 0.], None)
+    with pytest.raises(TypeError):
+        predicted_up_series([0.0], t_stamps, q_w, [0., 1., 0.])
+    out = predicted_up_series([0.0], t_stamps, q_w, [0., 2., 0.],
+                              (1.0, 1.0, 1.0))
+    assert np.allclose(out, [[0., 1., 0.]], atol=1e-9)
+
+
+def test_predicted_up_series_sphere_frame_oracle_under_motion():
+    """GT joint motion: the T path lands on the sphere-frame up.
+
+    Ground truth is an independent attitude (scipy rotations:
+    pan, excursion pitch and lean together); the tracker up is
+    stated in BODY-at-first-sample coords, so the sphere-frame
+    oracle is T @ R_rel(t)^T @ up with R_rel from the GT matrices
+    directly -- no subject_coords sampling or integration on the
+    oracle side. The production transform helper must equal the
+    P*S diagonal stated by `_expected_body_transform`, the
+    explicit-T series must match the oracle, and the identity
+    reading must miss it by >100 deg median, so the pin cannot
+    pass with the transform dropped.
+    """
+    from scipy.spatial.transform import Rotation as Rot
+    from steadycut.framing.subject_coords import (
+        body_attitudes, predicted_up_series)
+    from steadycut.stabilization import orientation as _O
+    from steadycut.testing import synthetic_motion as _mot
+    from steadycut.testing.synthetic_profile import AXIS
+    hz, dur = 200.0, 6.0
+    t = np.arange(int(dur * hz)) / hz
+
+    def _axis(axis, deg):
+        v = np.zeros((len(t), 3))
+        v[:, axis] = np.radians(deg)
+        return _O.from_rotvec(v)
+
+    q_gt = _O._mul(_O._mul(
+        _axis(1, 25.0 * np.sin(2 * np.pi * 0.15 * t)),
+        _axis(0, -45.0 + 20.0 * np.sin(2 * np.pi * 0.30 * t))),
+        _axis(2, 30.0 * np.sin(2 * np.pi * 0.40 * t)))
+    rates = _mot.body_rates(q_gt, 1.0 / hz)   # (pitch, yaw, roll) body
+    raw = np.zeros_like(rates)
+    for comp, (col, sign) in enumerate(
+            [(AXIS.pitch[0], AXIS.pitch[1]), (AXIS.yaw[0], AXIS.yaw[1]),
+             (AXIS.roll[0], AXIS.roll[1])]):
+        raw[:, col] = sign * rates[:, comp]
+    t_s, q_w = body_attitudes(t, raw, AXIS)
+    up_tracker = np.array([0.15, 1.0, 0.1])
+    up_tracker /= np.linalg.norm(up_tracker)
+    xform = _expected_body_transform(AXIS)
+    from steadycut.steadycut import _gravity_body_transform
+    assert _gravity_body_transform(AXIS) == xform
+    qt = np.arange(0.5, dur - 0.5, 0.1)
+    out = predicted_up_series(qt, t_s, q_w, up_tracker, xform)
+    r_gt = Rot.from_quat(q_gt[:, [1, 2, 3, 0]]).as_matrix()
+    idx = np.searchsorted(t, qt)
+    raw_oracle = np.einsum(
+        "nji,j->ni", np.einsum("ij,njk->nik", r_gt[0].T, r_gt[idx]),
+        up_tracker)
+    oracle = raw_oracle * np.array(xform)
+    oracle /= np.linalg.norm(oracle, axis=1, keepdims=True)
+
+    def _angle(a, b):
+        return np.degrees(np.arccos(np.clip(
+            np.einsum("ij,ij->i", a, b), -1, 1)))
+
+    err = _angle(out, oracle)
+    assert err.max() < 0.05, f"sphere-frame up off oracle by {err.max():.3f} deg"
+    ident = predicted_up_series(qt, t_s, q_w, up_tracker, (1.0, 1.0, 1.0))
+    miss = _angle(ident, oracle)
+    assert np.median(miss) > 100.0, (
+        f"identity reading unexpectedly tracks the sphere oracle "
+        f"(median miss {np.median(miss):.1f} deg)")
+
+
 def test_cli_flag_and_envelope_key_together():
     from steadycut.job import ENVELOPE_KEYS
     from steadycut.steadycut import build_parser

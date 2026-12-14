@@ -547,3 +547,139 @@ def test_metrics_report_shape_and_validation():
     empty = _wander([], t=np.array([]))
     assert len(empty.times) == 0 and empty.segments() == []
     assert wander_metrics(empty)["hard_frame_violations"] == 0
+
+
+def test_wander_direction_inputs_are_tracker_world_under_mounts():
+    """Mount probe: wander inputs carry no mount-frame leak.
+
+    There is no mount input anywhere on this path: `body_attitudes`
+    integrates the CAMERA gyro into tracker WORLD quaternions
+    (WORLD = camera BODY at the first IMU sample), the tracker
+    converts crop BODY rays to WORLD directions through those same
+    quaternions, and wander consumes those WORLD yaw/pitch pairs
+    (subject and aim alike) -- fractions only ever see two
+    directions in one common frame. The absolute-GT fixture below
+    plants joint rider motion (pan, excursion pitch, lean) and a
+    moving subject/aim in GT world, mounts the camera by a fixed
+    rotation M about body up (0/+90/-90/180, plus a pitch-axis
+    spot check), and feeds the camera-frame gyro through the real
+    `body_attitudes`: the production conversion must recover the
+    GT tracker-world subject directions (expected from the GT
+    matrices alone) at every mount, and the wander fractions of
+    a fixed physical subject/aim pair must be unchanged under
+    mounts about body up.
+
+    The falsifier is the one-sided rotation: gyro rotated into
+    the rider frame before `body_attitudes` while subject BODY
+    rays stay camera-frame (the double-apply mismatch). It must
+    miss by tens of degrees, while rotating BOTH sides recovers
+    exactly -- a mount rotation may enter this path on both sides
+    or neither, never on one. Fraction invariance is claimed only
+    for mounts about body up: tracker WORLD is camera BODY at the
+    first sample, so a pitch or roll mount tilts the roll-0 basis
+    the fractions are expressed in, much as the rider's initial
+    pitch already does at mount 0. Subject and aim share that one
+    tilted frame, so the resulting fraction shift is a property
+    of the tracker-up convention, not a mount leak; the x90 check
+    below therefore asserts direction recovery only. Fractions
+    are tracker-frame direction fractions (roll-0 basis about
+    tracker up, the convention `apply_absolute_aim` aims in); the
+    delivered-pixel mapping of those fractions is pinned
+    separately by `test_fractions_match_rectilinear_pixel`.
+    """
+    from scipy.spatial.transform import Rotation as Rot
+    from steadycut.framing.subject_coords import (
+        body_attitudes, body_dir_to_world_dir, dir_to_yaw_pitch,
+        sample_attitude, yaw_pitch_to_dir)
+    from steadycut.stabilization import orientation as _O
+    from steadycut.testing import synthetic_motion as _mot
+    from steadycut.testing.synthetic_profile import AXIS
+    hz, dur = 200.0, 6.0
+    t = np.arange(int(dur * hz)) / hz
+
+    def _axis(axis, deg):
+        v = np.zeros((len(t), 3))
+        v[:, axis] = np.radians(deg)
+        return _O.from_rotvec(v)
+
+    q_gt = _O._mul(_O._mul(
+        _axis(1, 25.0 * np.sin(2 * np.pi * 0.15 * t)),
+        _axis(0, -45.0 + 20.0 * np.sin(2 * np.pi * 0.30 * t))),
+        _axis(2, 30.0 * np.sin(2 * np.pi * 0.40 * t)))
+    r_rider = Rot.from_quat(q_gt[:, [1, 2, 3, 0]]).as_matrix()
+    w_rider = _mot.body_rates(q_gt, 1.0 / hz)
+    idx = np.arange(100, len(t) - 100, 50)
+    ts = t[idx]
+    subj_w = yaw_pitch_to_dir(30.0 + 15.0 * np.sin(2 * np.pi * 0.07 * ts),
+                              10.0 + 8.0 * np.sin(2 * np.pi * 0.11 * ts + 1.0))
+    aim_w = yaw_pitch_to_dir(5.0 + 4.0 * np.sin(2 * np.pi * 0.05 * ts),
+                             -5.0 + 3.0 * np.cos(2 * np.pi * 0.09 * ts))
+
+    def _raw(body_rates):
+        raw = np.zeros_like(body_rates)
+        for comp, (col, sign) in enumerate(
+                [(AXIS.pitch[0], AXIS.pitch[1]),
+                 (AXIS.yaw[0], AXIS.yaw[1]),
+                 (AXIS.roll[0], AXIS.roll[1])]):
+            raw[:, col] = sign * body_rates[:, comp]
+        return raw
+
+    def _angle(a, b):
+        return np.degrees(np.arccos(np.clip(
+            np.einsum("ij,ij->i", a, b), -1, 1)))
+
+    def _recover(gyro_rates, body_dirs):
+        """Integrate the given gyro rates through `body_attitudes`
+        and convert the given BODY rays with those quaternions:
+        one wiring, both sides stated by the caller."""
+        t_s, q_w = body_attitudes(t, _raw(gyro_rates), AXIS)
+        return body_dir_to_world_dir(
+            body_dirs, sample_attitude(t_s, q_w, ts))
+
+    fractions = {}
+    for label, mount in (
+            ("y0", Rot.identity()),
+            ("y+90", Rot.from_euler("y", 90.0, degrees=True)),
+            ("y-90", Rot.from_euler("y", -90.0, degrees=True)),
+            ("y180", Rot.from_euler("y", 180.0, degrees=True)),
+            ("x90", Rot.from_euler("x", 90.0, degrees=True))):
+        m = mount.as_matrix()                    # v_rider = M v_cam
+        r_cam = r_rider @ m
+        # GT subject rays in camera BODY at sample times.
+        rays = np.einsum("nji,nj->ni", r_cam[idx], subj_w)
+        got = _recover(w_rider @ m, rays)     # cam gyro, cam rays
+        want = np.einsum("ij,nj->ni", r_cam[0].T, subj_w)
+        err = _angle(got, want)
+        assert err.max() < 0.01, (
+            f"mount {label}: tracker-world subject off GT by "
+            f"{err.max():.4f} deg")
+        # Fraction invariance is asserted only for mounts about
+        # body up (see docstring); x90 pins direction recovery.
+        if label == "x90":
+            continue
+        sy, sp = dir_to_yaw_pitch(got)
+        ay, ap = dir_to_yaw_pitch(
+            np.einsum("ij,nj->ni", r_cam[0].T, aim_w))
+        fractions[label] = wander_fractions(sy, sp, ay, ap, 100.0, 4.0 / 3.0)
+    u0, v0 = fractions["y0"]
+    for label in ("y+90", "y-90", "y180"):
+        u, v = fractions[label]
+        assert np.abs(u - u0).max() < 1e-9, label
+        assert np.abs(v - v0).max() < 1e-9, label
+
+    # One-sided rotation (double-apply mismatch) must fail loudly:
+    # rider-frame gyro with camera-frame rays misses by tens of
+    # degrees, while rotating the rays by the same mount recovers.
+    m90 = Rot.from_euler("y", 90.0, degrees=True).as_matrix()
+    r_cam90 = r_rider @ m90
+    rays90 = np.einsum("nji,nj->ni", r_cam90[idx], subj_w)
+    want_rider = np.einsum("ij,nj->ni", r_rider[0].T, subj_w)
+    bad = _recover(w_rider, rays90)
+    bad_err = _angle(bad, want_rider)
+    assert np.median(bad_err) > 10.0, (
+        f"one-sided mount rotation unexpectedly tracks GT "
+        f"(median err {np.median(bad_err):.2f} deg)")
+    paired = _recover(w_rider, np.einsum("ij,nj->ni", m90, rays90))
+    paired_err = _angle(paired, want_rider)
+    assert paired_err.max() < 0.01, (
+        f"both-sides mount rotation off GT by {paired_err.max():.4f} deg")

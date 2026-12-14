@@ -387,7 +387,7 @@ def apply_absolute_aim(pts, world_anchors, t_stamps, q_w, time_offset=0.0,
     return out, covered
 
 
-def predicted_up_series(query_t, t_stamps, q_w, up_w, gravity_body_transform=None):
+def predicted_up_series(query_t, t_stamps, q_w, up_w, gravity_body_transform):
     """Slot-predicted gravity up in SPHERE coords at query times.
 
     The same per-point construction apply_absolute_aim's gravity
@@ -399,14 +399,26 @@ def predicted_up_series(query_t, t_stamps, q_w, up_w, gravity_body_transform=Non
     (one constraint), while at excursion pitch the predicted up
     delivers u = (0, u_y~0.27, u_z~-0.96), a full vector the slot
     triple does not determine.
+
+    `gravity_body_transform` (T, the signed diagonal from tracker
+    BODY to the render-sphere BODY frame, `steadycut._gravity_body_transform`
+    in the CLI) is required, with no default, and None is refused.
+    A caller whose up is already in the sphere frame passes the
+    identity diagonal explicitly.
     """
+    if gravity_body_transform is None:
+        raise ValueError(
+            "predicted_up_series needs gravity_body_transform (the "
+            "tracker-BODY to sphere-BODY signed diagonal): the "
+            "sphere-frame up must not silently default to the "
+            "tracker frame; pass the identity diagonal explicitly "
+            "for an up already expressed in the sphere frame")
     r_w2b = np.transpose(_quat_to_mat(sample_attitude(
         t_stamps, q_w, np.asarray(query_t, float))), (0, 2, 1))
     up = np.asarray(up_w, float)
     up = up / np.maximum(np.linalg.norm(up), 1e-300)
     ub = np.einsum("nij,j->ni", r_w2b, up)
-    if gravity_body_transform is not None:
-        ub = ub * np.asarray(gravity_body_transform, float)
+    ub = ub * np.asarray(gravity_body_transform, float)
     return ub / np.maximum(np.linalg.norm(ub, axis=1, keepdims=True), 1e-300)
 
 

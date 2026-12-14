@@ -346,7 +346,8 @@ def test_correction_skipped_when_up_would_cross_view_plane():
 def test_predicted_up_series_identity_attitude():
     t_stamps = np.array([0.0, 10.0])
     q_w = np.array([[1., 0, 0, 0], [1., 0, 0, 0]])
-    out = predicted_up_series([0.0, 5.0], t_stamps, q_w, [0., 2., 0.])
+    out = predicted_up_series([0.0, 5.0], t_stamps, q_w, [0., 2., 0.],
+                              (1.0, 1.0, 1.0))
     assert np.allclose(out, [[0., 1., 0.], [0., 1., 0.]], atol=1e-9)
 
 
