@@ -31,6 +31,20 @@ def test_factory_layout_pins():
     assert g['pts_type'] == 2
 
 
+def test_factory_geometry_refuses_unsupported_parser(monkeypatch):
+    from steadycut.ingest.cameras.factory import factory_geometry
+    from steadycut.ingest.telemetry import (
+        UnsupportedTelemetryParserVersionError,
+    )
+
+    monkeypatch.setattr(
+        "steadycut.ingest.telemetry._installed_telemetry_parser_version",
+        lambda: "0.4.0")
+    with pytest.raises(UnsupportedTelemetryParserVersionError,
+                       match=r"0\.4\.0"):
+        factory_geometry("whatever.insv")
+
+
 def test_fit_lens_circle_on_synthetic():
     import numpy as np
     from steadycut.ingest.cameras.factory import fit_lens_circle

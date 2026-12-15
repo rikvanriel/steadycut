@@ -22,6 +22,10 @@ classifiers = [
 ]
 dependencies = [
     "numpy>=1.26",
+    # Version/specifier parsing for the telemetry-parser pin guard in
+    # steadycut.ingest.telemetry: packaging is not stdlib, so a direct
+    # import must be a declared dependency.
+    "packaging>=23",
     "opencv-python-headless>=4.9",
     # 0.3.x is the family validated against camera-original footage; wheels
     # exist only for CPython <=3.12, which caps the supported Python range

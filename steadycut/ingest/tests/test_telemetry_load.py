@@ -4,14 +4,18 @@ The gates exist because a mis-scaled parser (g instead of m/s^2, rad/s instead
 of deg/s) produces plausible-looking numbers that poison a whole calibration;
 the gravity median catches them cheaply. Real X4 medians are 9.65 and 10.22
 m/s^2 -- inside the gate -- so the gate must accept those and refuse grossly
-wrong ones.
+wrong ones. The ingest entry also refuses an unsupported telemetry-parser
+version: a parser outside the pinned range may return gyro axes in a
+different order while the stored camera axis map is unchanged, which no
+scale gate can see.
 """
 import numpy as np
 import pytest
 
 from steadycut.ingest.cameras.insta360_x4 import PROFILE as X4
 from steadycut.ingest.telemetry import (
-    NoTelemetryError, Telemetry, check_scales, load, read_telemetry,
+    NoTelemetryError, Telemetry, UnsupportedTelemetryParserVersionError,
+    check_scales, check_telemetry_parser_version, load, read_telemetry,
 )
 
 # The measured mean accel vector from path.py's gravity note, |a| = 9.59.
@@ -94,3 +98,110 @@ def test_parse_cache_hits_per_file(tmp_path, monkeypatch) -> None:
     os.utime(f, (time.time(), time.time() + 5))  # file changed: re-parse
     load(f)
     assert len(calls) == 2
+
+
+def _patch_parser_version(monkeypatch, version: str) -> None:
+    monkeypatch.setattr(
+        "steadycut.ingest.telemetry._installed_telemetry_parser_version",
+        lambda: version)
+
+
+@pytest.mark.parametrize("version", ["0.3.0", "0.3", "0.3.9", "0.3.0.post1"])
+def test_supported_parser_versions_pass(monkeypatch, version) -> None:
+    _patch_parser_version(monkeypatch, version)
+    check_telemetry_parser_version()  # pinned family: no refusal
+
+
+@pytest.mark.parametrize("version", ["0.2.9", "0.4.0", "0.10.0", "1.0.0",
+                                     "0.3.0.dev0", "0.3.0rc1",
+                                     "not-a-version", ""])
+def test_unsupported_parser_versions_refuse(monkeypatch, version) -> None:
+    _patch_parser_version(monkeypatch, version)
+    with pytest.raises(UnsupportedTelemetryParserVersionError,
+                       match="unsupported telemetry-parser version"):
+        check_telemetry_parser_version()
+
+
+def test_uninstalled_parser_refuses(monkeypatch) -> None:
+    from importlib.metadata import PackageNotFoundError
+
+    def missing() -> str:
+        raise PackageNotFoundError("telemetry-parser")
+
+    monkeypatch.setattr(
+        "steadycut.ingest.telemetry._installed_telemetry_parser_version",
+        missing)
+    with pytest.raises(UnsupportedTelemetryParserVersionError,
+                       match="unknown \\(not installed\\)"):
+        check_telemetry_parser_version()
+
+
+def test_unsupported_parser_refuses_at_read_telemetry(
+        tmp_path, monkeypatch) -> None:
+    """Only the read_telemetry entry guard can refuse here: the insv
+    loader is stubbed to succeed, so a missing entry guard would call
+    it and return telemetry instead of raising. The error names the
+    installed version and the pinned range."""
+    from steadycut.ingest.telemetry import insv as insv_mod
+
+    calls = []
+
+    def fake_load(path):
+        calls.append(path)
+        return _tel()
+
+    monkeypatch.setattr(insv_mod, "load", fake_load)
+    _patch_parser_version(monkeypatch, "0.4.0")
+    f = tmp_path / "c.insv"
+    f.write_bytes(b"\x00" * 2048)
+    with pytest.raises(UnsupportedTelemetryParserVersionError) as excinfo:
+        read_telemetry(f)
+    assert calls == []
+    message = str(excinfo.value)
+    assert "0.4.0" in message
+    assert ">=0.3.0,<0.4" in message
+
+
+def test_unsupported_parser_refuses_in_insv_loader(monkeypatch) -> None:
+    from steadycut.ingest.telemetry import insv as insv_mod
+
+    _patch_parser_version(monkeypatch, "0.4.0")
+    with pytest.raises(UnsupportedTelemetryParserVersionError,
+                       match="0\\.4\\.0"):
+        insv_mod.load("whatever.insv")
+
+
+def test_pinned_parser_version_passes_at_ingest(tmp_path, monkeypatch) -> None:
+    from steadycut.ingest.telemetry import insv as insv_mod
+
+    _patch_parser_version(monkeypatch, "0.3.0")
+    monkeypatch.setattr(insv_mod, "load", lambda path: _tel())
+    f = tmp_path / "c.insv"
+    f.write_bytes(b"\x00" * 2048)
+    assert load(f) is not None
+
+
+def test_unsupported_parser_refuses_even_on_cache_hit(
+        tmp_path, monkeypatch) -> None:
+    from steadycut.ingest.telemetry import insv as insv_mod
+
+    _patch_parser_version(monkeypatch, "0.3.0")
+    monkeypatch.setattr(insv_mod, "load", lambda path: _tel())
+    f = tmp_path / "c.insv"
+    f.write_bytes(b"\x00" * 2048)
+    load(f)  # populates the parse cache under the pinned version
+    _patch_parser_version(monkeypatch, "0.4.0")
+    with pytest.raises(UnsupportedTelemetryParserVersionError,
+                       match="0\\.4\\.0"):
+        load(f)
+
+
+def test_version_guard_does_not_preempt_dispatch_refusals(
+        monkeypatch) -> None:
+    """Formats that never invoke telemetry-parser keep their refusals."""
+    _patch_parser_version(monkeypatch, "0.4.0")
+    no_imu = X4.__class__(
+        model="Test No-IMU", telemetry_format="none", axis_map=None,
+        lens=X4.lens, imu_rate_nominal_hz=None, max_useful_hfov={})
+    with pytest.raises(NoTelemetryError, match="no embedded IMU"):
+        load("whatever.bin", no_imu)

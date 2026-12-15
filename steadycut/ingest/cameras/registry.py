@@ -313,6 +313,11 @@ def file_camera(path, reseed: bool = False) -> dict:
     (path, size, mtime) after the first successful parse. Pass reseed=True
     (or delete the cache file) to force a fresh parse.
     """
+    # Before the identity cache as well as before the parser, as in
+    # telemetry.load(): identity parsed under an unsupported version
+    # must not slip through on a cache hit either.
+    from steadycut.ingest.telemetry import check_telemetry_parser_version
+    check_telemetry_parser_version()
     key = _cache_key(path)
     if not reseed:
         hit = store.load_file_cache().get(key)
@@ -409,10 +414,15 @@ def identify(path, hint: str | None = None, reseed: bool = False) -> dict:
     "refused" carries the next step.
     """
     from steadycut.ingest.cameras.profiles import profile_for
+    from steadycut.ingest.telemetry import (
+        UnsupportedTelemetryParserVersionError,
+    )
 
     # 1. camera trailer (Insta360 family; cached identity parse).
     try:
         cam = file_camera(path, reseed=reseed)
+    except UnsupportedTelemetryParserVersionError:
+        raise  # not a missing trailer: container sniffing must not mask it
     except Exception:
         cam = None
     if cam is not None:

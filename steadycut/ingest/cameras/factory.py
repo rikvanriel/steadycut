@@ -10,6 +10,8 @@ from __future__ import annotations
 
 def factory_geometry(path: str) -> dict:
     """Per-file factory geometry. Raises RuntimeError when unavailable."""
+    from steadycut.ingest.telemetry import check_telemetry_parser_version
+    check_telemetry_parser_version()
     import telemetry_parser as tp
     meta = tp.telemetry_parser.Parser(path).telemetry(
         human_readable=False)[0]['Default']['Metadata']

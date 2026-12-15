@@ -11,6 +11,7 @@ import pytest
 from steadycut.ingest.cameras import registry as R
 from steadycut.ingest.cameras import store
 from steadycut.ingest.cameras.profiles import AxisMap
+from steadycut.ingest.telemetry import UnsupportedTelemetryParserVersionError
 
 X4_AXIS = {"yaw": [1, -1], "pitch": [2, -1], "roll": [0, -1]}
 
@@ -70,6 +71,47 @@ def test_file_camera_uses_the_cache_without_a_live_parse(cfg) -> None:
     got = R.file_camera(f)
     assert got["serial"] == "IBMYA2410M3EB5" and got["cached"] is True
     assert got["known"] is True
+
+
+def _patch_parser_version(monkeypatch, version: str) -> None:
+    monkeypatch.setattr(
+        "steadycut.ingest.telemetry._installed_telemetry_parser_version",
+        lambda: version)
+
+
+def test_file_camera_refuses_unsupported_parser(cfg, monkeypatch) -> None:
+    f = cfg / "clip.insv"
+    f.write_bytes(b"\x00" * 1024)
+    _patch_parser_version(monkeypatch, "0.4.0")
+    with pytest.raises(UnsupportedTelemetryParserVersionError,
+                       match=r"0\.4\.0"):
+        R.file_camera(f)
+
+
+def test_file_camera_refuses_unsupported_parser_even_on_cache_hit(
+        cfg, monkeypatch) -> None:
+    f = cfg / "clip.insv"
+    f.write_bytes(b"\x00" * 1024)
+    key = f"{f.resolve()}|1024|{int(f.stat().st_mtime)}"
+    store.store_file_cache(key, {"serial_number": "IBMYA2410M3EB5",
+                                 "model": "Insta360 X4", "fw": "v9",
+                                 "offset_len": 16})
+    _patch_parser_version(monkeypatch, "0.4.0")
+    with pytest.raises(UnsupportedTelemetryParserVersionError,
+                       match=r"0\.4\.0"):
+        R.file_camera(f)
+
+
+def test_identify_propagates_unsupported_parser_refusal(
+        cfg, monkeypatch) -> None:
+    """An unsupported parser is not a missing trailer: identify must
+    not swallow it and fall through to container sniffing."""
+    f = cfg / "clip.insv"
+    f.write_bytes(b"\x00" * 1024)
+    _patch_parser_version(monkeypatch, "0.4.0")
+    with pytest.raises(UnsupportedTelemetryParserVersionError,
+                       match=r"0\.4\.0"):
+        R.identify(f)
 
 
 def test_record_fitted_optics_marks_and_supersedes(cfg) -> None:

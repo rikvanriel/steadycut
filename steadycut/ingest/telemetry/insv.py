@@ -18,11 +18,14 @@ from pathlib import Path
 import numpy as np
 import telemetry_parser
 
-from steadycut.ingest.telemetry import NoTelemetryError, Telemetry
+from steadycut.ingest.telemetry import (
+    NoTelemetryError, Telemetry, check_telemetry_parser_version,
+)
 
 
 def load(path: Path | str) -> Telemetry:
     """Extract IMU samples from an .insv trailer, or raise if it has none."""
+    check_telemetry_parser_version()
     path = Path(path)
     parser = telemetry_parser.Parser(str(path))
     samples = parser.normalized_imu()
