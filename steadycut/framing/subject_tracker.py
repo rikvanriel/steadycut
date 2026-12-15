@@ -721,6 +721,54 @@ def lens_pixel_body_dir(px, py, circle, half_fov_deg, *, body_to_crop):
     return np.asarray(body_to_crop, float).T @ d
 
 
+def lens_pixel_box_size_deg(box_side_px, circle, half_fov_deg):
+    """Native lens-px square side -> angular size (deg) at the centre.
+
+    Equidistant focal length `f_eq = r / radians(half_fov_deg)` px per
+    radian. Under the equidistant inverse in `lens_pixel_body_dir`,
+    incidence grows linearly with radius (`rho / f_eq`), so the two
+    opposite edges of a centred box subtend `side / f_eq` between
+    their rays -- not the rectilinear `2*atan(side / (2*f_eq))`. The
+    side must be in NATIVE lens pixels (the frame `circle` lives in):
+    pixels measured in a rendered crop are a different unit (crop px
+    per radian is the crop focal length, not `f_eq`), and feeding
+    crop pixels through `f_eq` inflates the size into a whole-crop
+    box that tracks mostly background.
+    """
+    side = float(box_side_px)
+    r = float(circle[2])
+    if not (math.isfinite(side) and side > 0):
+        raise ValueError(f"box side must be positive: {box_side_px!r}")
+    if not (math.isfinite(r) and r > 0 and float(half_fov_deg) > 0):
+        raise ValueError(f"lens circle/field invalid: {circle!r} "
+                         f"half_fov_deg={half_fov_deg!r}")
+    f_eq = r / math.radians(float(half_fov_deg))
+    return float(math.degrees(side / f_eq))
+
+
+def seed_from_lens_pixel(t, px, py, circle, half_fov_deg, *, body_to_crop,
+                         t_stamps, q_w, size_deg):
+    """Lens pixel at media time `t` -> WORLD `TrackSeed`.
+
+    The pixel is converted to a BODY direction
+    (`lens_pixel_body_dir`), the attitude at `t` is slerped from
+    `(t_stamps, q_w)` (`subject_coords.sample_attitude` -- never a
+    nearest-sample lookup, which silently picks one endpoint of the
+    bracketing interval), and the direction is rotated to WORLD.
+    `t_stamps`/`q_w` must carry the sync offset the render applies
+    (see `track_subject`). `size_deg` is the seed box angular size,
+    e.g. from `lens_pixel_box_size_deg` for a native-px box measured
+    at the pixel.
+    """
+    d_body = lens_pixel_body_dir(px, py, circle, half_fov_deg,
+                                 body_to_crop=body_to_crop)
+    d_world = body_dir_to_world_dir(
+        d_body, sample_attitude(t_stamps, q_w, float(t)))
+    yaw, pitch = dir_to_yaw_pitch(d_world)
+    return TrackSeed(t=float(t), world_yaw_deg=float(yaw),
+                     world_pitch_deg=float(pitch), size_deg=float(size_deg))
+
+
 class DualFisheyeVideoCrops(_SequentialVideoCrops):
     """Rectilinear crops from a dual-fisheye (LRV) frame, both lenses.
 

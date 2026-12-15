@@ -1543,6 +1543,49 @@ def test_lens_pixel_body_dir_rear_first():
         lens_pixel_body_dir(416, 416, (416, 416, 416), 91.065)  # type: ignore[call-arg]
 
 
+def test_lens_pixel_box_size_deg_native_px():
+    from steadycut.framing.subject_tracker import lens_pixel_box_size_deg
+    # f_eq = 100 px/rad: r = 100 * radians(half_fov).
+    r = 100.0 * np.radians(91.065)
+    circle = (416.0, 416.0, r)
+    # Equidistant: side/f_eq = 1 rad = 57.2958 deg at f_eq=100.
+    # The rectilinear 2*atan(50/100) = 53.1301 deg form is outside
+    # the pin, as is any recourse to it for other sides.
+    assert lens_pixel_box_size_deg(100.0, circle, 91.065) == pytest.approx(
+        57.29577951308232, abs=1e-9)
+    assert lens_pixel_box_size_deg(52.5, circle, 91.065) == pytest.approx(
+        30.080284244368222, abs=1e-9)
+    with pytest.raises(ValueError):
+        lens_pixel_box_size_deg(0.0, circle, 91.065)
+    with pytest.raises(ValueError):
+        lens_pixel_box_size_deg(10.0, (416.0, 416.0, 0.0), 91.065)
+
+
+def test_seed_from_lens_pixel_slerps_attitude():
+    from steadycut.framing.subject_tracker import seed_from_lens_pixel
+    # Coarse stamps: identity at t=0, +90 deg about BODY up (y) at
+    # t=2. A centre pixel with identity body_to_crop is BODY +z; at
+    # the midpoint the slerped attitude points it at yaw +45. A
+    # nearest-sample lookup would land on yaw 0 or 90 instead.
+    stamps = np.array([0.0, 2.0])
+    q_w = np.array([[1.0, 0.0, 0.0, 0.0],
+                    [np.cos(np.radians(45.0)), 0.0,
+                     np.sin(np.radians(45.0)), 0.0]])
+    seed = seed_from_lens_pixel(1.0, 416, 416, (416, 416, 416), 91.065,
+                                body_to_crop=np.eye(3),
+                                t_stamps=stamps, q_w=q_w, size_deg=12.0)
+    assert seed.t == 1.0 and seed.size_deg == 12.0
+    assert seed.world_yaw_deg == pytest.approx(45.0, abs=1e-6)
+    assert seed.world_pitch_deg == pytest.approx(0.0, abs=1e-6)
+    # Rear-first frame: the same centre pixel is BODY -z, at yaw 180
+    # under the identity attitude at t=0.
+    seed = seed_from_lens_pixel(0.0, 416, 416, (416, 416, 416), 91.065,
+                                body_to_crop=np.diag([-1.0, 1.0, -1.0]),
+                                t_stamps=stamps, q_w=q_w, size_deg=12.0)
+    assert abs(seed.world_yaw_deg) == pytest.approx(180.0, abs=1e-6)
+    assert seed.world_pitch_deg == pytest.approx(0.0, abs=1e-6)
+
+
 def test_dual_fisheye_rear_first_track_aim_renders_subject_centre(
         nano_weights, tmp_path):
     """Rear-first X4 frame order: LRV-left (stream1) is the sphere-back lens.
