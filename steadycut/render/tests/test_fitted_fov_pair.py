@@ -312,7 +312,8 @@ def test_cli_cert_records_fitted_profile_and_superseded(cfg, monkeypatch,
 
     def fake_render_path(spec, pts, staged, preset=None,
                        horizon_lock=False, horizon_pred_up=None,
-                       horizon_coverage=None):
+                       horizon_coverage=None, shift_lens=False,
+                       shift_lens_coverage=None, shift_lens_alpha=1.0):
         # Real dry-run record from the spec main() built (this is where
         # prof -> StitchSpec plumbing shows); the bake itself is the
         # double's job.

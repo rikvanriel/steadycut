@@ -445,7 +445,8 @@ def test_cli_cert_records_seam_bias(cfg, monkeypatch, capsys):
 
     def fake_render_path(spec, pts, staged, preset=None,
                        horizon_lock=False, horizon_pred_up=None,
-                       horizon_coverage=None):
+                       horizon_coverage=None, shift_lens=False,
+                       shift_lens_coverage=None, shift_lens_alpha=1.0):
         render(str(spec.source), str(staged),
                [ControlPoint(t=0.0, fov=100.0)], geometry=X4.lens,
                stitch=spec.stitch, dry_run=True)

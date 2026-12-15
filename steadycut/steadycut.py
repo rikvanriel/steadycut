@@ -180,6 +180,20 @@ def horizon_lock_enabled(aim_coverage, no_lock_env):
                                               and no_lock_env != "0")
 
 
+def shift_lens_enabled(is_subject_track, aim_coverage, no_shift_env):
+    """CLI shift-lens gate: on only for a subject-track render.
+
+    Unlike horizon-lock (which serves any absolute-aim coverage),
+    shift-lens is gated to --subject-track renders only, inside
+    their aim coverage; the POV/base path and the absolute-aim-track
+    path never request it, so they render bit-identical. `no_shift_env`
+    is the raw STEADYCUT_NO_SHIFT_LENS value (any value other than
+    "" or "0" opts out).
+    """
+    return (bool(is_subject_track) and aim_coverage is not None
+            and not (no_shift_env and no_shift_env != "0"))
+
+
 def apply_absolute_aim_track(pts, track_path, imu, axis_map, offset_ms,
                              start=0.0, pred_up_out=None):
     """Absolute world aim track -> per-point slot override (subject_coords).
@@ -1315,13 +1329,22 @@ def main(argv=None) -> int:
         # POV/base path never requests it.
         _horizon_on = horizon_lock_enabled(
             aim_coverage, os.environ.get("STEADYCUT_NO_HORIZON_LOCK", ""))
+        # Shift-lens serves --subject-track renders only (inside the
+        # aim coverage), with STEADYCUT_NO_SHIFT_LENS as opt-out; see
+        # shift_lens_enabled. The POV/base path never requests it.
+        _shift_on = shift_lens_enabled(
+            a.subject_track, aim_coverage,
+            os.environ.get("STEADYCUT_NO_SHIFT_LENS", ""))
         with claim_out(out) as staged:
             render_path(spec, pts, staged, preset=a.preset,
                         horizon_lock=_horizon_on,
                         horizon_pred_up=(_pred_holder[0]
                                            if _pred_holder else None),
                         horizon_coverage=(aim_coverage if _horizon_on
-                                              else None))
+                                              else None),
+                        shift_lens=_shift_on,
+                        shift_lens_coverage=(aim_coverage if _shift_on
+                                               else None))
             from steadycut.render import reframe as _rf
             if aim_coverage is not None:
                 cert["horizon_lock"] = dict(
@@ -1335,6 +1358,22 @@ def main(argv=None) -> int:
                 else:
                     print(f"CLI| horizon-lock off "
                           f"({_hr.get('reason', 'not requested')})")
+            if a.subject_track:
+                cert["shift_lens"] = dict(
+                    getattr(_rf.render, "shift_lens_record", {}))
+                _sr = cert["shift_lens"]
+                if (not _sr.get("applied")
+                        and os.environ.get("STEADYCUT_NO_SHIFT_LENS", "")
+                        not in ("", "0")):
+                    _sr["reason"] = "STEADYCUT_NO_SHIFT_LENS opt-out"
+                if _sr.get("applied"):
+                    print(f"CLI| shift-lens canvas "
+                          f"{_sr.get('canvas')} alpha "
+                          f"{_sr.get('alpha_min')}..{_sr.get('alpha_max')} "
+                          f"max shift {_sr.get('max_shift_px')}px")
+                else:
+                    print(f"CLI| shift-lens off "
+                          f"({_sr.get('reason', 'not requested')})")
             cert["stitch"] = dict(_rf.render.stitch_record)
             st = cert["stitch"]
             if st["method"] == "blend":

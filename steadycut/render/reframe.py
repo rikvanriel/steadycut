@@ -301,6 +301,256 @@ def build_command_file(path: list[ControlPoint], per_frame: bool = True,
     return "\n".join(lines) + "\n"
 
 
+# ---------------------------------------------------------- shift lens
+#
+# Shift-lens framing (subject-track serving only): the virtual camera
+# axis is levelled (slot pitch blended toward 0) and the composition a
+# pitched axis would have given is restored by cropping a window out
+# of an enlarged canvas -- the photographic shift-lens manoeuvre.
+# A level axis puts the vertical vanishing point at infinity, which
+# removes the tan(pitch) keystone term that leans verticals at the
+# frame thirds in a pitched render; the crop shift restores the
+# subject's row so the composition does not change with it.
+#
+# The slot transform retains Euler yaw and roll EXACTLY and blends
+# only pitch: pitch_new = (1 - alpha_eff) * pitch. Retaining the
+# Euler roll is the measured invariance (a pitch-only change
+# at retained yaw/roll moved the horizon tilt by <=0.03 deg at the
+# anchor slots); re-solving roll to retain some other vector rotates
+# the whole frame on banked slots and is not done here.
+#
+# The crop origin per point is where the ORIGINAL axis lands in the
+# new camera, computed exactly from the slot composition
+# (view_matrix, the measured v360 Rz Rx Ry(-yaw)): with the original
+# axis direction f and the new slot matrix M_new, f's new-camera
+# coordinates are c = M_new @ f, and its canvas pixel is
+# (Wc/2 + fx*c_x/c_z, Hc/2 - fy*c_y/c_z). At zero roll this reduces
+# to the closed form y0 = (Hc-H)/2 - fy*tan(alpha*pitch) (and
+# x0 = (Wc-W)/2); at nonzero roll both components are needed, which
+# is why the crop drives x as well as y. The canvas preserves fx AND
+# fy of the output (canvas fovs derived from the same focals), sized
+# from the largest per-point shift so the crop window never leaves
+# it; a shift whose component would exceed the output frame
+# dimension is capped by reducing that point's alpha (a partial
+# pitch+shift mix) -- see plan_shift_lens.
+
+def _focal_px(fov_deg, width, height):
+    """(fx, fy) in pixels for a v360 flat of `fov_deg` horizontal fov.
+
+    fy follows the renderer's own v_fov convention (v_fov =
+    fov * height / width, degrees), so the pair matches the focals
+    the static graph actually renders with.
+    """
+    fx = (width / 2.0) / math.tan(math.radians(float(fov_deg)) / 2.0)
+    v_fov = float(fov_deg) * height / width
+    fy = (height / 2.0) / math.tan(math.radians(v_fov) / 2.0)
+    return fx, fy
+
+
+def shift_lens_offsets(point, size, alpha_eff):
+    """Canvas pixel offset of `point`'s axis under a levelled slot.
+
+    Returns (dx, dy): the original axis direction, projected in the
+    new camera at pitch (1-alpha_eff)*pitch with yaw/roll retained,
+    relative to the canvas centre in pixels (dy positive down). Zero
+    at alpha_eff=0 by construction.
+    """
+    from steadycut.framing.subject_coords import (
+        view_matrix, yaw_pitch_to_dir)
+    width, height = size
+    fx, fy = _focal_px(point.fov, width, height)
+    f = yaw_pitch_to_dir(point.yaw, point.pitch)
+    c = view_matrix(point.yaw, (1.0 - alpha_eff) * point.pitch,
+                    point.roll) @ f
+    if c[2] <= 1e-9:
+        # Original axis at/behind the new camera plane (only when
+        # |alpha*pitch| >= 90 deg): no finite crop can centre it, so
+        # report unbounded shifts and let the cap reduce alpha.
+        return (math.inf * (1 if c[0] >= 0 else -1),
+                math.inf * (1 if c[1] <= 0 else -1))
+    return fx * float(c[0]) / float(c[2]), -fy * float(c[1]) / float(c[2])
+
+
+def shift_lens_feet_alpha(pitch_deg, feet_elev_deg, fov_deg, width,
+                          height, alpha=1.0, margin_px=0.0):
+    """Largest shift-lens alpha keeping a feet ray in frame (pure geometry).
+
+    The feet ray is modelled in the axis vertical plane: a direction
+    at elevation `feet_elev_deg` on the axis azimuth. Its output row
+    under alpha is H/2 - fy*(tan(alpha*pitch + (feet-pitch)) -
+    tan(alpha*pitch)), which at alpha=0 is the unshifted row. If the
+    requested alpha puts that row below H - margin_px, bisect alpha
+    down toward 0 (monotonic for the pitched-down serving geometry:
+    the row falls as alpha falls). If the feet are already out of frame at
+    alpha=0 the shift cannot help and 0 is returned.
+
+    Serving tracks carry no bounding box (centre-only), so serving
+    passes no feet elevation and this guard does not run there; the
+    helper exists so a future bbox-bearing track can cap the shift
+    per point instead of discovering at render time that the crop
+    leaves the frame.
+    """
+    _, fy = _focal_px(fov_deg, width, height)
+    limit = height - float(margin_px)
+
+    def feet_row(a):
+        rel = math.radians(a * pitch_deg + (feet_elev_deg - pitch_deg))
+        return (height / 2.0
+                - fy * (math.tan(rel) - math.tan(math.radians(a * pitch_deg))))
+
+    if feet_row(0.0) > limit:
+        return 0.0
+    if feet_row(alpha) <= limit:
+        return float(alpha)
+    lo, hi = 0.0, float(alpha)
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        if feet_row(mid) <= limit:
+            lo = mid
+        else:
+            hi = mid
+    return lo
+
+
+def _capped_alpha(point, size, alpha_req):
+    """Largest alpha <= alpha_req with |dx| <= W and |dy| <= H.
+
+    Shift magnitude is monotonic in alpha (verified on a yaw/pitch/
+    roll grid over the serving range), so bisection on the two
+    component caps finds the boundary. alpha=0 always satisfies the
+    caps (offsets are zero there).
+    """
+    width, height = size
+
+    def ok(a):
+        dx, dy = shift_lens_offsets(point, size, a)
+        return abs(dx) <= width and abs(dy) <= height
+
+    if ok(alpha_req):
+        return float(alpha_req)
+    lo, hi = 0.0, float(alpha_req)
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        if ok(mid):
+            lo = mid
+        else:
+            hi = mid
+    return lo
+
+
+@dataclass(frozen=True)
+class ShiftLensPlan:
+    """A shift-lens transform of a whole path, ready for the graph.
+
+    `points` carry the canvas h_fov in their fov slot: build_command_
+    file emits a per-frame h_fov from point.fov, which would override
+    the canvas h_fov in the static graph and refocal the enlarged
+    canvas (the carry is regression-pinned in test_shift_lens).
+    `crop_origins` are (t, x0, y0) floats on the points clock.
+    """
+    points: list
+    crop_origins: list
+    canvas_size: tuple
+    canvas_v_fov: float
+    alphas: list
+    max_shift_px: tuple
+
+
+def plan_shift_lens(path, size, alpha=1.0, coverage=None,
+                    feet_elevations=None):
+    """Per-point shift-lens transform of `path` at output `size`.
+
+    Inside `coverage` (a (t0, t1) pair on the points clock; None =
+    every point) each slot pitch is blended toward 0 by `alpha`
+    (1 = fully level axis), reduced per point by the feet guard
+    (when `feet_elevations`, a parallel sequence of feet-ray
+    elevations in degrees or None per point, is given) and by the
+    shift cap. Euler yaw/roll are retained exactly. Outside
+    coverage alpha is 0: the slot is unchanged but still rides the
+    enlarged canvas at the preserved focals, cropped at the canvas
+    centre, so the delivered framing matches the unshifted one.
+    """
+    width, height = size
+    points = sorted((p for p in path if p.t >= 0.0), key=lambda p: p.t)
+    if not points:
+        raise ValueError("camera path has no control point at or after t=0")
+    if feet_elevations is not None and len(feet_elevations) != len(points):
+        raise ValueError("feet_elevations must be parallel to the "
+                         "t>=0 path points")
+
+    alphas = []
+    offsets = []
+    for i, p in enumerate(points):
+        a = float(alpha) if coverage is None or (
+            coverage[0] <= p.t <= coverage[1]) else 0.0
+        if a > 0.0 and feet_elevations is not None \
+                and feet_elevations[i] is not None:
+            a = shift_lens_feet_alpha(
+                p.pitch, float(feet_elevations[i]), p.fov,
+                width, height, alpha=a)
+        if a > 0.0:
+            a = _capped_alpha(p, size, a)
+        alphas.append(a)
+        offsets.append(shift_lens_offsets(p, size, a))
+
+    max_dx = max((abs(d[0]) for d in offsets), default=0.0)
+    max_dy = max((abs(d[1]) for d in offsets), default=0.0)
+    canvas_w = width + 2 * int(math.ceil(max_dx))
+    canvas_h = height + 2 * int(math.ceil(max_dy))
+
+    # canvas_v_fov is a single static graph value, derived from the
+    # first point's fy. This assumes every point carries the same
+    # fov (the CLI passes one fov for the whole path); per-point fy
+    # in shift_lens_offsets would otherwise disagree with the
+    # rendered canvas fy if fov varied along the path.
+    fx0, fy0 = _focal_px(points[0].fov, width, height)
+    canvas_v_fov = math.degrees(
+        2.0 * math.atan2(canvas_h, 2.0 * fy0))
+
+    new_points = []
+    origins = []
+    for p, a, (dx, dy) in zip(points, alphas, offsets):
+        fx, _fy = _focal_px(p.fov, width, height)
+        canvas_h_fov = math.degrees(
+            2.0 * math.atan2(canvas_w, 2.0 * fx))
+        new_points.append(replace(
+            p, pitch=(1.0 - a) * p.pitch, fov=canvas_h_fov))
+        origins.append((p.t, (canvas_w - width) / 2.0 + dx,
+                        (canvas_h - height) / 2.0 + dy))
+    return ShiftLensPlan(
+        points=new_points, crop_origins=origins,
+        canvas_size=(canvas_w, canvas_h), canvas_v_fov=canvas_v_fov,
+        alphas=alphas, max_shift_px=(float(max_dx), float(max_dy)))
+
+
+def build_crop_command_file(origins, fps: float = 29.97) -> str:
+    """Per-frame absolute crop@view sendcmd commands from crop origins.
+
+    `origins` is a [(t, x0, y0), ...] sequence on the delivery clock.
+    Same delivery doctrine as build_command_file: absolute commands
+    at frame cadence (the interval-lerp mode is broken there and is
+    not offered here), x and y as separate command lines, values
+    rounded to whole pixels (crop origins are integer in the graph).
+    """
+    if not origins:
+        raise ValueError("crop origins are empty")
+    pts = sorted((o for o in origins if o[0] >= 0.0), key=lambda o: o[0])
+    if not pts:
+        raise ValueError("crop origins have no point at or after t=0")
+    if len(pts) == 1:
+        t, x, y = pts[0]
+        return (f"{t:.6f} crop@view x {x:.0f};\n"
+                f"{t:.6f} crop@view y {y:.0f};\n")
+    ts = np.array([o[0] for o in pts], dtype=float)
+    times = np.arange(0.0, ts[-1] + 1e-9, 1.0 / fps)
+    lines = []
+    for name, idx in (("x", 1), ("y", 2)):
+        vals = np.interp(times, ts, [o[idx] for o in pts])
+        lines.extend(f"{tt:.6f} crop@view {name} {vv:.0f};"
+                     for tt, vv in zip(times, vals))
+    return "\n".join(lines) + "\n"
+
+
 def mask_input_args(mask_path, fps):
     """ffmpeg input args for the sphere mask ([2:v] in the blend graph).
 
@@ -337,6 +587,9 @@ def render(
     horizon_lock: bool = False,
     horizon_pred_up=None,
     horizon_coverage=None,
+    shift_lens: bool = False,
+    shift_lens_coverage=None,
+    shift_lens_alpha: float = 1.0,
 ) -> list[str]:
     """Reproject `source` along `path` and encode to `output`.
 
@@ -368,6 +621,21 @@ def render(
     and the record says why. Any measurement failure degrades to
     the uncorrected path. The outcome is recorded on
     render.horizon_record next to stitch_record.
+
+    `shift_lens` (subject-track serving only; default off so every
+    other caller renders bit-identical) level-axes the slot pitch
+    inside `shift_lens_coverage` (alpha-blended by
+    `shift_lens_alpha`, 1 = fully level; yaw/roll retained exactly)
+    and restores the composition by cropping an fx/fy-preserved
+    enlarged canvas (see plan_shift_lens): the stage-two graph
+    renders the canvas, then a per-frame crop@view sendcmd (same
+    absolute-command doctrine as the v360 commands) positions the
+    output window. The outcome is recorded on
+    render.shift_lens_record. Serving tracks are centre-only (no
+    subject bounding box), so no feet guard can apply in serving:
+    the shift is capped at the output frame dimension per component
+    (alpha reduced there) and bottom foreground content can still
+    leave the frame -- the documented limitation the cert carries.
 
     Returns the ffmpeg argument list, so a caller can inspect or re-run the
     exact command.  With dry_run set nothing is executed.
@@ -570,6 +838,52 @@ def render(
     render.stitch_record = stitch_record
     render.horizon_record = horizon_record
 
+    # Shift-lens (subject-track serving): transform the path at the
+    # stage-two site -- after the horizon-lock rewrite above, before
+    # the command file -- so the levelled slots and the canvas-fov
+    # carry are what the graph emits. Degrade-safe like the lock:
+    # any failure leaves `path` untouched and the record says why.
+    shift_record = {"applied": False, "reason": "not requested"}
+    eff_width, eff_height = width, height
+    eff_v_fov = first.fov * height / width
+    crop_origins = None
+    if shift_lens:
+        try:
+            plan = plan_shift_lens(
+                path, size, alpha=shift_lens_alpha,
+                coverage=shift_lens_coverage)
+            path = plan.points
+            first = path[0]
+            eff_width, eff_height = plan.canvas_size
+            eff_v_fov = plan.canvas_v_fov
+            crop_origins = plan.crop_origins
+            # alpha range over covered points only: out-of-coverage
+            # points carry alpha 0 by construction and would drag
+            # alpha_min to 0 regardless of any cap inside coverage.
+            _cov = shift_lens_coverage
+            _covered = [a for a, p_ in zip(plan.alphas, plan.points)
+                        if _cov is None or _cov[0] <= p_.t <= _cov[1]]
+            shift_record = {
+                "applied": True,
+                "canvas": [plan.canvas_size[0], plan.canvas_size[1]],
+                "alpha_requested": float(shift_lens_alpha),
+                "alpha_min": (round(min(_covered), 4)
+                              if _covered else None),
+                "alpha_max": (round(max(_covered), 4)
+                              if _covered else None),
+                "max_shift_px": [round(v, 1) for v in plan.max_shift_px],
+                "coverage": (list(shift_lens_coverage)
+                             if shift_lens_coverage is not None else None),
+                "feet_guard": ("centre-only track (no bbox): "
+                               "canvas cap only -- bottom foreground "
+                               "content can leave the frame"),
+            }
+        except Exception as exc:
+            shift_record = {
+                "applied": False,
+                "reason": f"shift-lens plan failed: {exc}"}
+    render.shift_lens_record = shift_record
+
     commands = build_command_file(path, fps=source_fps(str(source)))
     handle = tempfile.NamedTemporaryFile(
         "w", suffix=".cmd", delete=False, encoding="utf-8"
@@ -577,6 +891,16 @@ def render(
     with handle:
         handle.write(commands)
     command_file = Path(handle.name)
+
+    crop_command_file = None
+    if crop_origins is not None:
+        crop_handle = tempfile.NamedTemporaryFile(
+            "w", suffix=".cmd", delete=False, encoding="utf-8"
+        )
+        with crop_handle:
+            crop_handle.write(build_crop_command_file(
+                crop_origins, fps=source_fps(str(source))))
+        crop_command_file = Path(crop_handle.name)
 
     # sendcmd feeds the filter downstream of it, so it must precede v360.
     #
@@ -602,11 +926,11 @@ def render(
     reproject = (
         f"sendcmd=f='{command_file}',"
         f"v360@view=input={proj}:output=flat:id_fov={fov}"
-        f":h_fov={first.fov}:v_fov={first.fov * height / width}"
+        f":h_fov={first.fov}:v_fov={eff_v_fov}"
         # Static options are validated like commands: v360 refuses angles
         # beyond +-180 outright, so the seam-crossing first point is
         # wrapped here exactly as the command file wraps it.
-        f":w={width}:h={height}"
+        f":w={eff_width}:h={eff_height}"
         f":yaw={wrap_deg(first.yaw)}:pitch={wrap_deg(first.pitch)}:roll={wrap_deg(first.roll)}"
         # reset_rot=1 is REQUIRED here, not cosmetic. v360's process_command()
         # zeroes yaw, pitch and roll on EVERY sendcmd command unless reset_rot is
@@ -616,6 +940,19 @@ def render(
         # the default, a multi-angle path drifts with its own history.
         f":reset_rot=1:interp=lanczos"
     )
+
+    # Shift-lens crop stage: a second sendcmd (same absolute-command
+    # doctrine) drives crop@view's per-frame origin on the enlarged
+    # canvas; the static origin is the first knot's, exactly as the
+    # static v360 options above take the first point. Clamped into
+    # the canvas so whole-pixel rounding can never push the window
+    # outside it.
+    if crop_origins is not None:
+        _sx = min(max(round(crop_origins[0][1]), 0), eff_width - width)
+        _sy = min(max(round(crop_origins[0][2]), 0), eff_height - height)
+        reproject += (
+            f",sendcmd=f='{crop_command_file}',"
+            f"crop@view={width}:{height}:{_sx}:{_sy}")
 
     # No sphere-rotation pass: the folded view yaw above already points the
     # framing at the direction of travel, and pitch works at yaw +-180 (71.3
@@ -736,12 +1073,16 @@ def render(
 
     if dry_run:
         command_file.unlink(missing_ok=True)
+        if crop_command_file is not None:
+            crop_command_file.unlink(missing_ok=True)
         return args
 
     try:
         subprocess.run(args, check=True)
     finally:
         command_file.unlink(missing_ok=True)
+        if crop_command_file is not None:
+            crop_command_file.unlink(missing_ok=True)
     return args
 
 

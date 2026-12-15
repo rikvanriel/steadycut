@@ -486,7 +486,10 @@ def render_path(spec: ClipSpec, points, dst: str | Path,
                 preset: str = "ultrafast",
                 horizon_lock: bool = False,
                 horizon_pred_up=None,
-                horizon_coverage=None) -> Path:
+                horizon_coverage=None,
+                shift_lens: bool = False,
+                shift_lens_coverage=None,
+                shift_lens_alpha: float = 1.0) -> Path:
     """Render a clip along a correction path.
 
     `horizon_lock` forwards to render()'s pixel corrective layer;
@@ -495,6 +498,11 @@ def render_path(spec: ClipSpec, points, dst: str | Path,
     POV/base-path renders through here are bit-identical. The lock
     acts only inside `horizon_coverage` (absolute-aim interval on
     the points clock); no coverage means the lock stays off.
+
+    `shift_lens` likewise forwards to render()'s level-axis + crop
+    transform; it stays off unless the caller is serving a subject
+    track (CLI gate, env STEADYCUT_NO_SHIFT_LENS as opt-out), and
+    acts only inside `shift_lens_coverage`.
     """
     from steadycut.render.reframe import render as _render
     _render(spec.source, dst, points, start=spec.start,
@@ -502,7 +510,10 @@ def render_path(spec: ClipSpec, points, dst: str | Path,
             geometry=spec.profile.lens if spec.profile is not None else None,
             stitch=spec.stitch, horizon_lock=horizon_lock,
             horizon_pred_up=horizon_pred_up,
-            horizon_coverage=horizon_coverage)
+            horizon_coverage=horizon_coverage,
+            shift_lens=shift_lens,
+            shift_lens_coverage=shift_lens_coverage,
+            shift_lens_alpha=shift_lens_alpha)
     return Path(dst)
 
 
