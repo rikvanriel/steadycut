@@ -312,27 +312,49 @@ def build_command_file(path: list[ControlPoint], per_frame: bool = True,
 # frame thirds in a pitched render; the crop shift restores the
 # subject's row so the composition does not change with it.
 #
-# The slot transform retains Euler yaw and roll EXACTLY and blends
-# only pitch: pitch_new = (1 - alpha_eff) * pitch. Retaining the
-# Euler roll is the measured invariance (a pitch-only change
-# at retained yaw/roll moved the horizon tilt by <=0.03 deg at the
-# anchor slots); re-solving roll to retain some other vector rotates
-# the whole frame on banked slots and is not done here.
+# The slot transform rotates the banked camera basis about the
+# camera-RIGHT axis (the new camera's x axis) by alpha_eff times
+# the angle that brings the forward axis to horizontal (Euler
+# pitch' = 0, right vector unchanged). That angle is
+# atan(-sin(pitch) / (cos(roll)*cos(pitch))) in slot terms: the
+# forward axis's sphere elevation is sin(pitch) regardless of
+# roll, but the up axis's sphere-elevation component is
+# cos(roll)*cos(pitch), so rotating about camera-right to zero
+# the forward elevation takes this angle, not -pitch (the two
+# coincide only at zero roll). The levelling equation has two
+# solutions modulo 180 deg; atan gives the short-way representative
+# in (-90, 90], which keeps the original axis in front of the new
+# camera (c_z = cos(theta) > 0), whereas the long-way atan2
+# representative exceeds 90 deg when cos(roll) < 0 and swings the
+# forward axis through the nadir to the opposite horizontal
+# direction. A rotation about camera-right
+# leaves every vector's camera-x component unchanged, so a
+# gravity-levelled banked slot (gravity x-component 0 in camera
+# coords) stays gravity-levelled at ANY roll: the gravity horizon
+# keeps its banked tilt. Retaining Euler yaw/roll and zeroing
+# only pitch does not: at large roll it rotates the gravity
+# horizon by tens of degrees (measured ~19 deg mean at large
+# pitch+roll slots) while leaving the sphere-equator chord it was
+# pinned against unchanged. The new Euler yaw'/roll' are solved
+# from the rotated basis (shift_lens_slot); yaw' generally
+# differs from banked yaw.
 #
 # The crop origin per point is where the ORIGINAL axis lands in the
 # new camera, computed exactly from the slot composition
 # (view_matrix, the measured v360 Rz Rx Ry(-yaw)): with the original
 # axis direction f and the new slot matrix M_new, f's new-camera
 # coordinates are c = M_new @ f, and its canvas pixel is
-# (Wc/2 + fx*c_x/c_z, Hc/2 - fy*c_y/c_z). At zero roll this reduces
-# to the closed form y0 = (Hc-H)/2 - fy*tan(alpha*pitch) (and
-# x0 = (Wc-W)/2); at nonzero roll both components are needed, which
-# is why the crop drives x as well as y. The canvas preserves fx AND
-# fy of the output (canvas fovs derived from the same focals), sized
-# from the largest per-point shift so the crop window never leaves
-# it; a shift whose component would exceed the output frame
-# dimension is capped by reducing that point's alpha (a partial
-# pitch+shift mix) -- see plan_shift_lens.
+# (Wc/2 + fx*c_x/c_z, Hc/2 - fy*c_y/c_z). For a right-axis rotation
+# c = (0, -sin(theta), cos(theta)) with theta the applied rotation
+# angle, so dx is identically 0 at every roll (no roll coupling
+# into the crop x) and dy = fy*tan(theta), reducing to the closed
+# form y0 = (Hc-H)/2 - fy*tan(alpha*pitch) at zero roll. The
+# canvas preserves fx AND fy of the output (canvas fovs derived
+# from the same focals), sized from the largest per-point shift so
+# the crop window never leaves it; a shift whose component would
+# exceed the output frame dimension is capped by reducing that
+# point's alpha (a partial rotation angle + partial shift, the
+# same scaling) -- see plan_shift_lens.
 
 def _focal_px(fov_deg, width, height):
     """(fx, fy) in pixels for a v360 flat of `fov_deg` horizontal fov.
@@ -347,28 +369,105 @@ def _focal_px(fov_deg, width, height):
     return fx, fy
 
 
-def shift_lens_offsets(point, size, alpha_eff):
-    """Canvas pixel offset of `point`'s axis under a levelled slot.
+def _level_angle_deg(point):
+    """Rotation about camera-right (deg) levelling `point`'s forward axis.
 
-    Returns (dx, dy): the original axis direction, projected in the
-    new camera at pitch (1-alpha_eff)*pitch with yaw/roll retained,
-    relative to the canvas centre in pixels (dy positive down). Zero
-    at alpha_eff=0 by construction.
+    In slot terms atan(-sin(pitch) / (cos(roll) * cos(pitch))): the
+    forward row of view_matrix is (cos(pitch)*sin(yaw),
+    sin(pitch), cos(pitch)*cos(yaw)) and the up row's middle
+    component is cos(roll)*cos(pitch), so Rx(theta) applied in
+    camera coords zeroes the new forward row's middle component
+    (Euler pitch' = 0) exactly at this theta. Equals -pitch at
+    zero roll; at large roll it is larger in magnitude (the up
+    axis is already rotated away from sphere-up by the roll).
+    The equation's two solutions differ by 180 deg; atan returns
+    the short-way representative in (-90, 90], so the original
+    axis stays in front of the new camera (c_z = cos(theta) > 0)
+    even when cos(roll) < 0, where the long-way atan2 representative
+    would exceed 90 deg and swing the forward axis through the
+    nadir to the opposite horizontal direction (c_z < 0). Either
+    representative zeroes pitch' and preserves every vector's
+    camera-x component (gravity included), since both are rotations
+    about camera-right.
     """
-    from steadycut.framing.subject_coords import (
-        view_matrix, yaw_pitch_to_dir)
+    p = math.radians(float(point.pitch))
+    r = math.radians(float(point.roll))
+    denom = math.cos(r) * math.cos(p)
+    if denom == 0.0:
+        return math.copysign(90.0, -math.sin(p)) if math.sin(p) else 0.0
+    return math.degrees(math.atan(-math.sin(p) / denom))
+
+
+def _shift_lens_matrix(point, alpha_eff):
+    """Banked view matrix rotated about camera-right by alpha*angle.
+
+    Rx(alpha * _level_angle_deg(point)) @ view_matrix(point): a
+    camera-coords x-rotation, so the right row is unchanged and
+    every vector's camera-x component (gravity included) is
+    preserved exactly. At alpha_eff=1 the result's Euler pitch
+    is 0 (forward brought to horizontal).
+    """
+    from steadycut.framing.subject_coords import view_matrix
+    th = math.radians(float(alpha_eff) * _level_angle_deg(point))
+    c, s = math.cos(th), math.sin(th)
+    rx = np.array([[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]])
+    return rx @ view_matrix(point.yaw, point.pitch, point.roll)
+
+
+def shift_lens_slot(point, alpha_eff):
+    """(yaw, pitch, roll) of `point` rotated about camera-right.
+
+    The v360 Euler triple of _shift_lens_matrix(point, alpha_eff),
+    solved from that matrix (pitch' from the forward row, yaw'
+    from its azimuth, roll' from the residual Rz). At
+    alpha_eff=0 the banked triple is returned unchanged (exact
+    objects' values, no extraction round-trip); at alpha_eff=1
+    pitch' is 0 and yaw'/roll' generally differ from banked.
+    Reconstruction is pinned in test_shift_lens over a triple
+    grid (view_matrix of the result equals the rotated matrix).
+    """
+    if not alpha_eff:
+        return float(point.yaw), float(point.pitch), float(point.roll)
+    from steadycut.framing.subject_coords import view_matrix
+    m = _shift_lens_matrix(point, alpha_eff)
+    pitch = math.degrees(math.asin(float(np.clip(m[2, 1], -1.0, 1.0))))
+    yaw = math.degrees(math.atan2(float(m[2, 0]), float(m[2, 2])))
+    # Residual Rz(roll') = M' @ (Rx(pitch') Ry(-yaw'))^T, with
+    # view_matrix(yaw', pitch', 0) == Rx(pitch') Ry(-yaw').
+    rz = m @ view_matrix(yaw, pitch, 0.0).T
+    roll = math.degrees(math.atan2(float(rz[1, 0]), float(rz[0, 0])))
+    return wrap_deg(yaw), pitch, wrap_deg(roll)
+
+
+def shift_lens_offsets(point, size, alpha_eff):
+    """Canvas pixel offset of `point`'s axis under the levelled slot.
+
+    Returns (dx, dy): the original axis direction, projected in
+    the new camera (basis rotated about camera-right by
+    alpha_eff * the levelling angle), relative to the canvas
+    centre in pixels (dy positive down). dx is identically 0
+    (right-axis rotation: c = (0, -sin(theta), cos(theta))) and
+    dy = fy*tan(theta). Zero at alpha_eff=0 by construction.
+    """
+    from steadycut.framing.subject_coords import yaw_pitch_to_dir
     width, height = size
     fx, fy = _focal_px(point.fov, width, height)
     f = yaw_pitch_to_dir(point.yaw, point.pitch)
-    c = view_matrix(point.yaw, (1.0 - alpha_eff) * point.pitch,
-                    point.roll) @ f
+    c = _shift_lens_matrix(point, alpha_eff) @ f
     if c[2] <= 1e-9:
         # Original axis at/behind the new camera plane (only when
-        # |alpha*pitch| >= 90 deg): no finite crop can centre it, so
-        # report unbounded shifts and let the cap reduce alpha.
+        # the applied rotation reaches 90 deg): no finite crop can
+        # centre it, so report unbounded shifts and let the cap
+        # reduce alpha.
         return (math.inf * (1 if c[0] >= 0 else -1),
                 math.inf * (1 if c[1] <= 0 else -1))
-    return fx * float(c[0]) / float(c[2]), -fy * float(c[1]) / float(c[2])
+    dx = fx * float(c[0]) / float(c[2])
+    # The rotation about camera-right makes dx identically 0; the
+    # matrix path leaves ~1e-15 px of dust, snapped so the canvas
+    # is not widened by a rounding artefact.
+    if abs(dx) < 1e-9:
+        dx = 0.0
+    return dx, -fy * float(c[1]) / float(c[2])
 
 
 def shift_lens_feet_alpha(pitch_deg, feet_elev_deg, fov_deg, width,
@@ -415,10 +514,13 @@ def shift_lens_feet_alpha(pitch_deg, feet_elev_deg, fov_deg, width,
 def _capped_alpha(point, size, alpha_req):
     """Largest alpha <= alpha_req with |dx| <= W and |dy| <= H.
 
-    Shift magnitude is monotonic in alpha (verified on a yaw/pitch/
-    roll grid over the serving range), so bisection on the two
-    component caps finds the boundary. alpha=0 always satisfies the
-    caps (offsets are zero there).
+    dy = fy*tan(alpha * levelling angle) is monotonic in alpha
+    for the short-way levelling angle (|theta| <= 90 deg, so
+    alpha*theta stays within (-90, 90] for alpha in [0, 1] and
+    reaches the unbounded-offsets point only at the 90 deg
+    endpoint), so bisection on the two component caps finds the
+    boundary. alpha=0 always satisfies the caps (offsets are
+    zero there).
     """
     width, height = size
 
@@ -461,11 +563,14 @@ def plan_shift_lens(path, size, alpha=1.0, coverage=None,
     """Per-point shift-lens transform of `path` at output `size`.
 
     Inside `coverage` (a (t0, t1) pair on the points clock; None =
-    every point) each slot pitch is blended toward 0 by `alpha`
-    (1 = fully level axis), reduced per point by the feet guard
-    (when `feet_elevations`, a parallel sequence of feet-ray
-    elevations in degrees or None per point, is given) and by the
-    shift cap. Euler yaw/roll are retained exactly. Outside
+    every point) each slot's basis is rotated about camera-right
+    by `alpha` times its levelling angle (1 = forward brought to
+    horizontal, Euler pitch' = 0; see shift_lens_slot), reduced
+    per point by the feet guard (when `feet_elevations`, a parallel
+    sequence of feet-ray elevations in degrees or None per point,
+    is given) and by the shift cap. The camera-right vector is
+    retained exactly, so gravity levelling is preserved at any
+    roll; Euler yaw'/roll' are re-solved, not retained. Outside
     coverage alpha is 0: the slot is unchanged but still rides the
     enlarged canvas at the preserved focals, cropped at the canvas
     centre, so the delivered framing matches the unshifted one.
@@ -513,8 +618,9 @@ def plan_shift_lens(path, size, alpha=1.0, coverage=None,
         fx, _fy = _focal_px(p.fov, width, height)
         canvas_h_fov = math.degrees(
             2.0 * math.atan2(canvas_w, 2.0 * fx))
+        yaw2, pitch2, roll2 = shift_lens_slot(p, a)
         new_points.append(replace(
-            p, pitch=(1.0 - a) * p.pitch, fov=canvas_h_fov))
+            p, yaw=yaw2, pitch=pitch2, roll=roll2, fov=canvas_h_fov))
         origins.append((p.t, (canvas_w - width) / 2.0 + dx,
                         (canvas_h - height) / 2.0 + dy))
     return ShiftLensPlan(
@@ -623,11 +729,14 @@ def render(
     render.horizon_record next to stitch_record.
 
     `shift_lens` (subject-track serving only; default off so every
-    other caller renders bit-identical) level-axes the slot pitch
-    inside `shift_lens_coverage` (alpha-blended by
-    `shift_lens_alpha`, 1 = fully level; yaw/roll retained exactly)
-    and restores the composition by cropping an fx/fy-preserved
-    enlarged canvas (see plan_shift_lens): the stage-two graph
+    other caller renders bit-identical) level-axes the slot inside
+    `shift_lens_coverage` (alpha-blended by `shift_lens_alpha`,
+    1 = forward brought to horizontal by a rotation about
+    camera-right; the right vector is retained exactly, so
+    gravity levelling is preserved at any roll, and Euler
+    yaw'/roll' are re-solved) and restores the composition by
+    cropping an fx/fy-preserved enlarged canvas (see
+    plan_shift_lens): the stage-two graph
     renders the canvas, then a per-frame crop@view sendcmd (same
     absolute-command doctrine as the v360 commands) positions the
     output window. The outcome is recorded on
