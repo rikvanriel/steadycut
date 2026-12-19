@@ -344,7 +344,7 @@ def _median_filter_reflect(x, k):
 
 def correction_world_axes(t, gyro, accel, axis_map, psi_tau_s, pitch_tau_s,
                           roll_tau_s, holder=(35.0, 10.0, 30.0),
-                          gate_deg=8.0):
+                          gate_deg=8.0, sel=None):
     """(yaw, pitch, roll) correction from the VQF world frame + holder info.
 
     The attitude comes from VQF quat6D (world +Z up), never from
@@ -354,18 +354,36 @@ def correction_world_axes(t, gyro, accel, axis_map, psi_tau_s, pitch_tau_s,
     tuple shape and sign convention as correction_axes; info carries the
     holder mask/runs, the accel-agreement gate value, and the taus.
 
+    sel: optional boolean mask over the input samples scoping the gate
+    median to the delivery window inside the run (as level_shifts
+    takes). Pass the padded context the attitude needs to settle and
+    sel on the delivered samples; VQF still runs on every sample
+    handed in. sel=None scopes the gate to every sample handed in,
+    which is the delivery window itself when the input already is
+    delivery-only.
+
     Refuses (WorldPathRefused) when the attitude disagrees with the
-    accelerometer: the MEDIAN over the window of the angle between
-    attitude-up and 5 s accel medians above gate_deg. Median, not p95:
-    the p95 tail is rotation inside the median window (legitimate knock
-    transitions), while a wholesale-diverged VQF moves the median. A
-    refused window falls back to the legacy path, never to a degraded
-    world frame.
+    accelerometer: the MEDIAN over the selected samples of the angle
+    between attitude-up and 5 s accel medians above gate_deg. Median,
+    not p95: the p95 tail is rotation inside the median window
+    (legitimate abrupt-motion transitions), while a wholesale-diverged VQF
+    moves the median. A refused window falls back to the legacy path,
+    never to a degraded world frame.
     """
     import vqf
     from steadycut.stabilization import orientation as O
     from steadycut.stabilization.vqf_level import _handed_signs, quat_to_mat
     t = np.asarray(t, float)
+    if sel is None:
+        sel_mask = None
+    else:
+        sel_mask = np.asarray(sel, bool)
+        if sel_mask.shape != t.shape:
+            raise ValueError(
+                f"sel mask shape {sel_mask.shape} does not match "
+                f"{t.shape} samples")
+        if not sel_mask.any():
+            raise ValueError("sel mask selects no delivery samples")
     (pc, ps), (rc, rs), (gc, gs) = _handed_signs(axis_map)
     gyr = np.radians(np.column_stack([ps * gyro[:, pc], rs * gyro[:, rc],
                                       gs * gyro[:, gc]]))
@@ -386,7 +404,10 @@ def correction_world_axes(t, gyro, accel, axis_map, psi_tau_s, pitch_tau_s,
     med = med / (np.linalg.norm(med, axis=1, keepdims=True) + 1e-12)
     gate = np.degrees(np.arccos(np.clip(
         np.einsum("ij,ij->i", up_att, med), -1.0, 1.0)))
-    info = {"gate_med_deg": float(np.median(gate)),
+    # The gate median scopes to the delivery samples sel selects; the
+    # padded samples still fed the VQF/accel-median context above.
+    gate_values = gate if sel_mask is None else gate[sel_mask]
+    info = {"gate_med_deg": float(np.median(gate_values)),
             "gate_deg": gate_deg, "holder": tuple(holder),
             "psi_tau_s": psi_tau_s, "pitch_tau_s": pitch_tau_s,
             "roll_tau_s": roll_tau_s}
@@ -487,8 +508,12 @@ def build_gyro_path(spec: ClipSpec, stamp_offset_ms: float = 0.0,
         # Travel-holder path: heading rides the production leash, pitch the
         # slow holder leash, roll production. Refusal falls back to legacy.
         try:
+            # The gate median scopes to the delivery samples inside
+            # the +-15 s run; VQF still settles on the padded context.
+            sel = (tw >= 0.0) & (tw < spec.duration)
             (wy, wp, wr), world_info = correction_world_axes(
-                tw, gw, imu.accel[mask], axis_map, tau, pitch_tau_s, tau)
+                tw, gw, imu.accel[mask], axis_map, tau, pitch_tau_s, tau,
+                sel=sel)
             # Same rotvec->v360 decomposition as the legacy path: the
             # world correction is large (tens of degrees under the holder)
             # where rotvec components and Euler angles differ most.

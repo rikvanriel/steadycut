@@ -120,6 +120,102 @@ def test_vqf_recovers_knock_synthetic():
     assert np.median(err) < 5.0, np.median(err)
 
 
+def _gate_stream(kinds, seg_s=20.0):
+    """Three segments (still / sustained pitch oscillation) + sel.
+
+    The oscillation (45 deg at 0.5 Hz) moves the accel direction
+    inside the gate's 5 s median window, so the gate array sits at
+    ~24 deg there; a still segment reads ~0 deg. Gyro is the analytic
+    pitch rate and accel the gravity rotated by the same pitch, so
+    the pair is consistent, and each segment starts at zero pitch so
+    the accel direction is continuous across segment boundaries.
+    The identity axis map puts the pitch channel on VQF x.
+    """
+    from steadycut.ingest.cameras.profiles import AxisMap
+    axis_map = AxisMap(yaw=(2, 1), pitch=(0, 1), roll=(1, 1))
+    ts, gyros, accels = [], [], []
+    for i, kind in enumerate(kinds):
+        n = int(round(seg_s * HZ))
+        lt = np.arange(n) / HZ
+        if kind == "still":
+            pitch = np.zeros(n)
+            rate = np.zeros(n)
+        else:
+            pitch = 45.0 * np.sin(2 * np.pi * 0.5 * lt)
+            rate = 45.0 * 2 * np.pi * 0.5 * np.cos(2 * np.pi * 0.5 * lt)
+        gyro = np.zeros((n, 3))
+        gyro[:, 0] = rate
+        accel = np.column_stack([np.zeros(n),
+                                 mot.G * np.sin(np.radians(pitch)),
+                                 mot.G * np.cos(np.radians(pitch))])
+        ts.append(i * seg_s + lt)
+        gyros.append(gyro)
+        accels.append(accel)
+    t = np.concatenate(ts)
+    sel = (t >= seg_s) & (t < 2 * seg_s)
+    return t, np.vstack(gyros), np.vstack(accels), axis_map, sel
+
+
+def _world_args(t, gyro, accel, axis_map):
+    return (t, gyro, accel, axis_map, 1.0 / (2 * np.pi * 0.15),
+            1.0 / (2 * np.pi * 0.02), 1.0 / (2 * np.pi * 0.15))
+
+
+def test_world_gate_ignores_padding_disagreement():
+    """Padding above the gate line must not refuse a clean delivery.
+
+    Fail-old pin: the unscoped median over all samples is 13.6 deg
+    (padding majority disagrees), so the pre-sel gate refused this
+    stream. Scoped to the still delivery segment the median is
+    ~0.03 deg and the window passes.
+    """
+    pytest.importorskip("vqf")
+    from steadycut.core.pipeline import WorldPathRefused, \
+        correction_world_axes
+    t, gyro, accel, axis_map, sel = _gate_stream(["osc", "still", "osc"])
+    with pytest.raises(WorldPathRefused):
+        correction_world_axes(*_world_args(t, gyro, accel, axis_map))
+    _, info = correction_world_axes(
+        *_world_args(t, gyro, accel, axis_map), sel=sel)
+    assert info["gate_med_deg"] < 2.0, info["gate_med_deg"]
+
+
+def test_world_gate_refuses_delivery_disagreement():
+    """A diverged delivery segment refuses even when padding is clean.
+
+    Fail-old pin in the other direction: the unscoped median is
+    0.02 deg (clean padding dilutes the delivery segment), so the
+    pre-sel gate passed this stream. Scoped to delivery the median
+    is ~24.5 deg and the window refuses.
+    """
+    pytest.importorskip("vqf")
+    from steadycut.core.pipeline import WorldPathRefused, \
+        correction_world_axes
+    t, gyro, accel, axis_map, sel = _gate_stream(["still", "osc", "still"])
+    _, info = correction_world_axes(
+        *_world_args(t, gyro, accel, axis_map))
+    assert info["gate_med_deg"] < 2.0, info["gate_med_deg"]
+    with pytest.raises(WorldPathRefused) as excinfo:
+        correction_world_axes(
+            *_world_args(t, gyro, accel, axis_map), sel=sel)
+    assert excinfo.value.info["gate_med_deg"] == \
+        pytest.approx(24.5, abs=2.0), excinfo.value.info["gate_med_deg"]
+
+
+def test_world_gate_sel_validation():
+    """A sel mask that cannot scope the median is a caller error."""
+    pytest.importorskip("vqf")
+    from steadycut.core.pipeline import correction_world_axes
+    t, gyro, accel, axis_map, sel = _gate_stream(["still"] * 3)
+    with pytest.raises(ValueError, match="selects no delivery samples"):
+        correction_world_axes(
+            *_world_args(t, gyro, accel, axis_map),
+            sel=np.zeros(len(t), bool))
+    with pytest.raises(ValueError, match="does not match"):
+        correction_world_axes(
+            *_world_args(t, gyro, accel, axis_map), sel=sel[:-1])
+
+
 KNOCK_INSV = os.environ.get(
     "STEADYCUT_TEST_INSV",
     "/backup/insta360/VID_20260519_074911_00_010_011-Original/"
@@ -127,30 +223,45 @@ KNOCK_INSV = os.environ.get(
 
 
 def _window(t0, dur):
+    """Padded +-15 s production shape plus the delivery sel mask."""
     from steadycut.ingest.telemetry import read_telemetry
     from steadycut.ingest.cameras.registry import identify
     ident = identify(KNOCK_INSV)
     imu = read_telemetry(KNOCK_INSV, profile=ident["profile"])
-    m = (imu.time_s >= t0) & (imu.time_s < t0 + dur)
-    return (imu.time_s[m], imu.gyro[m], imu.accel[m],
-            ident["profile"].axis_map)
+    m = (imu.time_s >= t0 - 15.0) & (imu.time_s <= t0 + dur + 15.0)
+    t = imu.time_s[m]
+    sel = (t >= t0) & (t < t0 + dur)
+    return (t, imu.gyro[m], imu.accel[m],
+            ident["profile"].axis_map, sel)
 
 
-@pytest.mark.parametrize("t0, expect_hold", [(365.0, True), (100.0, False)])
-def test_holder_on_real_knock_window(t0, expect_hold):
-    """Fail-old pin: the May19 knock engages the holder, calm riding not."""
+@pytest.mark.parametrize(
+    "t0, expect_hold, gate_deg", [(365.0, True, 3.73), (100.0, False, 3.05)])
+def test_holder_on_real_bump_window(t0, expect_hold, gate_deg):
+    """Pin: the bump window (VID_20260519_074911_00_010.insv, t=365,
+    150 s) engages the holder, the calm window (t=100) does not.
+
+    The call uses the production +-15 s padded shape with sel scoping
+    the gate median to the delivery samples. Justification for the
+    pinned values: on these windows the unscoped padded medians are
+    3.88 deg (bump window) and 3.09 deg (calm window); scoped to
+    delivery samples they are 3.73 and 3.05 deg. The 0.05 deg
+    tolerance keeps the bump window's scoped value distinct from
+    its padded median.
+    """
     if not os.path.exists(KNOCK_INSV):
         pytest.skip(f"needs Insta360 fixture file (set STEADYCUT_TEST_INSV)")
     from steadycut.core.pipeline import correction_world_axes
-    t, gyro, accel, am = _window(t0, 150.0)
+    t, gyro, accel, am, sel = _window(t0, 150.0)
     (_, _, _), info = correction_world_axes(
         t, gyro, accel, am, 1.0 / (2 * np.pi * 0.15),
-        1.0 / (2 * np.pi * 0.02), 1.0 / (2 * np.pi * 0.15))
+        1.0 / (2 * np.pi * 0.02), 1.0 / (2 * np.pi * 0.15), sel=sel)
     if expect_hold:
         assert info["holder_seconds"] > 60.0, info["holder_seconds"]
     else:
         assert info["holder_seconds"] == 0.0, info["holder_runs"]
-    assert info["gate_med_deg"] < 8.0, info["gate_med_deg"]
+    assert info["gate_med_deg"] == pytest.approx(gate_deg, abs=0.05), \
+        info["gate_med_deg"]
 
 
 def test_gaze_policies_keep_legacy_path():

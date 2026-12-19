@@ -130,6 +130,43 @@ def test_stab_path_carries_the_correction_without_the_framing_pitch(
         assert s.pitch == q.pitch + spec.framing_pitch
 
 
+def test_world_gate_sel_scopes_to_delivery_in_builder(monkeypatch) -> None:
+    """The builder scopes the world gate to the delivery samples.
+
+    The +-15 s run reaches 1 s before and 7 s after the 2 s clip in
+    the stub telemetry (clip at 1..3 s of a 10 s, 1000 Hz stream);
+    the captured sel must select exactly relative times [0, 2):
+    sample 1000 (t_rel 0) in, 3000 (t_rel 2) out, so padding votes
+    neither way on the gate median. Fails on a builder that drops
+    the sel argument (the gate then medians over every sample).
+    """
+    _patch_telemetry(monkeypatch)
+    seen = {}
+
+    def fake(t, gyro, accel, axis_map, psi_tau_s, pitch_tau_s,
+             roll_tau_s, holder=(35.0, 10.0, 30.0), gate_deg=8.0,
+             sel=None):
+        tt = np.asarray(t, float)
+        seen["t"] = tt
+        seen["sel"] = None if sel is None else np.asarray(sel, bool)
+        zeros = np.zeros(len(tt))
+        return (zeros, zeros.copy(), zeros.copy()), {"gate_med_deg": 0.0}
+
+    monkeypatch.setattr(
+        "steadycut.core.pipeline.correction_world_axes", fake)
+    spec = ClipSpec(source="fake.insv", start=1.0, duration=2.0,
+                    framing_pitch=-12.0, profile=X4M)
+    info = {}
+    build_gyro_path(spec, pitch_tau_s=1.0 / (2 * np.pi * 0.02),
+                    out_info=info)
+    sel = seen["sel"]
+    assert sel is not None
+    assert len(sel) == len(seen["t"]) == 10000
+    assert sel.sum() == 2000
+    assert not sel[999] and sel[1000] and sel[2999] and not sel[3000]
+    assert "refused" not in info["world_path"]
+
+
 def test_level_vqf_applies_inside_the_builder(monkeypatch) -> None:
     """The builder levels the thinned path itself (backend flag).
 
