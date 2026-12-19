@@ -242,6 +242,7 @@ def test_pitch_depression_round_trips_through_the_job_envelope(
 
 def _run_main_with_builder_levelling(monkeypatch, tmp_path: Path, *,
                                      applied: bool,
+                                     degraded: bool = False,
                                      pitch_aim: bool = False):
     """Run main() to the render call with the builder stubbed.
 
@@ -291,9 +292,14 @@ def _run_main_with_builder_levelling(monkeypatch, tmp_path: Path, *,
         captured["build_kwargs"] = kwargs
         if out_info is not None:
             if applied:
+                lv_info = {"shift_p95": 2.5, "turn_frac": 0.25}
+                if degraded:
+                    # Turn-majority constant hold, shipped applied.
+                    lv_info = {"shift_p95": 2.5, "turn_frac": 0.85,
+                               "degraded": True}
                 out_info["level_vqf"] = {
                     "applied": True,
-                    "info": {"shift_p95": 2.5, "turn_frac": 0.25},
+                    "info": lv_info,
                     "roll_mode": "add"}
             else:
                 out_info["level_vqf"] = {
@@ -386,6 +392,7 @@ def test_main_records_the_builder_level_vqf_certificate(
     assert [p.pitch for p in pts] == pytest.approx(expected)
     assert [p.roll for p in pts] == [1.0, 2.0, 3.0, 4.0]
     assert cert["level_vqf"]["applied"] is True
+    assert "degraded" not in cert["level_vqf"]  # present only when true
     assert cert["level_vqf"]["roll_mode"] == "add"
     assert cert["level_vqf"]["static_skipped"] is True
     assert cert["level_vqf"]["shift_p95"] == 2.5
@@ -421,6 +428,28 @@ def test_main_pitch_aim_line_states_trend_relative_semantics(
     assert "stabilised trend" in helps["--pitch-aim"]
 
 
+def test_main_records_a_degraded_level_vqf_certificate(
+        monkeypatch, tmp_path: Path, capsys) -> None:
+    """Degraded levelling ships applied with cert degraded=true.
+
+    The stub stands for a turn-majority window whose unbridged
+    spans ship on the constant hold: main records applied plus
+    degraded (a JSON true, not a rounded number), keeps the
+    depression, and prints the degraded line. Slots are the
+    applied ones, untouched by main.
+    """
+    rc, _kwargs, pts, cert, expected = _run_main_with_builder_levelling(
+        monkeypatch, tmp_path, applied=True, degraded=True)
+    assert rc == 0
+    assert cert["level_vqf"]["applied"] is True
+    assert cert["level_vqf"]["degraded"] is True
+    assert cert["level_vqf"]["static_skipped"] is True
+    assert cert["pitch_depression_deg"] == -5.0
+    assert "pitch_depression_dropped" not in cert
+    assert [p.pitch for p in pts] == pytest.approx(expected)
+    assert "vqf level degraded" in capsys.readouterr().out
+
+
 def test_main_reports_a_dropped_depression_when_the_builder_refuses(
         monkeypatch, tmp_path: Path, capsys) -> None:
     """Refused levelling: cert and line say the depression was dropped.
@@ -430,6 +459,11 @@ def test_main_reports_a_dropped_depression_when_the_builder_refuses(
     key beside them. The rendered pitch is the bare correction plus
     the composed framing pitch (99 + -10) and the rolls are the
     builder's static-fallback rolls, neither edited by main.
+
+    The stubbed refusal stands for a hard refusal (inverted, no
+    anchor, or a VQF failure): a turn-majority window with
+    unbridged spans do not refuse; the window ships degraded -- pinned
+    by the degraded certificate test above.
     """
     rc, kwargs, pts, cert, expected = _run_main_with_builder_levelling(
         monkeypatch, tmp_path, applied=False)

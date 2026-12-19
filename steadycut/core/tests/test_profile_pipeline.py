@@ -44,14 +44,21 @@ def _level_spec():
                     framing_pitch=-12.0, profile=X4M)
 
 
-def _patch_level_shifts(monkeypatch, start, *, refused=False, seen=None):
+def _patch_level_shifts(monkeypatch, start, *, refused=False, seen=None,
+                        degraded=False, raises=None):
     """Stub the VQF leveller with shifts linear in media time.
 
     Roll shift = t - start and pitch shift = (t - start) / 2 on the
     wide-context clock the builder passes in, so the resampled value
     at a thinned point is known exactly from the point's own t.
+
+    degraded stubs the shipped constant-hold case (turn-majority
+    with unbridged spans); raises stubs a leveller that fails
+    outright, which the builder must turn into a refusal.
     """
     def fake(t, gyro, accel, axis_map, sel=None):
+        if raises is not None:
+            raise raises
         tt = np.asarray(t, float)
         if seen is not None:
             seen["t"] = tt
@@ -64,6 +71,10 @@ def _patch_level_shifts(monkeypatch, start, *, refused=False, seen=None):
             info = {"shift_p95": 2.5, "turn_frac": 0.25, "n_turns": 0,
                     "n_bridged": 0, "n_unbridged": 0, "pitch_p95": 1.0,
                     "raw_p95": 1.0, "rest_frac": 0.0}
+            if degraded:
+                info["turn_frac"] = 0.85
+                info["n_unbridged"] = 1
+                info["degraded"] = True
         return rel.copy(), 0.5 * rel, info
 
     monkeypatch.setattr("steadycut.stabilization.vqf_level.level_shifts",
@@ -270,6 +281,11 @@ def test_refused_level_vqf_falls_back_to_the_static_shift(
     refuses to carry it on an unleveled path; the caller records
     the drop from the same info); the rolls carry the static
     shift instead of the VQF one.
+
+    The stubbed refusal stands for a hard refusal (inverted, no
+    anchor, or a VQF failure): a turn-majority window with
+    unbridged spans do not refuse; the window ships degraded -- pinned
+    by test_degraded_level_vqf_still_applies_inside_the_builder.
     """
     _patch_telemetry(monkeypatch)
     spec = _level_spec()
@@ -286,6 +302,87 @@ def test_refused_level_vqf_falls_back_to_the_static_shift(
     for p, b in zip(stab, base):
         assert p.roll == pytest.approx(b.roll + shift, abs=1e-12)
         assert p.pitch == b.pitch
+
+
+def test_degraded_level_vqf_still_applies_inside_the_builder(
+        monkeypatch) -> None:
+    """A degraded leveller ships applied; only hard refusals fall back.
+
+    The stub stands for a turn-majority window whose unbridged spans
+    ship on the constant hold. The builder applies the shifts
+    exactly as for a clean leveller (pitch levelled, roll by the
+    corner predicate, static shift skipped) and carries the
+    degraded flag through in its info for the certificate.
+    """
+    _patch_telemetry(monkeypatch)
+    spec = _level_spec()
+    _patch_level_shifts(monkeypatch, spec.start, degraded=True)
+    base = build_gyro_path(spec)
+    info: dict = {}
+    stab = build_gyro_path(spec, corner_hz=0.15, level_vqf=True,
+                           static_level=True, out_info=info)
+    assert stab.pitch_is_levelled
+    assert info["level_vqf"]["applied"] is True
+    assert info["level_vqf"]["info"]["degraded"] is True
+    assert "level" not in info  # static fallback not run: not refused
+    for p, b in zip(stab, base):
+        assert p.roll == pytest.approx(b.roll + p.t, abs=1e-9)
+        assert p.pitch == pytest.approx(0.5 * p.t, abs=1e-9)
+
+
+def test_vqf_failure_inside_the_builder_is_a_refusal(monkeypatch) -> None:
+    """A leveller raising ImportError refuses; no exception escapes.
+
+    The real leveller turns VQF failures into refusals itself; the
+    builder guards its boundary the same way, so a failure after
+    the sync spend falls back to the static shift with the reason
+    recorded instead of aborting the render with a traceback.
+    """
+    _patch_telemetry(monkeypatch)
+    spec = _level_spec()
+    _patch_level_shifts(monkeypatch, spec.start,
+                        raises=ImportError("no vqf module"))
+    base = build_gyro_path(spec)
+    info: dict = {}
+    stab = build_gyro_path(spec, level_vqf=True,
+                           static_level=True, out_info=info)
+    shift = _static_shift_expected(spec)
+    assert not stab.pitch_is_levelled
+    assert info["level_vqf"]["applied"] is False
+    assert "ImportError" in info["level_vqf"]["info"]["refused"]
+    assert info["level"]["shift_deg"] == shift
+    for p, b in zip(stab, base):
+        assert p.roll == pytest.approx(b.roll + shift, abs=1e-12)
+        assert p.pitch == b.pitch
+
+
+def test_world_path_failure_inside_the_builder_falls_back(
+        monkeypatch) -> None:
+    """A world path raising ImportError falls back; nothing escapes.
+
+    The builder guards its world VQF boundary the same way as the
+    levelling one, so a failure there serves the legacy correction
+    with the reason recorded instead of aborting after the sync
+    spend.
+    """
+    _patch_telemetry(monkeypatch)
+
+    def fake(*args, **kwargs):
+        raise ImportError("no vqf module")
+
+    monkeypatch.setattr(
+        "steadycut.core.pipeline.correction_world_axes", fake)
+    spec = ClipSpec(source="fake.insv", start=1.0, duration=2.0,
+                    framing_pitch=-12.0, profile=X4M)
+    base = build_gyro_path(spec)
+    info: dict = {}
+    stab = build_gyro_path(
+        spec, pitch_tau_s=1.0 / (2 * np.pi * 0.02), out_info=info)
+    refused = info["world_path"]["refused"]
+    assert "vqf world path failed: ImportError" in refused
+    for p, b in zip(stab, base):
+        assert (p.t, p.yaw, p.pitch, p.roll) == (
+            b.t, b.yaw, b.pitch, b.roll)
 
 
 def test_permuted_map_moves_the_channels(monkeypatch) -> None:

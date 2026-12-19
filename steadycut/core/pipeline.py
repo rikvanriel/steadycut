@@ -375,6 +375,8 @@ def correction_world_axes(t, gyro, accel, axis_map, psi_tau_s, pitch_tau_s,
     out = vqf.offlineVQF(np.ascontiguousarray(gyr), np.ascontiguousarray(acc),
                          None, dt)
     q_w = np.asarray(out["quat6D"], float)
+    if not np.all(np.isfinite(q_w)):
+        raise ValueError("non-finite VQF attitude")
     R = quat_to_mat(q_w)
     up_att = R[:, 2, :]  # body components of world-up (row 2)
     an = acc / (np.linalg.norm(acc, axis=1, keepdims=True) + 1e-12)
@@ -455,9 +457,12 @@ def build_gyro_path(spec: ClipSpec, stamp_offset_ms: float = 0.0,
     pitch_is_levelled); static_level adds the measured static shift to
     every roll when the VQF backend did not apply. Both record what
     ran in out_info under "level_vqf"/"level" for the caller's
-    certificate. A refused VQF backend leaves the corrections
-    untouched, and a static shift requested alongside still applies
-    as the fallback. A pitch depression is framing, not levelling:
+    certificate. A degraded VQF backend (turn-majority with
+    unbridged spans shipping on their constant hold) still applies
+    and carries its flag in the info; a refused one leaves the
+    corrections untouched, and a static shift requested alongside
+    still applies as the fallback. A pitch depression is framing,
+    not levelling:
     it rides on the Aim pitch in projection (framing.aim), so it is
     not a builder input.
     """
@@ -492,6 +497,14 @@ def build_gyro_path(spec: ClipSpec, stamp_offset_ms: float = 0.0,
             world_info = {"refused": str(e), **e.info}
             qy, qp, qr = correction_euler_axes(tw, gw, tau, axis_map,
                                                yaw_tau_s=yaw_tau)
+        except Exception as exc:
+            # A VQF failure (missing module, non-finite attitude) is a
+            # refusal of this path, not a crash after the sync spend:
+            # record the reason and serve the legacy correction.
+            world_info = {"refused": "vqf world path failed: "
+                        f"{type(exc).__name__}: {exc}"}
+            qy, qp, qr = correction_euler_axes(tw, gw, tau, axis_map,
+                                               yaw_tau_s=yaw_tau)
     else:
         qy, qp, qr = correction_euler_axes(tw, gw, tau, axis_map,
                                            yaw_tau_s=yaw_tau)
@@ -516,8 +529,16 @@ def build_gyro_path(spec: ClipSpec, stamp_offset_ms: float = 0.0,
              & (imu.time_s < spec.start + spec.duration + 60.0))
         w = ((imu.time_s[m] >= spec.start)
              & (imu.time_s[m] < spec.start + spec.duration))
-        sh, psh, li = _vl.level_shifts(imu.time_s[m], imu.gyro[m],
-                                       imu.accel[m], axis_map, sel=w)
+        sh = psh = None
+        try:
+            sh, psh, li = _vl.level_shifts(imu.time_s[m], imu.gyro[m],
+                                           imu.accel[m], axis_map, sel=w)
+        except Exception as exc:
+            # level_shifts already turns VQF failures (missing module,
+            # non-finite samples) into refusals; this guards the
+            # boundary itself so nothing escapes mid-render either.
+            li = {"refused": f"vqf level failed: "
+                  f"{type(exc).__name__}: {exc}"}
         if "refused" in li:
             if out_info is not None:
                 out_info["level_vqf"] = {"applied": False, "info": li}

@@ -263,22 +263,65 @@ def resample_shifts(path_t, imu_t, shifts, start):
                       left=shifts[0], right=shifts[-1])
 
 
+def _level_refusal(t, reason):
+    """Refusal in level_shifts' return shape: zero shifts, refused info."""
+    try:
+        n = len(t)
+    except TypeError:
+        n = 0
+    zeros = np.zeros(n)
+    return zeros, zeros.copy(), {"refused": reason}
+
+
 def level_shifts(t, gyro, accel, axis_map, sel=None):
     """Per-sample roll-slot shifts (deg) from VQF-predicted body gravity.
 
-    Returns (shifts, info); info carries turn_frac/n_turns for the cert
-    (rev2: duty-cycle visibility) and the p95 shift size.
+    Returns (shifts, pitch_shifts, info); info carries
+    turn_frac/n_turns for the cert (rev2: duty-cycle visibility) and
+    the p95 shift size.
 
-    sel: optional boolean mask scoping turn_frac/refusal to the delivery
+    sel: optional boolean mask scoping turn_frac to the delivery
     window. Pass WIDE arrays (attitude needs context: q0 from a violent
     10 s window poisons the whole prediction) with sel on the window;
     freeze spans are computed wide so rejoins at window edges are sane.
+    The refusal anchor counts ignore sel: bridged spans (n_b) and
+    settled samples (settled_n, outside every frozen span) are counted
+    over the full wide arrays handed in.
+
+    Refusal policy: failures never raise out of here. VQF errors
+    (including a missing vqf module) and non-finite samples or shifts
+    come back as info["refused"] with the reason, so a caller that has
+    already spent a sync scan falls back instead of dying mid-render.
+    An inverted attitude hard-refuses (see _level_shifts). A
+    turn-dominated window with unbridged spans ships its constant
+    hold flagged info["degraded"] (present only when true), unless no
+    anchor exists at all -- zero bridged spans and zero settled
+    samples over the wide arrays.
     """
+    try:
+        shifts, pitch_shifts, info = _level_shifts(
+            t, gyro, accel, axis_map, sel=sel)
+    except Exception as exc:
+        return _level_refusal(
+            t, f"vqf level failed: {type(exc).__name__}: {exc}")
+    if not (np.all(np.isfinite(shifts))
+            and np.all(np.isfinite(pitch_shifts))):
+        return _level_refusal(
+            t, "vqf level failed: non-finite shifts")
+    return shifts, pitch_shifts, info
+
+
+def _level_shifts(t, gyro, accel, axis_map, sel=None):
     import vqf
     from steadycut.stabilization.level import tilt_from_gravity
     t = np.asarray(t, float)
     gyro = np.asarray(gyro, float)
     accel = np.asarray(accel, float)
+    if len(t) < 2:
+        raise ValueError("not enough IMU samples to level")
+    if not (np.all(np.isfinite(t)) and np.all(np.isfinite(gyro))
+            and np.all(np.isfinite(accel))):
+        raise ValueError("non-finite IMU samples")
     dt = float(np.median(np.diff(t)))
     p_col, p_sign = axis_map.pitch
     r_col, r_sign = axis_map.roll
@@ -300,6 +343,8 @@ def level_shifts(t, gyro, accel, axis_map, sel=None):
 
     gyr, acc = _build(p_sign, r_sign, g_sign)
     out = vqf.offlineVQF(gyr, acc, None, dt)
+    if not np.all(np.isfinite(np.asarray(out["quat6D"], float))):
+        raise ValueError("non-finite VQF attitude")
     R = quat_to_mat(np.asarray(out["quat6D"], float))  # body -> world
     # absurdity guard: a bike/ski camera never rides upside-down; if the
     # winning branch still reads |roll| > 90 deg the frame is inverted
@@ -463,14 +508,33 @@ def level_shifts(t, gyro, accel, axis_map, sel=None):
             if hi > lo else 0.0,
             "rest_frac": float(np.mean(out["restDetected"]))}
     if turn_frac > 0.5 and n_u > 0:
-        # open-loop most of the run with spans no anchor reaches:
-        # refuse rather than pump. Caller falls back to static.
-        # Fully-bridged windows apply: each span carries its own
-        # anchors, so drift does not chain across spans.
-        info["refused"] = (f"turn_frac {turn_frac:.2f} > 0.50 with "
-                           f"{n_u} unbridged spans: no gravity reference "
-                           "in this window")
-    if abs(float(np.median(_roll))) > 90.0:
-        info["refused"] = ("roll median %.0f deg: inverted attitude" %
-                           float(np.median(_roll)))
+        # Turn-dominated with spans no anchor reaches: ship the
+        # constant hold applied above, flagged degraded, rather than
+        # refusing the window outright. The one exception is no
+        # anchor at all: zero bridged spans (n_b == 0) and zero
+        # settled samples in the arrays handed in -- settled means
+        # outside every frozen span, so those samples carry the
+        # direct VQF shift the hold is taken from. Then the hold
+        # value itself comes from frozen raw samples and there is
+        # no gravity reference to ship. Fully-bridged windows are
+        # not degraded: each span carries its own anchors, so drift
+        # does not chain across spans.
+        settled_n = n - sum(b - a + 1 for a, b in spans)
+        if n_b == 0 and settled_n == 0:
+            info["refused"] = (f"turn_frac {turn_frac:.2f} > 0.50 with "
+                               f"{n_u} unbridged spans and no settled "
+                               "samples: no gravity reference in this "
+                               "window")
+        else:
+            info["degraded"] = True
+    roll_med = float(np.median(_roll))
+    if abs(roll_med) > 90.0:
+        # Hard refusal, ahead of any degraded shipping: an inverted
+        # reading names the axis map, the first thing to check.
+        info.pop("degraded", None)
+        info["refused"] = (
+            f"roll median {roll_med:.0f} deg: inverted attitude "
+            f"for axis map pitch={getattr(axis_map, 'pitch', None)} "
+            f"roll={getattr(axis_map, 'roll', None)} "
+            f"yaw={getattr(axis_map, 'yaw', None)}")
     return shifts, pitch_shifts, info

@@ -1060,8 +1060,10 @@ def main(argv=None) -> int:
         if _lv_vqf is not None:
             li = _lv_vqf["info"]
             if not _lv_vqf.get("applied"):
-                cert["level_vqf"] = {k: round(v, 3) for k, v in li.items()
-                                     if isinstance(v, (int, float))}
+                cert["level_vqf"] = {
+                    k: round(v, 3) for k, v in li.items()
+                    if isinstance(v, (int, float))
+                    and not isinstance(v, bool)}
                 cert["level_vqf"]["applied"] = False
                 cert["level_vqf"]["reason"] = li["refused"]
                 print(f"CLI| vqf level REFUSED ({li['refused']})")
@@ -1070,15 +1072,25 @@ def main(argv=None) -> int:
                     print("CLI| pitch depression ignored (vqf refused)")
             else:
                 roll_mode = _lv_vqf["roll_mode"]
-                cert["level_vqf"] = {k: round(v, 3) for k, v in li.items()}
+                cert["level_vqf"] = {
+                    k: round(v, 3) for k, v in li.items()
+                    if isinstance(v, (int, float))
+                    and not isinstance(v, bool)}
                 cert["level_vqf"]["applied"] = True
                 cert["level_vqf"]["roll_mode"] = roll_mode
                 cert["level_vqf"]["static_skipped"] = True
+                # Degraded ships applied; the flag is present in the
+                # certificate only when the leveller set it.
+                if li.get("degraded"):
+                    cert["level_vqf"]["degraded"] = True
                 if a.pitch_depression is not None:
                     cert["pitch_depression_deg"] = float(
                         a.pitch_depression)
                 print(f"CLI| vqf level p95 {li['shift_p95']:+.1f}deg "
                       f"turn_frac {li['turn_frac']:.2f} roll {roll_mode}")
+                if li.get("degraded"):
+                    print("CLI| vqf level degraded: constant hold "
+                          "through unbridged turns")
                 if a.pitch_depression is not None:
                     print(f"CLI| pitch depression "
                           f"{float(a.pitch_depression):+.1f}deg "

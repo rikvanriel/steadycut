@@ -233,7 +233,100 @@ def test_static_tilt_carried():
     gyro = np.zeros((n, 3))
     accel = np.column_stack([np.zeros(n), np.full(n, g * np.cos(th)),
                              np.full(n, g * np.sin(th))])
-    s, _ps, _ = VL.level_shifts(t, gyro, accel, Map())
+    s, _ps, info = VL.level_shifts(t, gyro, accel, Map())
     st = shift_from_gravity(
         np.array([0.0, g * np.cos(th), g * np.sin(th)]), Map())
     assert abs(float(np.median(s[100:-100])) - st) < 3.0
+    # A plain settled window is neither refused nor degraded: the
+    # degraded flag is present only when the leveller sets it.
+    assert "refused" not in info and "degraded" not in info, info
+
+
+def test_unbridged_turn_majority_ships_degraded():
+    # Calm ends around one 25 s turn: the frozen span exceeds the
+    # 20 s gyro-carry cap in bridge_spans, so it stays unbridged and
+    # ships on its constant hold. turn_frac > 0.5 with unbridged
+    # spans do not refuse; flagged degraded applies. The
+    # settled calm samples are the anchor that keeps this a ship:
+    # they carry the direct VQF shift the hold is taken from.
+    dt = 0.01
+    n_c, n_t = 400, 2500
+    n = 2 * n_c + n_t
+    t = np.arange(n) * dt
+    gyro = np.zeros((n, 3))
+    gyro[n_c:n_c + n_t, 1] = 10.0
+    accel = np.zeros((n, 3))
+    accel[:, 1] = 9.81
+    s, _ps, info = VL.level_shifts(t, gyro, accel, Map())
+    assert float(info["turn_frac"]) > 0.5, info
+    assert int(info["n_unbridged"]) >= 1 and info["n_bridged"] == 0, info
+    assert "refused" not in info, info
+    assert info["degraded"] is True, info
+    assert np.all(np.isfinite(s))
+
+
+def test_turn_majority_without_any_anchor_refuses():
+    # The whole window is one frozen turn: zero bridged spans and
+    # zero settled samples (every sample sits in a frozen span), so
+    # no anchor exists at all and the constant hold would come from
+    # frozen raw samples. That is the remaining turn refusal.
+    dt, n = 0.01, 3000
+    t = np.arange(n) * dt
+    gyro = np.zeros((n, 3))
+    gyro[:, 1] = 10.0
+    accel = np.zeros((n, 3))
+    accel[:, 1] = 9.81
+    _s, _ps, info = VL.level_shifts(t, gyro, accel, Map())
+    assert float(info["turn_frac"]) > 0.5, info
+    assert info["n_bridged"] == 0 and int(info["n_unbridged"]) >= 1, info
+    assert "degraded" not in info, info
+    assert "no gravity reference" in info["refused"], info
+    assert "no settled" in info["refused"], info
+
+
+def test_inverted_attitude_refuses_and_names_the_axis_map():
+    # Static upside-down: gravity reads -g in its raw column. The
+    # hard refusal names the axis map so the map is the first thing
+    # checked, instead of a bare inverted-attitude verdict.
+    dt, n = 0.01, 500
+    t = np.arange(n) * dt
+    gyro = np.zeros((n, 3))
+    accel = np.tile([0.0, -9.81, 0.0], (n, 1))
+    _s, _ps, info = VL.level_shifts(t, gyro, accel, Map())
+    reason = info["refused"]
+    assert "inverted attitude" in reason, info
+    assert "axis map" in reason, info
+    assert "pitch=(2, -1)" in reason, info
+    assert "roll=(0, -1)" in reason, info
+    assert "yaw=(1, -1)" in reason, info
+    assert "degraded" not in info, info
+
+
+def test_missing_vqf_is_a_refusal_not_an_exception(monkeypatch):
+    # ImportError at the VQF boundary comes back as a refusal reason
+    # in the normal return shape, never as a traceback escaping
+    # level_shifts (the builder may already have spent a sync scan).
+    import sys
+    monkeypatch.setitem(sys.modules, "vqf", None)
+    dt, n = 0.01, 500
+    t = np.arange(n) * dt
+    gyro = np.zeros((n, 3))
+    accel = np.tile([0.0, 9.81, 0.0], (n, 1))
+    s, ps, info = VL.level_shifts(t, gyro, accel, Map())
+    assert info["refused"].startswith("vqf level failed:"), info
+    assert ("ImportError" in info["refused"]
+            or "ModuleNotFoundError" in info["refused"]), info
+    assert np.all(s == 0) and np.all(ps == 0)
+
+
+def test_nonfinite_samples_are_a_refusal_not_an_exception():
+    # One NaN accel sample would poison every shift downstream;
+    # it refuses instead of shipping NaN slots.
+    dt, n = 0.01, 500
+    t = np.arange(n) * dt
+    gyro = np.zeros((n, 3))
+    accel = np.tile([0.0, 9.81, 0.0], (n, 1))
+    accel[10, 1] = np.nan
+    s, _ps, info = VL.level_shifts(t, gyro, accel, Map())
+    assert "non-finite" in info["refused"], info
+    assert np.all(np.isfinite(s))
