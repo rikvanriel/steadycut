@@ -202,44 +202,6 @@ def test_no_function_local_numpy_shadow():
     assert not bad, bad
 
 
-def test_pitch_depression_offset_is_constant_over_swinging_pitch() -> None:
-    """Slot pitch minus levelled pitch is the depression, at every swing.
-
-    The levelled pitch (`q`) carries the camera's +-20 deg swing; the
-    depression must ride on it as a constant, never replace it with an
-    absolute aim. Other slots pass through untouched.
-    """
-    import math
-
-    from steadycut.stabilization.path import PathPoint
-    from steadycut.steadycut import apply_pitch_depression
-
-    qs = [20.0 * math.sin(i * 0.7) for i in range(25)]
-    assert max(qs) > 19.0 and min(qs) < -19.0  # the swing really swings
-    pts = [PathPoint(t=i * 0.25, yaw=3.0 * i, pitch=99.0,
-                     roll=-2.0 * i, fov=140.0) for i in range(len(qs))]
-    for deg in (0.0, -5.0, -10.0):
-        out = apply_pitch_depression(pts, qs, deg)
-        assert [p.pitch - q for p, q in zip(out, qs)] == \
-            pytest.approx([deg] * len(qs))
-        assert [(p.t, p.yaw, p.roll, p.fov) for p in out] == \
-               [(p.t, p.yaw, p.roll, p.fov) for p in pts]
-
-
-def test_pitch_depression_default_is_the_levelled_pitch_unchanged() -> None:
-    """No flag (None) and an explicit zero both pin pitch == q exactly."""
-    from steadycut.stabilization.path import PathPoint
-    from steadycut.steadycut import apply_pitch_depression
-
-    assert build_parser().parse_args(
-        ["f.insv", "--start", "1", "--dur", "2"]).pitch_depression is None
-    qs = [-20.0, -7.5, 0.0, 12.25, 20.0]
-    pts = [PathPoint(t=float(i)) for i in range(len(qs))]
-    for deg in (None, 0.0):
-        out = apply_pitch_depression(pts, qs, deg)
-        assert [p.pitch for p in out] == qs
-
-
 def test_pitch_depression_requires_level_vqf(capsys) -> None:
     rc = main(["f.insv", "--start", "0", "--dur", "1",
                "--pitch-depression", "-5"])
@@ -278,16 +240,18 @@ def test_pitch_depression_round_trips_through_the_job_envelope(
     assert ns.level_vqf == literal.level_vqf is True
 
 
-def _run_main_through_level_vqf(monkeypatch, tmp_path: Path, *,
-                                refused: bool, framing: str = "mtb",
-                                extra_argv=(), depression=-5.0):
-    """Run main() to the render call with the hardware stages stubbed.
+def _run_main_with_builder_levelling(monkeypatch, tmp_path: Path, *,
+                                     applied: bool):
+    """Run main() to the render call with the builder stubbed.
 
-    The gyro path, telemetry and leveller are fakes with known shifts;
-    the path handed to the renderer is captured and the certificate
-    main() writes is read back. `depression` of None omits
-    --pitch-depression. Returns (rc, captured pts, cert,
-    (pitch shifts, roll shifts, base rolls)).
+    The stub returns the StabPath the real builder would have built
+    (levelling already applied inside it, or the static fallback when
+    the VQF backend refused) and reports the same info through
+    out_info; main()'s job is only to pass its levelling flags to the
+    builder and record what came back in the certificate. The slot
+    arithmetic itself is pinned at backend level in
+    core/tests/test_profile_pipeline.py. Returns (rc, builder kwargs,
+    captured pts, cert, expected slot pitches).
     """
     import contextlib
     import json
@@ -297,19 +261,22 @@ def _run_main_through_level_vqf(monkeypatch, tmp_path: Path, *,
 
     import steadycut.steadycut as S
     from steadycut.render import reframe as _rf
-    from steadycut.stabilization.path import PathPoint
+    from steadycut.stabilization.path import PathPoint, StabPath
 
-    pitch_q = np.array([-20.0, -7.5, 0.0, 12.25])
-    roll_d = np.array([1.0, 2.0, 3.0, 4.0])
-    # Nonzero, mixed-sign base rolls: replace (roll == dl) differs
-    # from add (roll == base + dl) at every point.
+    # Levelled pitches (depression already applied by the builder) and
+    # rolls at the four stub points; the refused case carries the bare
+    # correction pitch 99 and the base rolls plus the static shift.
+    qs = np.array([-20.0, -7.5, 0.0, 12.25]) - 5.0
     base_roll = np.array([0.5, -1.25, 2.0, -3.0])
-    base_pts = [PathPoint(t=10.0 + i, pitch=99.0, roll=float(r),
-                          fov=140.0)
-                for i, r in enumerate(base_roll)]
-    imu = SimpleNamespace(time_s=np.linspace(0.0, 30.0, 301),
-                          gyro=np.zeros((301, 3)),
-                          accel=np.zeros((301, 3)))
+    if applied:
+        pitches = list(qs)
+        rolls = [1.0, 2.0, 3.0, 4.0]
+    else:
+        pitches = [99.0] * 4
+        rolls = list(base_roll + 0.5)
+    points = [PathPoint(t=10.0 + i, pitch=float(pitches[i]),
+                        roll=float(rolls[i]), fov=140.0)
+              for i in range(4)]
     profile = SimpleNamespace(
         model="testcam", capabilities={"gyro_stabilize"},
         prestabilized_default=False,
@@ -317,13 +284,22 @@ def _run_main_through_level_vqf(monkeypatch, tmp_path: Path, *,
         max_useful_hfov={"4:3": 160.0, "9:16": 120.0})
     captured: dict = {}
 
-    def fake_level_shifts(*args, **kwargs):
-        if refused:
-            return roll_d, pitch_q, {"refused": "stubbed refusal"}
-        return roll_d, pitch_q, {"shift_p95": 2.5, "turn_frac": 0.25}
-
-    def fake_resample(path_t, imu_t, shifts, start):
-        return pitch_q if shifts is pitch_q else roll_d
+    def fake_build(spec, out_info=None, **kwargs):
+        captured["build_kwargs"] = kwargs
+        if out_info is not None:
+            if applied:
+                out_info["level_vqf"] = {
+                    "applied": True,
+                    "info": {"shift_p95": 2.5, "turn_frac": 0.25},
+                    "roll_mode": "add"}
+            else:
+                out_info["level_vqf"] = {
+                    "applied": False,
+                    "info": {"refused": "stubbed refusal",
+                             "turn_frac": 0.9}}
+                out_info["level"] = {"shift_deg": 0.5, "g_norm": 1.0,
+                                     "span_s": 5.0, "n": 123}
+        return StabPath(tuple(points), pitch_is_levelled=applied)
 
     @contextlib.contextmanager
     def fake_claim(out):
@@ -334,24 +310,15 @@ def _run_main_through_level_vqf(monkeypatch, tmp_path: Path, *,
         lambda *a, **k: {"status": "ok", "via": "test",
                          "model": "testcam", "serial": None,
                          "profile": profile})
-    monkeypatch.setattr("steadycut.core.profiles.load_for",
-                        lambda source: None)
+    monkeypatch.setattr(
+        "steadycut.core.profiles.load_for",
+        lambda source: None)
     monkeypatch.setattr(
         "steadycut.core.pipeline.measure_sync",
         lambda spec, **k: SimpleNamespace(lag_ms=0.0, r_best=0.9,
                                           r_thresh=0.1))
     monkeypatch.setattr("steadycut.core.pipeline.build_gyro_path",
-                        lambda spec, **k: list(base_pts))
-    monkeypatch.setattr("steadycut.ingest.telemetry.read_telemetry",
-                        lambda source, profile=None: imu)
-    monkeypatch.setattr("steadycut.stabilization.vqf_level.level_shifts",
-                        fake_level_shifts)
-    monkeypatch.setattr(
-        "steadycut.stabilization.vqf_level.resample_shifts",
-        fake_resample)
-    monkeypatch.setattr(
-        "steadycut.stabilization.level.measure_shift",
-        lambda *a, **k: {"shift_deg": 0.5, "g_norm": 1.0, "span_s": 5.0})
+                        fake_build)
     monkeypatch.setattr(
         "steadycut.core.pipeline.render_path",
         lambda spec, pts, staged, **k: captured.update(pts=list(pts)))
@@ -370,122 +337,75 @@ def _run_main_through_level_vqf(monkeypatch, tmp_path: Path, *,
                         lambda fov: (1.0, 1.0))
     monkeypatch.setattr("steadycut.core.pipeline.render_constant",
                         lambda *a, **k: None)
-    monkeypatch.setattr(
-        "steadycut.core.pipeline.far_field_score",
-        lambda *a, **k: {"jitter_px": 1.0, "rms_px": 2.0})
-    monkeypatch.setattr(
-        "steadycut.core.pipeline.roll_score",
-        lambda *a, **k: {"mean_abs_deg_per_frame": 0.0,
-                         "rms_deg_per_frame": 0.0})
+    monkeypatch.setattr("steadycut.core.pipeline.far_field_score",
+                        lambda *a, **k: {"jitter_px": 1.0, "rms_px": 2.0})
+    monkeypatch.setattr("steadycut.core.pipeline.roll_score",
+                        lambda *a, **k: {"mean_abs_deg_per_frame": 0.0,
+                                         "rms_deg_per_frame": 0.0})
     monkeypatch.setattr("steadycut.metrics.level.level_score",
                         lambda out: {})
 
     src = tmp_path / "f.insv"
     src.write_bytes(b"\x00" * 64)
     out = tmp_path / "o.mp4"
-    argv = [str(src), "--start", "10", "--dur", "5",
-            "--out", str(out), "--level-vqf",
-            "--framing", framing, "--pitch", "-10",
-            "--stitch", "legacy", "--no-2d", *extra_argv]
-    if depression is not None:
-        argv += ["--pitch-depression", str(depression)]
-    rc = main(argv)
+    rc = main([str(src), "--start", "10", "--dur", "5",
+               "--out", str(out), "--level-vqf",
+               "--pitch", "-10", "--pitch-depression", "-5",
+               "--stitch", "legacy", "--no-2d"])
     cert_path = out.with_suffix(".cert.json")
     cert = json.loads(cert_path.read_text()) if cert_path.exists() else {}
-    return rc, captured.get("pts", []), cert, (pitch_q, roll_d, base_roll)
+    expected_pitch = list(qs) if applied else [89.0] * 4
+    return rc, captured.get("build_kwargs", {}), \
+        captured.get("pts", []), cert, expected_pitch
 
 
-def test_level_vqf_branch_applies_pitch_depression(monkeypatch,
-                                                   tmp_path: Path) -> None:
-    """End to end: the rendered path carries q + DEG, not just q.
-
-    The unit tests pin the offset function itself; this pins the
-    wiring -- that the level-vqf branch of main() applies it to the
-    path it renders. Without that application the pitches below are
-    exactly q and this fails.
-    """
-    rc, pts, cert, (qs, dl, base_roll) = _run_main_through_level_vqf(
-        monkeypatch, tmp_path, refused=False)
-    assert rc == 0
-    assert [p.pitch for p in pts] == pytest.approx(list(qs - 5.0))
-    assert [p.roll for p in pts] == pytest.approx(list(base_roll + dl))
-    assert cert["pitch_depression_deg"] == -5.0
-    assert cert["level_vqf"]["applied"] is True
-    assert "pitch_depression_dropped" not in cert
-
-
-@pytest.mark.parametrize("framing, extra_argv, depression, mode", [
-    # mtb's default 0.15 Hz corner is faster than the level-smoothing
-    # corner, so the shift adds to the base roll.
-    ("mtb", (), -5.0, "add"),
-    # ski's 0.02 Hz corner is slower: the shift replaces the base roll.
-    ("ski", (), -5.0, "replace"),
-    # No pitch depression: still replace (roll mode is not tied to it).
-    ("ski", (), None, "replace"),
-    # An explicit --corner wins over the policy corner: ski at
-    # 0.15 Hz adds again.
-    ("ski", ("--corner", "0.15"), -5.0, "add"),
-])
-def test_level_vqf_roll_mode_follows_effective_corner(
-        monkeypatch, tmp_path: Path, capsys, framing, extra_argv,
-        depression, mode) -> None:
-    """Roll slot is dl alone or base + dl, keyed on the effective corner.
-
-    The threshold is the level-smoothing corner
-    1 / (2 * pi * LEVEL_TAU_S): below it the level shift replaces
-    the base roll, above it the shift adds. The explicit-corner
-    case pins that the effective corner (after --corner) decides,
-    not the framing policy's own corner.
-    """
-    rc, pts, cert, (qs, dl, base_roll) = _run_main_through_level_vqf(
-        monkeypatch, tmp_path, refused=False, framing=framing,
-        extra_argv=extra_argv, depression=depression)
-    assert rc == 0
-    expected_roll = dl if mode == "replace" else base_roll + dl
-    assert [p.roll for p in pts] == pytest.approx(list(expected_roll))
-    offset = 0.0 if depression is None else depression
-    assert [p.pitch for p in pts] == pytest.approx(list(qs + offset))
-    assert cert["level_vqf"]["roll_mode"] == mode
-    assert f"roll {mode}" in capsys.readouterr().out
-
-
-def test_pitch_depression_dropped_is_reported_when_level_vqf_refuses(
+def test_main_records_the_builder_level_vqf_certificate(
         monkeypatch, tmp_path: Path, capsys) -> None:
-    """A refused leveller says the requested depression was dropped.
+    """Applied levelling: cert keys, print, and untouched slots.
+
+    The builder flag wiring is pinned too: main must pass its
+    --level-vqf/--pitch-depression/static choices into the builder.
+    The rendered pitches are the builder's levelled pitches exactly
+    (the -10 framing pitch is discarded by the levelled path), and
+    the rolls pass through main unedited.
+    """
+    rc, kwargs, pts, cert, expected = _run_main_with_builder_levelling(
+        monkeypatch, tmp_path, applied=True)
+    assert rc == 0
+    assert kwargs["level_vqf"] is True
+    assert kwargs["pitch_depression"] == -5.0
+    assert kwargs["static_level"] is True
+    assert [p.pitch for p in pts] == pytest.approx(expected)
+    assert [p.roll for p in pts] == [1.0, 2.0, 3.0, 4.0]
+    assert cert["level_vqf"]["applied"] is True
+    assert cert["level_vqf"]["roll_mode"] == "add"
+    assert cert["level_vqf"]["static_skipped"] is True
+    assert cert["level_vqf"]["shift_p95"] == 2.5
+    assert cert["pitch_depression_deg"] == -5.0
+    assert "pitch_depression_dropped" not in cert
+    assert "roll add" in capsys.readouterr().out
+
+
+def test_main_reports_a_dropped_depression_when_the_builder_refuses(
+        monkeypatch, tmp_path: Path, capsys) -> None:
+    """Refused levelling: cert and line say the depression was dropped.
 
     Both halves are pinned: the CLI line a user sees, and the
     certificate key a later reader sees -- with no applied-depression
-    key beside them, and the path's pitch untouched by the refused
-    branch (the stub correction 99 plus the harness framing pitch -10,
-    composed before the branch runs).
+    key beside them. The rendered pitch is the bare correction plus
+    the composed framing pitch (99 + -10) and the rolls are the
+    builder's static-fallback rolls, neither edited by main.
     """
-    rc, pts, cert, _ = _run_main_through_level_vqf(
-        monkeypatch, tmp_path, refused=True)
+    rc, kwargs, pts, cert, expected = _run_main_with_builder_levelling(
+        monkeypatch, tmp_path, applied=False)
     assert rc == 0
-    assert "pitch depression ignored (vqf refused)" in \
-        capsys.readouterr().out
+    assert kwargs["level_vqf"] is True
+    out = capsys.readouterr().out
+    assert "vqf level REFUSED (stubbed refusal)" in out
+    assert "pitch depression ignored (vqf refused)" in out
+    assert cert["level_vqf"]["applied"] is False
+    assert cert["level_vqf"]["reason"] == "stubbed refusal"
     assert cert["pitch_depression_dropped"] is True
     assert "pitch_depression_deg" not in cert
-    assert cert["level_vqf"]["applied"] is False
-    assert [p.pitch for p in pts] == [89.0] * 4
-
-
-def test_applied_level_vqf_discards_the_nonzero_framing_pitch(
-        monkeypatch, tmp_path: Path) -> None:
-    """Applied level-vqf writes pitch=q, discarding the framing pitch.
-
-    The harness passes --pitch -10, so the slots composed before the
-    level-vqf branch carry framing pitch -10. The branch replaces the
-    pitch slot with the levelled pitch q: the rendered pitches are
-    exactly q, not q-10. Composing the framing pitch after the branch
-    (instead of before it) would put q-10 here and fail. This
-    preserves the behaviour from before the StabPath split, where the
-    builder's framing pitch was likewise discarded by pitch=q; whether
-    framing pitch and depression should merge instead is a later,
-    deliberate change, not this one.
-    """
-    rc, pts, cert, (qs, _dl, _base_roll) = _run_main_through_level_vqf(
-        monkeypatch, tmp_path, refused=False, depression=None)
-    assert rc == 0
-    assert cert["level_vqf"]["applied"] is True
-    assert [p.pitch for p in pts] == pytest.approx(list(qs))
+    assert [p.pitch for p in pts] == expected
+    assert [p.roll for p in pts] == [1.0, -0.75, 2.5, -2.5]

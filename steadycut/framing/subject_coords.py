@@ -305,13 +305,12 @@ def apply_absolute_aim(pts, world_anchors, t_stamps, q_w, time_offset=0.0,
 
     Levelling: WORLD is gyro-only (identity at the first IMU sample,
     `body_attitudes`), so roll 0 in WORLD is gravity-level only if
-    that first sample was level. In CLI order (`steadycut.py`) the
-    level-vqf roll shifts run BEFORE this override and are replaced
-    by it inside coverage (the cert records the coverage there); the
-    static level shift runs AFTER it but skips covered points
-    (`apply_level_shift_outside_coverage` in `steadycut.py`), because
-    `apply_shift` adds its constant to the roll slot, which the render
-    applies about the VIEW axis.
+    that first sample was level. In CLI order both levellers run in
+    the path builder BEFORE this override and are replaced by it
+    inside coverage (the cert records the coverage there): covered
+    yaw/pitch/roll come from the composition below and never read the
+    base roll, so a base-path shift applied earlier cannot leak into
+    coverage, where it would rotate the horizon about the VIEW axis.
 
     When `gravity_up_world` is given (gravity-up as a unit vector in
     WORLD coordinates), each covered point additionally gets its own

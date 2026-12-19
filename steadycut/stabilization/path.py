@@ -36,8 +36,14 @@ class StabPath:
     compose_slots in steadycut.core.pipeline). Iterable and indexable
     like the point sequence it wraps, so existing consumers that read
     t/yaw/pitch/roll off the points keep working.
+
+    `pitch_is_levelled` marks the one exception: when the builder's
+    level-vqf backend applied, the pitch values are already the
+    absolute levelled slot pitches (plus any depression offset), not
+    corrections, and compose_slots adds no framing pitch to them.
     """
     points: tuple[PathPoint, ...] = ()
+    pitch_is_levelled: bool = False
 
     def __iter__(self):
         return iter(self.points)

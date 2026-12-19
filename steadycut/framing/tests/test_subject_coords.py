@@ -309,26 +309,26 @@ def test_absolute_aim_gravity_levelled_in_coverage():
     WORLD is tilted by a constant mount roll theta=5 deg about world
     forward at the first sample, so gravity up in WORLD is
     (sin theta, cos theta, 0) -- the probe convention in which a POV
-    point carrying roll +theta is gravity-level. The aim is composed
-    with that gravity vector (`gravity_up_world`), then the static
-    shift (+theta) runs through the CLI helper
-    `apply_level_shift_outside_coverage` at the covered indices the
-    aim itself returned.
+    point carrying roll +theta is gravity-level. The static shift
+    (+theta) runs FIRST, exactly as the path builder now applies it
+    (`apply_shift` over every point), and the aim is then composed
+    with that gravity vector (`gravity_up_world`).
 
     Inside coverage the horizon tilt against GRAVITY must be <0.5 deg
     at aim yaw 0/45/90 and aim pitch 0 and 30: the composed roll
     carries each point's own gravity tilt, and the constant static
-    shift must not be added there (it acts about the view axis and
-    would re-tilt the horizon at every aim yaw). WORLD-level
-    composition (static shift skipped, no gravity correction)
-    must FAIL this gate: its gravity tilt is the full
-    mount roll on-axis (5.00 deg at aim 0/pitch 0, 5.77 at pitch 30).
-    Outside coverage the shift applies unchanged.
+    shift must not reach there (it acts about the view axis and
+    would re-tilt the horizon at every aim yaw) -- it does not,
+    because the covered roll is replaced without ever reading the
+    base roll. WORLD-level composition with no gravity correction
+    must FAIL this gate: its gravity tilt is the
+    full mount roll on-axis (5.00 deg at aim 0/pitch 0, 5.77 at
+    pitch 30). Outside coverage the shift applies unchanged.
     """
     from steadycut.framing.subject_coords import (
         _quat_to_mat, apply_absolute_aim, body_attitudes, sample_attitude,
         view_matrix)
-    from steadycut.steadycut import apply_level_shift_outside_coverage
+    from steadycut.stabilization.level import apply_shift
     from steadycut.testing.synthetic_profile import AXIS
     th = 5.0
     a = np.radians(th)
@@ -351,29 +351,64 @@ def test_absolute_aim_gravity_levelled_in_coverage():
     for aim_yaw in (0.0, 45.0, 90.0):
         for aim_pitch in (0.0, 30.0):
             anchors = [(0.0, aim_yaw, aim_pitch), (4.0, aim_yaw, aim_pitch)]
-            aimed, covered = apply_absolute_aim(
-                pts + [outside], anchors, t_s, q_w,
+            shifted = apply_shift(pts + [outside], th)
+            out, _covered = apply_absolute_aim(
+                shifted, anchors, t_s, q_w,
                 gravity_up_world=up_gravity_w)
-            out = apply_level_shift_outside_coverage(aimed, th, covered)
             tilt_g = gravity_tilts(out)
             print(f"\naim {aim_yaw}/{aim_pitch}: horizon tilt vs gravity "
                   f"{np.mean(tilt_g):+.3f} deg")
             assert max(abs(v) for v in tilt_g) < 0.5
             # Outside coverage the aim left the point alone and the
-            # shift applies there unchanged.
+            # shift applied there unchanged.
             assert out[-1].roll == pytest.approx(th)
-            # Falsifier: skip-only composition (no gravity
+            # Falsifier: WORLD-level composition (no gravity
             # correction) leaves the mount roll on-axis and must
             # exceed the gate wherever the tilt exists.
-            old, old_covered = apply_absolute_aim(
-                pts + [outside], anchors, t_s, q_w)
-            old_out = apply_level_shift_outside_coverage(
-                old, th, old_covered)
+            old_out, _old_covered = apply_absolute_aim(
+                shifted, anchors, t_s, q_w)
             old_tilt = gravity_tilts(old_out)
             if aim_yaw < 90.0:
                 assert max(abs(v) for v in old_tilt) > 0.5, (
                     f"aim {aim_yaw}/{aim_pitch}: old skip behaviour "
                     f"unexpectedly passes the gravity gate")
+
+
+def test_absolute_aim_replaces_roll_without_reading_the_base_roll():
+    """Covered slots are independent of the base roll (ordering pin).
+
+    The static shift now runs in the path builder, before the aim
+    override, instead of after it with covered indices skipped. That
+    reorder is sound only because apply_absolute_aim replaces covered
+    yaw/pitch/roll from the composed aim and raw attitude without
+    reading p.roll: two base paths differing only in roll (0 vs 999)
+    must produce identical covered slots and keep their difference
+    outside coverage. If a covered slot ever reads the base roll,
+    levelling-before-aim stops matching levelling-skipping-coverage.
+    """
+    from steadycut.framing.subject_coords import (
+        apply_absolute_aim, body_attitudes)
+    from steadycut.testing.synthetic_profile import AXIS
+    t = np.arange(6000) / 1000.0
+    t_s, q_w = body_attitudes(t, np.zeros((len(t), 3)), AXIS)
+
+    def make_pts(roll):
+        pts = [ControlPoint(t=float(x), yaw=3.0, pitch=-2.0, roll=roll)
+               for x in t[::1000]]
+        return pts + [ControlPoint(t=5.0, yaw=3.0, pitch=-2.0, roll=roll)]
+
+    anchors = [(0.0, 10.0, 5.0), (4.0, 20.0, -5.0)]
+    aimed_a, covered_a = apply_absolute_aim(make_pts(0.0), anchors, t_s, q_w)
+    aimed_b, covered_b = apply_absolute_aim(make_pts(999.0), anchors,
+                                            t_s, q_w)
+    assert covered_a == covered_b
+    assert covered_a  # the pin is vacuous without covered points
+    for i in covered_a:
+        assert aimed_a[i].yaw == aimed_b[i].yaw
+        assert aimed_a[i].pitch == aimed_b[i].pitch
+        assert aimed_a[i].roll == aimed_b[i].roll
+    assert aimed_a[-1].roll == 0.0
+    assert aimed_b[-1].roll == 999.0
 
 
 def test_aim_track_world_to_body_rotates_with_attitude():

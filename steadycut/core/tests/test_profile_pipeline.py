@@ -7,6 +7,7 @@ property that makes a second camera's calibration pure data.
 from dataclasses import replace
 
 import numpy as np
+import pytest
 
 from steadycut.ingest.cameras.insta360_x4 import PROFILE as X4
 from steadycut.ingest.cameras.profiles import AxisMap
@@ -36,6 +37,37 @@ def _patch_telemetry(monkeypatch):
     import steadycut.ingest.telemetry as T
     monkeypatch.setattr(T, "read_telemetry",
                         lambda path, profile=None: _telemetry())
+
+
+def _level_spec():
+    return ClipSpec(source="fake.insv", start=1.0, duration=2.0,
+                    framing_pitch=-12.0, profile=X4M)
+
+
+def _patch_level_shifts(monkeypatch, start, *, refused=False, seen=None):
+    """Stub the VQF leveller with shifts linear in media time.
+
+    Roll shift = t - start and pitch shift = (t - start) / 2 on the
+    wide-context clock the builder passes in, so the resampled value
+    at a thinned point is known exactly from the point's own t.
+    """
+    def fake(t, gyro, accel, axis_map, sel=None):
+        tt = np.asarray(t, float)
+        if seen is not None:
+            seen["t"] = tt
+            seen["sel"] = (None if sel is None
+                           else np.asarray(sel, bool))
+        rel = tt - start
+        if refused:
+            info = {"refused": "stubbed refusal", "turn_frac": 0.9}
+        else:
+            info = {"shift_p95": 2.5, "turn_frac": 0.25, "n_turns": 0,
+                    "n_bridged": 0, "n_unbridged": 0, "pitch_p95": 1.0,
+                    "raw_p95": 1.0, "rest_frac": 0.0}
+        return rel.copy(), 0.5 * rel, info
+
+    monkeypatch.setattr("steadycut.stabilization.vqf_level.level_shifts",
+                        fake)
 
 
 def test_profile_path_and_commands_agree(monkeypatch) -> None:
@@ -85,6 +117,170 @@ def test_stab_path_carries_the_correction_without_the_framing_pitch(
         assert s.t == q.t and s.yaw == q.yaw and s.roll == q.roll
         assert s.fov == q.fov
         assert s.pitch == q.pitch + spec.framing_pitch
+
+
+def test_level_vqf_applies_inside_the_builder(monkeypatch) -> None:
+    """The builder levels the thinned path itself (backend flag).
+
+    With the stub leveller's shifts known per point, the StabPath
+    must carry pitch = levelled pitch and (at the fast corner) roll =
+    base roll + shift, yaw untouched, marked pitch_is_levelled so
+    compose_slots adds no framing pitch: the composed pitch is the
+    levelled pitch exactly, not levelled + framing. Deleting the
+    builder's leveller call fails every assertion here.
+    """
+    _patch_telemetry(monkeypatch)
+    spec = _level_spec()
+    _patch_level_shifts(monkeypatch, spec.start)
+    base = build_gyro_path(spec)
+    info: dict = {}
+    stab = build_gyro_path(spec, corner_hz=0.15, level_vqf=True,
+                           out_info=info)
+    assert stab.pitch_is_levelled
+    assert info["level_vqf"]["applied"] is True
+    assert info["level_vqf"]["roll_mode"] == "add"
+    assert info["level_vqf"]["info"]["shift_p95"] == 2.5
+    assert len(stab) == len(base)
+    for p, b in zip(stab, base):
+        assert p.t == b.t and p.yaw == b.yaw
+        assert p.roll == pytest.approx(b.roll + p.t, abs=1e-9)
+        assert p.pitch == pytest.approx(0.5 * p.t, abs=1e-9)
+    slots = compose_slots(stab, spec.framing_pitch)
+    for s, p in zip(slots, stab):
+        assert s.pitch == p.pitch  # framing pitch discarded, exactly
+        assert s.roll == p.roll
+
+
+@pytest.mark.parametrize("corner,mode", [
+    # 0.15 Hz (the validated default corner the CLI resolves from the
+    # policy or --corner) is faster than the level-smoothing corner
+    # 1/(2*pi*LEVEL_TAU_S): the shift adds to the base roll.
+    (0.15, "add"),
+    # 0.02 Hz (the ski policy corner) is slower: the shift replaces.
+    (0.02, "replace"),
+    # Just under the threshold (1/(2*pi*3) ~= 0.053 Hz) still replaces.
+    (0.05, "replace"),
+])
+def test_level_vqf_roll_mode_follows_the_builder_corner(
+        monkeypatch, corner, mode) -> None:
+    """Roll slot is dl alone or base + dl, keyed on corner_hz.
+
+    The threshold is the level-smoothing corner
+    1 / (2 * pi * LEVEL_TAU_S). The CLI resolves the effective corner
+    (explicit --corner wins over the policy corner) and passes it as
+    corner_hz, so this predicate is the whole roll-mode decision.
+    """
+    _patch_telemetry(monkeypatch)
+    spec = _level_spec()
+    _patch_level_shifts(monkeypatch, spec.start)
+    base = build_gyro_path(spec)
+    info: dict = {}
+    stab = build_gyro_path(spec, corner_hz=corner, level_vqf=True,
+                           out_info=info)
+    assert info["level_vqf"]["roll_mode"] == mode
+    for p, b in zip(stab, base):
+        expected = p.t if mode == "replace" else b.roll + p.t
+        assert p.roll == pytest.approx(expected, abs=1e-9)
+
+
+def test_level_vqf_pitch_depression_rides_the_levelled_pitch(
+        monkeypatch) -> None:
+    """Depression offsets the levelled pitch inside the builder.
+
+    Slot pitch minus levelled pitch is the depression at every point,
+    and the framing pitch (-12 here) is still discarded: composing
+    adds nothing. With no depression the pitch is the levelled pitch
+    unchanged.
+    """
+    _patch_telemetry(monkeypatch)
+    spec = _level_spec()
+    _patch_level_shifts(monkeypatch, spec.start)
+    stab = build_gyro_path(spec, level_vqf=True, pitch_depression=-5.0)
+    for p in stab:
+        assert p.pitch == pytest.approx(0.5 * p.t - 5.0, abs=1e-9)
+    slots = compose_slots(stab, spec.framing_pitch)
+    assert [s.pitch for s in slots] == [p.pitch for p in stab]
+    plain = build_gyro_path(spec, level_vqf=True, pitch_depression=None)
+    for p in plain:
+        assert p.pitch == pytest.approx(0.5 * p.t, abs=1e-9)
+
+
+def test_level_vqf_reads_the_wide_context(monkeypatch) -> None:
+    """The leveller gets +-60s of IMU, sel scoped to the delivery window.
+
+    The correction path masks to +-15s; feeding the leveller that
+    mask (or resampling onto its clock) changes its output, which the
+    exact slot goldens pin on real footage. Here the stub records
+    what it was handed: wide stamps from start-60 to start+duration
+    +60, with sel selecting exactly [start, start+duration).
+    """
+    import steadycut.ingest.telemetry as T
+    t = np.arange(2000) * 0.1
+    tele = Telemetry(time_s=t, gyro=np.zeros((len(t), 3)),
+                     accel=np.tile([3.3, 8.71, 2.29], (len(t), 1)),
+                     model="test")
+    monkeypatch.setattr(T, "read_telemetry",
+                        lambda path, profile=None: tele)
+    seen: dict = {}
+    _patch_level_shifts(monkeypatch, 100.0, seen=seen)
+    spec = ClipSpec(source="fake.insv", start=100.0, duration=2.0,
+                    framing_pitch=-12.0, profile=X4M)
+    build_gyro_path(spec, level_vqf=True)
+    wt = seen["t"]
+    assert wt[0] == pytest.approx(40.0, abs=0.2)
+    assert wt[-1] == pytest.approx(161.9, abs=0.2)
+    sel_t = wt[seen["sel"]]
+    assert sel_t.min() >= 100.0 and sel_t.max() < 102.0
+
+
+def _static_shift_expected(spec) -> float:
+    from steadycut.stabilization.level import measure_shift
+    return measure_shift(_telemetry(), spec.start, spec.duration,
+                         X4M.axis_map)["shift_deg"]
+
+
+def test_static_level_applies_inside_the_builder(monkeypatch) -> None:
+    """static_level adds the measured shift to every roll, pitch bare."""
+    _patch_telemetry(monkeypatch)
+    spec = _level_spec()
+    base = build_gyro_path(spec)
+    info: dict = {}
+    stab = build_gyro_path(spec, static_level=True, out_info=info)
+    shift = _static_shift_expected(spec)
+    assert abs(shift) > 1.0  # the synthetic accel really is tilted
+    assert not stab.pitch_is_levelled
+    assert info["level"]["shift_deg"] == shift
+    for p, b in zip(stab, base):
+        assert p.roll == pytest.approx(b.roll + shift, abs=1e-12)
+        assert p.pitch == b.pitch and p.yaw == b.yaw
+    slots = compose_slots(stab, spec.framing_pitch)
+    assert [s.pitch for s in slots] == pytest.approx(
+        [b.pitch + spec.framing_pitch for b in base])
+
+
+def test_refused_level_vqf_falls_back_to_the_static_shift(
+        monkeypatch) -> None:
+    """A refused VQF backend leaves pitch bare and runs the static shift.
+
+    The requested depression drops with the refused pitch (the caller
+    records that from the same info); the rolls carry the static
+    shift instead of the VQF one.
+    """
+    _patch_telemetry(monkeypatch)
+    spec = _level_spec()
+    _patch_level_shifts(monkeypatch, spec.start, refused=True)
+    base = build_gyro_path(spec)
+    info: dict = {}
+    stab = build_gyro_path(spec, level_vqf=True, pitch_depression=-5.0,
+                           static_level=True, out_info=info)
+    shift = _static_shift_expected(spec)
+    assert not stab.pitch_is_levelled
+    assert info["level_vqf"]["applied"] is False
+    assert info["level_vqf"]["info"]["refused"] == "stubbed refusal"
+    assert info["level"]["shift_deg"] == shift
+    for p, b in zip(stab, base):
+        assert p.roll == pytest.approx(b.roll + shift, abs=1e-12)
+        assert p.pitch == b.pitch
 
 
 def test_permuted_map_moves_the_channels(monkeypatch) -> None:

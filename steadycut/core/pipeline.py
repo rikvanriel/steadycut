@@ -417,7 +417,9 @@ def correction_world_axes(t, gyro, accel, axis_map, psi_tau_s, pitch_tau_s,
 def build_gyro_path(spec: ClipSpec, stamp_offset_ms: float = 0.0,
                     corner_hz: float = 0.15, drift_ppm: float = 0.0,
                     drift_ref_s: float = 0.0, yaw_corner_hz=None,
-                    yaw_adaptive_hz=None, pitch_tau_s=None, out_info=None):
+                    yaw_adaptive_hz=None, pitch_tau_s=None, out_info=None,
+                    level_vqf: bool = False, pitch_depression=None,
+                    static_level: bool = False):
     """Stabilisation corrections for a clip, thinned. Framing pitch is
     NOT applied here: the returned StabPath carries the gyro correction
     only, and compose_slots adds the framing pitch when the renderer
@@ -444,6 +446,18 @@ def build_gyro_path(spec: ClipSpec, stamp_offset_ms: float = 0.0,
     render; the true offset is constant within measurement noise (<=35ppm)
     and the trend's mechanism is unidentified. Do NOT pass nonzero drift_ppm
     until a render verifies it.
+
+    Levelling is opt-in per backend flag (the CLI passes its choices;
+    direct callers keep the unleveled correction path): level_vqf runs
+    the VQF leveller on the wide IMU context and applies its shifts to
+    the thinned points (roll adds or replaces by the corner predicate,
+    pitch becomes the levelled pitch plus pitch_depression when given,
+    and the path is marked pitch_is_levelled); static_level adds the
+    measured static shift to every roll when the VQF backend did not
+    apply. Both record what ran in out_info under "level_vqf"/"level"
+    for the caller's certificate. A refused VQF backend leaves the
+    corrections untouched (pitch_depression with it), and a static
+    shift requested alongside still applies as the fallback.
     """
     from steadycut.ingest.telemetry import read_telemetry
     from steadycut.stabilization import orientation as O
@@ -488,7 +502,60 @@ def build_gyro_path(spec: ClipSpec, stamp_offset_ms: float = 0.0,
     # only, so dropping the framing pitch from the pitch slot here
     # cannot change which points survive. The renderer boundary takes
     # ControlPoint, built by compose_slots at compose time.
-    return StabPath(tuple(thin(raw, 0.05)))
+    points = thin(raw, 0.05)
+    pitch_is_levelled = False
+    level_vqf_applied = False
+    if level_vqf:
+        from steadycut.stabilization import vqf_level as _vl
+        # WIDE context for the attitude (q0 needs a steady second);
+        # sel scopes duty/refusal to the delivery window. The leveller
+        # runs on the full IMU stamps, never the +-15s correction mask.
+        m = ((imu.time_s >= spec.start - 60.0)
+             & (imu.time_s < spec.start + spec.duration + 60.0))
+        w = ((imu.time_s[m] >= spec.start)
+             & (imu.time_s[m] < spec.start + spec.duration))
+        sh, psh, li = _vl.level_shifts(imu.time_s[m], imu.gyro[m],
+                                       imu.accel[m], axis_map, sel=w)
+        if "refused" in li:
+            if out_info is not None:
+                out_info["level_vqf"] = {"applied": False, "info": li}
+        else:
+            # Shifts apply AFTER thinning, resampled onto the thinned
+            # points' clock: folding them in before thinning (or under
+            # the +-15s mask) would change the resample output.
+            pt = np.array([p.t for p in points])
+            dl = _vl.resample_shifts(pt, imu.time_s[m], sh, spec.start)
+            dp = _vl.resample_shifts(pt, imu.time_s[m], psh, spec.start)
+            # Slower than the level-smoothing corner, the base roll is
+            # already on the slow trend the level shift carries, so
+            # replace it; faster, add the shift. The corner lives here,
+            # so the predicate needs no copy elsewhere.
+            roll_replace = corner_hz < 1.0 / (
+                2.0 * math.pi * _vl.LEVEL_TAU_S)
+            roll_mode = "replace" if roll_replace else "add"
+            points = [replace(
+                p, roll=(float(d) if roll_replace
+                         else float(p.roll) + float(d)),
+                pitch=(float(q) + float(pitch_depression)
+                       if pitch_depression is not None else float(q)))
+                for p, d, q in zip(points, dl, dp)]
+            pitch_is_levelled = True
+            level_vqf_applied = True
+            if out_info is not None:
+                out_info["level_vqf"] = {"applied": True, "info": li,
+                                         "roll_mode": roll_mode}
+    if static_level and not level_vqf_applied:
+        # The static shift on every point: a later absolute-aim
+        # override replaces covered rolls wholesale without reading
+        # the base roll, so shifting here matches the previous
+        # skip-inside-coverage application point for point.
+        from steadycut.stabilization.level import measure_shift
+        lv = measure_shift(imu, spec.start, spec.duration, axis_map)
+        points = [replace(p, roll=p.roll + lv["shift_deg"])
+                  for p in points]
+        if out_info is not None:
+            out_info["level"] = lv
+    return StabPath(tuple(points), pitch_is_levelled=pitch_is_levelled)
 
 
 def compose_slots(stab_path: StabPath, framing_pitch: float):
@@ -498,15 +565,21 @@ def compose_slots(stab_path: StabPath, framing_pitch: float):
     the only slot a StabPath does not already carry. Yaw, roll, t and
     fov pass through unchanged.
 
-    Ordering matters for one caller: a branch that REPLACES the pitch
-    slot afterwards (the level-vqf branch writes pitch=q) must run
-    after this compose, so the framing pitch composed here is the one
-    it discards. Composing after such a replacement would add the
-    framing pitch back on top of a pitch that deliberately dropped it.
+    A path marked pitch_is_levelled is the exception: its pitch values
+    are already the absolute levelled slot pitches (the builder's
+    level-vqf backend replaced the correction pitch with them), so no
+    framing pitch is added. That preserves the discard a level-vqf branch achieves by
+    writing pitch=q over the composed
+    framing pitch. Adding it back here would put the framing pitch on
+    top of a pitch that deliberately dropped it; storing q minus the
+    framing pitch instead would lose bits in the subtract/re-add round
+    trip and break exact slot equality.
     """
     from steadycut.render.reframe import ControlPoint
+    levelled = getattr(stab_path, "pitch_is_levelled", False)
     return [ControlPoint(t=q.t, yaw=q.yaw,
-                         pitch=float(q.pitch) + float(framing_pitch),
+                         pitch=(float(q.pitch) if levelled
+                                else float(q.pitch) + float(framing_pitch)),
                          roll=q.roll, fov=q.fov)
             for q in stab_path]
 

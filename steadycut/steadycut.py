@@ -173,24 +173,6 @@ def apply_yaw_bias_track(pts, track_path):
              for p in pts], len(anchors))
 
 
-def apply_pitch_depression(pts, pitch_shifts, depression_deg):
-    """Set pitch slots to the levelled pitch shift plus a constant offset.
-
-    `pitch_shifts` is the per-point gravity pitch from the VQF leveller
-    (the `q` the level-vqf branch writes when no absolute aim is
-    given). The offset is constant, so the levelled pitch keeps its
-    time variation and only its elevation moves: negative looks down
-    and positive looks up, the same sign as the absolute pitch slot
-    `--pitch-aim` writes. `depression_deg` of None (the flag was not
-    passed) is a zero offset, i.e. exactly the levelled pitch.
-    """
-    import dataclasses
-
-    offset = 0.0 if depression_deg is None else float(depression_deg)
-    return [dataclasses.replace(p, pitch=float(q) + offset)
-            for p, q in zip(pts, pitch_shifts)]
-
-
 def horizon_lock_enabled(aim_coverage, no_lock_env):
     """CLI horizon-lock gate: on only inside absolute-aim coverage.
 
@@ -234,10 +216,9 @@ def apply_absolute_aim_track(pts, track_path, imu, axis_map, offset_ms,
     base-path delta is read, so legacy and travel-holder
     (`pitch_tau_s`) paths compose the same way. Covered yaw/pitch/roll
     are all replaced; see `apply_absolute_aim` for how levelling
-    composes with that (level-vqf runs before and is replaced inside
-    coverage -- the cert records that span there too; the static
-    shift skips the covered indices via
-    `apply_level_shift_outside_coverage`). Returns (new_pts,
+    composes with that (both levellers run in the path builder before
+    this override and are replaced inside coverage -- the cert records
+    that span there too). Returns (new_pts,
     n_anchors, coverage, covered_indices); coverage is (first, last)
     anchor time on the pts clock (clip-relative, as passed), and
     points outside it are unchanged. An empty anchor list passes the
@@ -464,30 +445,6 @@ def apply_subject_track(pts, track_path, imu, axis_map, offset_ms,
         pts, anchors, imu, axis_map, offset_ms, start=start,
         pred_up_out=pred_up_out)
     return out, n, cov, covered, spans
-
-
-def apply_level_shift_outside_coverage(pts, shift_deg, covered=None):
-    """Static level shift, skipped at covered indices.
-
-    `apply_shift` adds a constant to the roll slot, which the render
-    applies about the VIEW axis. Inside absolute-aim coverage the
-    roll slot is already gravity-levelled per point (the composed
-    aim rotation plus that point's gravity tilt), so adding the
-    constant there would rotate the horizon by the full shift at
-    every aim yaw. The covered points are therefore skipped and the
-    shift applies unchanged everywhere else, exactly as
-    `apply_shift` does. `covered` is the index collection returned
-    by `apply_absolute_aim` (one coverage definition shared with the
-    aim), or None when nothing is covered.
-    """
-    import dataclasses
-    if covered is None:
-        return [dataclasses.replace(p, roll=p.roll + shift_deg)
-                for p in pts]
-    skip = set(covered)
-    return [p if i in skip
-            else dataclasses.replace(p, roll=p.roll + shift_deg)
-            for i, p in enumerate(pts)]
 
 
 def launch_gui(source: str | None = None,
@@ -1146,11 +1103,11 @@ def main(argv=None) -> int:
           f"-> offset {offset_ms:+.0f}ms")
     _mark("sync")
 
-    # 4. gyro path + gravity levelling + render. Levelling is the static
-    # roll offset the relative gyro path cannot see (it follows slow motion
-    # as its trend); measured from the accel median over the clip start,
-    # which holds for tens of minutes (drift_check: gyro vs gravity ~2 deg
-    # over 25 min). Pitch is deliberately untouched: framing owns it.
+    # 4. gyro path + gravity levelling + render. Levelling runs inside
+    # the path builder (the static roll offset the relative gyro path
+    # cannot see, or the VQF backend when requested); measured from
+    # the accel median over the clip start, which holds for tens of
+    # minutes (drift_check: gyro vs gravity ~2 deg over 25 min).
     # Travel policies put yaw on its own leash (the ski policy's measured
     # 0.02 Hz): sustained turns pass, look-arounds do not. Gaze policies pass
     # no leash and keep the legacy single-tau path bit for bit.
@@ -1175,12 +1132,13 @@ def main(argv=None) -> int:
         pts = build_gyro_path(spec, stamp_offset_ms=offset_ms,
                               corner_hz=corner, yaw_corner_hz=yaw_corner,
                               yaw_adaptive_hz=yaw_adaptive,
-                              pitch_tau_s=pitch_tau, out_info=path_info)
-        # Compose the framing pitch into the slots here, before the
-        # level-vqf branch below: that branch replaces the pitch slot
-        # with the levelled pitch q, discarding the framing pitch
-        # composed here. Composing only after it would add
-        # the framing pitch back on top of q.
+                              pitch_tau_s=pitch_tau, out_info=path_info,
+                              level_vqf=a.level_vqf,
+                              pitch_depression=a.pitch_depression,
+                              static_level=not a.no_level)
+        # Compose the framing pitch into the slots here. A path the
+        # builder levelled with VQF carries the levelled pitch already
+        # and compose_slots leaves it, discarding the framing pitch.
         pts = compose_slots(pts, spec.framing_pitch)
         if "world_path" in path_info:
             cert["world_path"] = path_info["world_path"]
@@ -1198,22 +1156,12 @@ def main(argv=None) -> int:
                    for p in pts]
             cert["yaw_bias_deg"] = a.yaw_bias
             print(f"CLI| yaw bias {a.yaw_bias:+.1f}deg (mount-travel)")
-        if a.level_vqf:
-            import dataclasses
-            from steadycut.ingest.telemetry import read_telemetry as _rt
-            from steadycut.stabilization import vqf_level as _vl
-            imu = _rt(str(spec.source), profile=spec.profile)
-            am = (spec.profile.axis_map
-                  if spec.profile is not None else None)
-            # WIDE context for the attitude (q0 needs a steady second);
-            # sel scopes duty/refusal to the delivery window
-            m = ((imu.time_s >= spec.start - 60.0) &
-                 (imu.time_s < spec.start + spec.duration + 60.0))
-            w = ((imu.time_s[m] >= spec.start) &
-                 (imu.time_s[m] < spec.start + spec.duration))
-            sh, psh, li = _vl.level_shifts(imu.time_s[m], imu.gyro[m],
-                                         imu.accel[m], am, sel=w)
-            if "refused" in li:
+        # Levelling ran inside the path builder; record here what it
+        # reported. The certificate shapes and lines are unchanged.
+        _lv_vqf = path_info.get("level_vqf") if a.level_vqf else None
+        if _lv_vqf is not None:
+            li = _lv_vqf["info"]
+            if not _lv_vqf.get("applied"):
                 cert["level_vqf"] = {k: round(v, 3) for k, v in li.items()
                                      if isinstance(v, (int, float))}
                 cert["level_vqf"]["applied"] = False
@@ -1223,27 +1171,7 @@ def main(argv=None) -> int:
                     cert["pitch_depression_dropped"] = True
                     print("CLI| pitch depression ignored (vqf refused)")
             else:
-                import numpy as _np
-                pt = _np.array([p.t for p in pts])
-                dl = _vl.resample_shifts(pt, imu.time_s[m], sh,
-                                         spec.start)
-                dp = _vl.resample_shifts(pt, imu.time_s[m], psh,
-                                         spec.start)
-                # Slower than the level-smoothing corner, the base
-                # roll is already on the slow trend the level shift
-                # carries, so replace it; faster, add the shift.
-                roll_replace = corner < 1.0 / (2.0 * np.pi
-                                               * _vl.LEVEL_TAU_S)
-                roll_mode = "replace" if roll_replace else "add"
-                pts = [dataclasses.replace(
-                    p, roll=(float(d) if roll_replace
-                             else float(p.roll) + float(d)),
-                    pitch=(float(q)
-                           if a.pitch_aim is None else float(p.pitch)))
-                       for p, d, q in zip(pts, dl, dp)]
-                if a.pitch_depression is not None:
-                    pts = apply_pitch_depression(
-                        pts, dp, a.pitch_depression)
+                roll_mode = _lv_vqf["roll_mode"]
                 cert["level_vqf"] = {k: round(v, 3) for k, v in li.items()}
                 cert["level_vqf"]["applied"] = True
                 cert["level_vqf"]["roll_mode"] = roll_mode
@@ -1282,7 +1210,7 @@ def main(argv=None) -> int:
             from steadycut.ingest.telemetry import read_telemetry as _rt3
             imu_subj = _rt3(str(spec.source), profile=spec.profile)
             _pred_holder = []
-            (pts, n_anchors, aim_coverage, aim_covered,
+            (pts, n_anchors, aim_coverage, _aim_covered,
              subj_lost_spans) = apply_subject_track(
                 pts, a.subject_track, imu_subj, am, offset_ms,
                 start=spec.start, pred_up_out=_pred_holder)
@@ -1324,7 +1252,7 @@ def main(argv=None) -> int:
             from steadycut.ingest.telemetry import read_telemetry as _rt2
             imu_aim = _rt2(str(spec.source), profile=spec.profile)
             _pred_holder = []
-            pts, n_anchors, aim_coverage, aim_covered = (
+            pts, n_anchors, aim_coverage, _aim_covered = (
                 apply_absolute_aim_track(
                     pts, a.absolute_aim_track, imu_aim, am, offset_ms,
                     start=spec.start, pred_up_out=_pred_holder))
@@ -1338,7 +1266,7 @@ def main(argv=None) -> int:
                   f"(world, per-point raw conversion)")
         else:
             aim_coverage = None
-            aim_covered = None
+            _aim_covered = None
             _pred_holder = []
         # level-vqf shifts ran before the aim and are replaced inside
         # coverage; the cert must not claim them there.
@@ -1358,26 +1286,23 @@ def main(argv=None) -> int:
             cert["level"] = {"applied": False,
                              "reason": "replaced by level_vqf"}
         else:
-            from steadycut.ingest.telemetry import read_telemetry
-            from steadycut.stabilization.level import measure_shift
-            axis_map = spec.profile.axis_map if spec.profile is not None else None
-            imu = read_telemetry(str(spec.source), profile=spec.profile)
-            lv = measure_shift(imu, spec.start, spec.duration, axis_map)
-            # Inside absolute-aim coverage the roll slot is already
-            # gravity-levelled per point; the static shift (a view-axis
-            # roll addition) is skipped at those indices -- see
-            # apply_level_shift_outside_coverage.
-            pts = apply_level_shift_outside_coverage(
-                pts, lv["shift_deg"], aim_covered)
-            cert["level"] = {"applied": True, **lv}
-            if aim_coverage is not None:
-                cert["level"]["skipped_in_absolute_aim_coverage"] = True
-                cert["level"]["absolute_aim_coverage_s"] = [
-                    aim_coverage[0], aim_coverage[1]]
-            print(f"CLI| level shift {lv['shift_deg']:+.1f}deg "
-                  f"(|g| {lv['g_norm']:.2f}, {lv['span_s']:.0f}s)"
-                  + (" (skipped inside absolute-aim coverage)"
-                     if aim_coverage is not None else ""))
+            # The static shift already ran in the builder, on every
+            # point, before the aim above: covered rolls were replaced
+            # by the aim without reading the base roll, so the result
+            # matches a skip-inside-coverage application. Only
+            # the certificate and the line remain here, fed by the
+            # builder's record of the shift it measured.
+            lv = path_info.get("level")
+            if lv is not None:
+                cert["level"] = {"applied": True, **lv}
+                if aim_coverage is not None:
+                    cert["level"]["skipped_in_absolute_aim_coverage"] = True
+                    cert["level"]["absolute_aim_coverage_s"] = [
+                        aim_coverage[0], aim_coverage[1]]
+                print(f"CLI| level shift {lv['shift_deg']:+.1f}deg "
+                      f"(|g| {lv['g_norm']:.2f}, {lv['span_s']:.0f}s)"
+                      + (" (skipped inside absolute-aim coverage)"
+                         if aim_coverage is not None else ""))
         # The output is claimed before the first byte is rendered: gyro and
         # 2D stages write a staged file under the lock, then publish()
         # moves it into place, so two renders never publish one file and

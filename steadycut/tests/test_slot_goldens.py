@@ -18,11 +18,11 @@ arithmetic they feed, and both already have their own tests:
 ``framing_pitch`` per policy (passed as --pitch, the manual override
 main() itself accepts) and ``sync_offset_ms`` per window (stubbed
 measure_sync). Everything downstream of those inputs -- build_gyro_
-path per policy corner/yaw/pitch-tau, the level-vqf branch, pitch
-depression, pitch aim, the static level shift, and subject-track
-coverage where present -- is production code exercised end to end.
+path per policy corner/yaw/pitch-tau with its levelling backend, pitch
+aim, and subject-track coverage where present -- is production code
+exercised end to end.
 The render and certificate stages are stubbed exactly as in
-test_cli.py's level-vqf harness; they consume pts, they do not
+test_cli.py's builder-info harness; they consume pts, they do not
 produce them.
 
 Corpus absence is a skip, following the real-window pattern in
