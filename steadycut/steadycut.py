@@ -104,9 +104,9 @@ def build_parser() -> argparse.ArgumentParser:
                          "(gravity-leveling rev2: VQF-predicted body "
                          "gravity through the settled static formula, "
                          "innovation-frozen through turns). Default is "
-                         "the framing policy's: on for mtb_travel, off "
-                         "otherwise; --no-level-vqf forces the static "
-                         "shift")
+                         "the framing policy's: on for mtb_travel and "
+                         "ground, off otherwise; --no-level-vqf forces "
+                         "the static shift")
     ap.add_argument("--pitch-depression", type=float, default=None,
                     metavar="DEG",
                     help="constant elevation offset on the "

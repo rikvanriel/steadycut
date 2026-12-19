@@ -217,8 +217,10 @@ def test_level_vqf_flag_is_tri_state() -> None:
     assert p.parse_args(["--level-vqf"]).level_vqf is True
     assert p.parse_args(["--no-level-vqf"]).level_vqf is False
     from steadycut.framing.policies import policy_for
-    travel, plain = policy_for("mtb_travel"), policy_for("mtb")
+    travel, ground, plain = (policy_for("mtb_travel"), policy_for("ground"),
+                             policy_for("mtb"))
     assert travel is not None and travel.level_vqf is True
+    assert ground is not None and ground.level_vqf is True
     assert plain is not None and plain.level_vqf is False
 
 
@@ -523,6 +525,38 @@ def test_main_mtb_travel_no_level_vqf_selects_the_static_shift(
     """Explicit --no-level-vqf beats the policy default."""
     rc, kwargs, _pts, cert, _expected = _run_main_with_builder_levelling(
         monkeypatch, tmp_path, applied=False, framing="mtb_travel",
+        level_flag="--no-level-vqf", pitch_aim=True)
+    assert rc == 0
+    assert kwargs["level_vqf"] is False
+    assert "level_vqf" not in cert
+
+
+def test_main_ground_levels_by_default(
+        monkeypatch, tmp_path: Path, capsys) -> None:
+    """No level flag under ground: the builder is asked to level.
+
+    The policy default also satisfies --pitch-depression (the harness
+    passes it), the applied certificate is recorded, and the default
+    line prints. The builder is stubbed, as in the tests above. The
+    manual --pitch in the harness keeps the fitted-cue search out of
+    this pin: levelling is what is under test, not cue resolution.
+    """
+    rc, kwargs, _pts, cert, _expected = _run_main_with_builder_levelling(
+        monkeypatch, tmp_path, applied=True, framing="ground",
+        level_flag=None)
+    assert rc == 0
+    assert kwargs["level_vqf"] is True
+    assert cert["level_vqf"]["applied"] is True
+    assert cert["pitch_depression_deg"] == -5.0
+    assert "vqf level on by default (policy ground)" \
+        in capsys.readouterr().out
+
+
+def test_main_ground_no_level_vqf_selects_the_static_shift(
+        monkeypatch, tmp_path: Path) -> None:
+    """Explicit --no-level-vqf beats the ground policy default."""
+    rc, kwargs, _pts, cert, _expected = _run_main_with_builder_levelling(
+        monkeypatch, tmp_path, applied=False, framing="ground",
         level_flag="--no-level-vqf", pitch_aim=True)
     assert rc == 0
     assert kwargs["level_vqf"] is False
