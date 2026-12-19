@@ -98,19 +98,25 @@ def build_parser() -> argparse.ArgumentParser:
                          "of DEG would produce; the two stay mutually "
                          "exclusive). World-fixed tripod pitch, "
                          "frozen yaw trend.")
-    ap.add_argument("--level-vqf", action="store_true",
+    ap.add_argument("--level-vqf", action=argparse.BooleanOptionalAction,
+                    default=None,
                     help="time-varying roll leveling from offlineVQF "
                          "(gravity-leveling rev2: VQF-predicted body "
                          "gravity through the settled static formula, "
-                         "innovation-frozen through turns).")
+                         "innovation-frozen through turns). Default is "
+                         "the framing policy's: on for mtb_travel, off "
+                         "otherwise; --no-level-vqf forces the static "
+                         "shift")
     ap.add_argument("--pitch-depression", type=float, default=None,
                     metavar="DEG",
                     help="constant elevation offset on the "
                          "gravity-levelled pitch from --level-vqf "
                          "(negative looks down, as for --pitch-aim; "
                          "the levelled pitch shifts by DEG instead of "
-                         "being held absolute). Requires --level-vqf "
-                         "and is mutually exclusive with --pitch-aim.")
+                         "being held absolute). Requires levelling "
+                         "(--level-vqf, or a policy that levels by "
+                         "default) and is mutually exclusive with "
+                         "--pitch-aim.")
     ap.add_argument("--job", default=None, metavar="PATH",
                     help="clip-job envelope written by the GUI (versioned "
                          "JSON): supplies every optional flag by argparse "
@@ -452,6 +458,16 @@ def main(argv=None) -> int:
             apply_envelope(a, env, argv if argv is not None else sys.argv[1:])
         except ValueError as exc:
             return refuse(str(exc), "re-export the job from the GUI")
+    # Levelling is policy-owned by default: no explicit flag (argv or
+    # envelope) means follow the framing policy. Resolved here, before
+    # the depression gate below, so a policy that levels by default
+    # also satisfies --pitch-depression.
+    _level_from_policy = False
+    if a.level_vqf is None:
+        _pol = policy_for(a.framing)
+        a.level_vqf = bool(_pol is not None
+                           and getattr(_pol, "level_vqf", False))
+        _level_from_policy = a.level_vqf
     if a.pitch_depression is not None and a.pitch_aim is not None:
         return refuse("--pitch-depression and --pitch-aim are mutually "
                       "exclusive",
@@ -1018,6 +1034,8 @@ def main(argv=None) -> int:
     if pitch_tau is not None:
         print(f"CLI| travel-holder pitch leash {pitch_tau:.1f}s "
               f"(policy {policy.name})")
+    if _level_from_policy:
+        print(f"CLI| vqf level on by default (policy {policy.name})")
     out = Path(a.out) if a.out else Path(f"clip_{int(a.start)}s.mp4")
     from steadycut.job import OutputLocked, claim_out
     try:

@@ -53,7 +53,7 @@ class GuiState:
     preset: str = "medium"
     no_2d: bool = False
     no_level: bool = False
-    level_vqf: bool = False
+    level_vqf: bool | None = None  # None = the framing policy's default
     repair: bool = False
     repair_spans: str | None = None
     camera: str | None = None
@@ -153,6 +153,8 @@ def literal_argv(state: GuiState) -> list[str]:
         argv.append("--no-level")
     if state.level_vqf:
         argv.append("--level-vqf")
+    elif state.level_vqf is False:
+        argv.append("--no-level-vqf")
     if state.image_only:
         argv.append("--image-only")
     if state.stitch != "blend":

@@ -210,6 +210,18 @@ def test_pitch_depression_requires_level_vqf(capsys) -> None:
     assert "--pitch-depression needs --level-vqf" in out
 
 
+def test_level_vqf_flag_is_tri_state() -> None:
+    """No flag means the framing policy's default, not a silent off."""
+    p = build_parser()
+    assert p.parse_args([]).level_vqf is None
+    assert p.parse_args(["--level-vqf"]).level_vqf is True
+    assert p.parse_args(["--no-level-vqf"]).level_vqf is False
+    from steadycut.framing.policies import policy_for
+    travel, plain = policy_for("mtb_travel"), policy_for("mtb")
+    assert travel is not None and travel.level_vqf is True
+    assert plain is not None and plain.level_vqf is False
+
+
 def test_pitch_depression_is_mutually_exclusive_with_pitch_aim(capsys) -> None:
     rc = main(["f.insv", "--start", "0", "--dur", "1", "--level-vqf",
                "--pitch-aim", "-5", "--pitch-depression", "-10"])
@@ -243,7 +255,9 @@ def test_pitch_depression_round_trips_through_the_job_envelope(
 def _run_main_with_builder_levelling(monkeypatch, tmp_path: Path, *,
                                      applied: bool,
                                      degraded: bool = False,
-                                     pitch_aim: bool = False):
+                                     pitch_aim: bool = False,
+                                     framing: str | None = None,
+                                     level_flag: str | None = "--level-vqf"):
     """Run main() to the render call with the builder stubbed.
 
     The stub returns the StabPath the real builder would have built
@@ -359,10 +373,15 @@ def _run_main_with_builder_levelling(monkeypatch, tmp_path: Path, *,
     out = tmp_path / "o.mp4"
     pitch_flags = (["--pitch-aim", "-5"] if pitch_aim
                    else ["--pitch-depression", "-5"])
-    rc = main([str(src), "--start", "10", "--dur", "5",
-               "--out", str(out), "--level-vqf",
-               "--pitch", "-10", *pitch_flags,
-               "--stitch", "legacy", "--no-2d"])
+    argv = [str(src), "--start", "10", "--dur", "5",
+            "--out", str(out),
+            *(["--level-vqf"] if level_flag == "--level-vqf"
+              else ["--no-level-vqf"] if level_flag else []),
+            "--pitch", "-10", *pitch_flags,
+            "--stitch", "legacy", "--no-2d"]
+    if framing is not None:
+        argv += ["--framing", framing]
+    rc = main(argv)
     cert_path = out.with_suffix(".cert.json")
     cert = json.loads(cert_path.read_text()) if cert_path.exists() else {}
     # Applied: levelled pitches plus the depression the Aim pitch
@@ -478,3 +497,44 @@ def test_main_reports_a_dropped_depression_when_the_builder_refuses(
     assert "pitch_depression_deg" not in cert
     assert [p.pitch for p in pts] == expected
     assert [p.roll for p in pts] == [1.0, -0.75, 2.5, -2.5]
+
+
+def test_main_mtb_travel_levels_by_default(
+        monkeypatch, tmp_path: Path, capsys) -> None:
+    """No level flag under mtb_travel: the builder is asked to level.
+
+    The policy default also satisfies --pitch-depression (the harness
+    passes it), the applied certificate is recorded, and the default
+    line prints. The builder is stubbed, as in the tests above.
+    """
+    rc, kwargs, _pts, cert, _expected = _run_main_with_builder_levelling(
+        monkeypatch, tmp_path, applied=True, framing="mtb_travel",
+        level_flag=None)
+    assert rc == 0
+    assert kwargs["level_vqf"] is True
+    assert cert["level_vqf"]["applied"] is True
+    assert cert["pitch_depression_deg"] == -5.0
+    assert "vqf level on by default (policy mtb_travel)" \
+        in capsys.readouterr().out
+
+
+def test_main_mtb_travel_no_level_vqf_selects_the_static_shift(
+        monkeypatch, tmp_path: Path) -> None:
+    """Explicit --no-level-vqf beats the policy default."""
+    rc, kwargs, _pts, cert, _expected = _run_main_with_builder_levelling(
+        monkeypatch, tmp_path, applied=False, framing="mtb_travel",
+        level_flag="--no-level-vqf", pitch_aim=True)
+    assert rc == 0
+    assert kwargs["level_vqf"] is False
+    assert "level_vqf" not in cert
+
+
+def test_main_default_policy_stays_unlevelled_without_a_flag(
+        monkeypatch, tmp_path: Path) -> None:
+    """No flag under the default policy: unlevelled, as before."""
+    rc, kwargs, _pts, cert, _expected = _run_main_with_builder_levelling(
+        monkeypatch, tmp_path, applied=False, level_flag=None,
+        pitch_aim=True)
+    assert rc == 0
+    assert kwargs["level_vqf"] is False
+    assert "level_vqf" not in cert
