@@ -26,6 +26,29 @@ class PathPoint:
     fov: float = 100.0
 
 
+@dataclass(frozen=True)
+class StabPath:
+    """Stabilisation corrections for a clip, with no framing in them.
+
+    Each point's yaw/pitch/roll is the gyro correction only; in
+    particular the pitch correction does NOT carry a framing pitch.
+    Framing enters when slots are composed from this path (see
+    compose_slots in steadycut.core.pipeline). Iterable and indexable
+    like the point sequence it wraps, so existing consumers that read
+    t/yaw/pitch/roll off the points keep working.
+    """
+    points: tuple[PathPoint, ...] = ()
+
+    def __iter__(self):
+        return iter(self.points)
+
+    def __len__(self):
+        return len(self.points)
+
+    def __getitem__(self, index):
+        return self.points[index]
+
+
 def _zero_phase_lowpass(x: np.ndarray, window: int) -> np.ndarray:
     """Smooth with a symmetric kernel.
 

@@ -32,7 +32,8 @@ import cv2
 import numpy as np
 import pytest
 
-from steadycut.core.pipeline import ClipSpec, build_gyro_path, render_path
+from steadycut.core.pipeline import (
+    ClipSpec, build_gyro_path, compose_slots, render_path)
 from steadycut.framing.path_optimizer import Constraints, solve
 from steadycut.framing.sky_bound import grid, share_fn, sky_mask
 from steadycut.ingest.cameras import registry
@@ -76,7 +77,8 @@ def test_the_optimiser_preserves_the_gyro_path_on_real_footage(tmp_path):
     kept every metric that counts improvement while discarding the stabilisation.
     """
     spec = _spec()
-    base_pts = build_gyro_path(spec, stamp_offset_ms=40.0)
+    base_pts = compose_slots(build_gyro_path(spec, stamp_offset_ms=40.0),
+                             spec.framing_pitch)
     base = np.array([p.pitch for p in base_pts])
     times = np.array([p.t for p in base_pts])
     assert np.abs(np.diff(base)).max() > 0.05, "the base path must vary to test this"
@@ -145,7 +147,8 @@ def test_a_framing_correction_changes_the_delivered_frame(tmp_path):
     nothing in the unit suite can see that.
     """
     spec = _spec()
-    base_pts = build_gyro_path(spec, stamp_offset_ms=40.0)
+    base_pts = compose_slots(build_gyro_path(spec, stamp_offset_ms=40.0),
+                             spec.framing_pitch)
     base = np.array([p.pitch for p in base_pts])
     times = np.array([p.t for p in base_pts])
 

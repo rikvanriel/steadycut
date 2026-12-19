@@ -1009,7 +1009,8 @@ def test_real_x4_render_path_roll_gate():
         pytest.skip("set STEADYCUT_TEST_REAL_X4_DIR to the X4 ski tree")
     from scipy.ndimage import median_filter
 
-    from steadycut.core.pipeline import ClipSpec, build_gyro_path
+    from steadycut.core.pipeline import (
+        ClipSpec, build_gyro_path, compose_slots)
     from steadycut.framing.subject_coords import (
         apply_absolute_aim, body_attitudes, body_dir_to_world_dir,
         sample_attitude, view_matrix, _quat_to_mat)
@@ -1043,7 +1044,8 @@ def test_real_x4_render_path_roll_gate():
                         fov=float(prof.max_useful_hfov["4:3"]),
                         size=(480, 360), profile=prof,
                         stitch=StitchSpec(method="blend"))
-        base = build_gyro_path(spec, stamp_offset_ms=off)
+        base = compose_slots(build_gyro_path(spec, stamp_offset_ms=off),
+                             spec.framing_pitch)
         anchors = [(0.0, 0.0, -12.0), (dur, 0.0, -12.0)]
         cand, _n, _cov, covered = _apply_world_aim_anchors(
             list(base), anchors, imu, am, off, start=seg)

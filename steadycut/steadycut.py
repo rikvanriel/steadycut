@@ -581,7 +581,7 @@ def measure_camera(source, start, ident, hint, tmp) -> dict:
 
 def main(argv=None) -> int:
     from steadycut.core.pipeline import (
-        ClipSpec, build_gyro_path, correlate, far_field_score,
+        ClipSpec, build_gyro_path, compose_slots, correlate, far_field_score,
         gyro_pitch_per_frame, hybrid_correct, measure_sync, plate_scale,
         render_constant, render_path, roll_score, stabilize_image_only,
         track_far)
@@ -1176,6 +1176,12 @@ def main(argv=None) -> int:
                               corner_hz=corner, yaw_corner_hz=yaw_corner,
                               yaw_adaptive_hz=yaw_adaptive,
                               pitch_tau_s=pitch_tau, out_info=path_info)
+        # Compose the framing pitch into the slots here, before the
+        # level-vqf branch below: that branch replaces the pitch slot
+        # with the levelled pitch q, discarding the framing pitch
+        # composed here. Composing only after it would add
+        # the framing pitch back on top of q.
+        pts = compose_slots(pts, spec.framing_pitch)
         if "world_path" in path_info:
             cert["world_path"] = path_info["world_path"]
             wp = path_info["world_path"]

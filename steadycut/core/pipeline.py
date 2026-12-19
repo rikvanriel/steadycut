@@ -26,6 +26,7 @@ from numpy.lib.stride_tricks import sliding_window_view
 
 if TYPE_CHECKING:
     from steadycut.ingest.cameras.profiles import CameraProfile
+    from steadycut.stabilization.path import StabPath
 
 
 @dataclass(frozen=True)
@@ -417,7 +418,10 @@ def build_gyro_path(spec: ClipSpec, stamp_offset_ms: float = 0.0,
                     corner_hz: float = 0.15, drift_ppm: float = 0.0,
                     drift_ref_s: float = 0.0, yaw_corner_hz=None,
                     yaw_adaptive_hz=None, pitch_tau_s=None, out_info=None):
-    """Stabilisation path for a clip: gyro correction + framing, thinned.
+    """Stabilisation corrections for a clip, thinned. Framing pitch is
+    NOT applied here: the returned StabPath carries the gyro correction
+    only, and compose_slots adds the framing pitch when the renderer
+    slots are built.
 
     corner_hz 0.15 is the MEASURED production default (see correction_axes);
     it lives here as well as on the CLI flag so that a tool calling this
@@ -443,7 +447,7 @@ def build_gyro_path(spec: ClipSpec, stamp_offset_ms: float = 0.0,
     """
     from steadycut.ingest.telemetry import read_telemetry
     from steadycut.stabilization import orientation as O
-    from steadycut.stabilization.path import PathPoint, thin
+    from steadycut.stabilization.path import PathPoint, StabPath, thin
     imu = read_telemetry(str(spec.source), profile=spec.profile)
     base = imu.time_s - spec.start
     shift = (stamp_offset_ms
@@ -477,17 +481,34 @@ def build_gyro_path(spec: ClipSpec, stamp_offset_ms: float = 0.0,
                                            yaw_tau_s=yaw_tau)
     if out_info is not None and world_info is not None:
         out_info["world_path"] = world_info
-    from steadycut.render.reframe import ControlPoint
-    from steadycut.stabilization.path import PathPoint, thin
-    raw = [PathPoint(t=float(tt), yaw=float(y),
-                     pitch=float(p) + spec.framing_pitch, roll=float(r),
-                     fov=spec.fov)
+    raw = [PathPoint(t=float(tt), yaw=float(y), pitch=float(p),
+                     roll=float(r), fov=spec.fov)
            for tt, y, p, r in zip(tw, qy, qp, qr)]
-    # PathPoint and ControlPoint share the shape; thin selects by time only,
-    # and the render boundary takes ControlPoint. Unifying the two types is
-    # recorded debt, not done here.
-    return [ControlPoint(t=q.t, yaw=q.yaw, pitch=q.pitch, roll=q.roll,
-                         fov=q.fov) for q in thin(raw, 0.05)]
+    # PathPoint and ControlPoint share the shape; thin selects by time
+    # only, so dropping the framing pitch from the pitch slot here
+    # cannot change which points survive. The renderer boundary takes
+    # ControlPoint, built by compose_slots at compose time.
+    return StabPath(tuple(thin(raw, 0.05)))
+
+
+def compose_slots(stab_path: StabPath, framing_pitch: float):
+    """Renderer slots from a StabPath: correction pitch plus framing pitch.
+
+    This is the one place the framing pitch enters the slot pitch, and
+    the only slot a StabPath does not already carry. Yaw, roll, t and
+    fov pass through unchanged.
+
+    Ordering matters for one caller: a branch that REPLACES the pitch
+    slot afterwards (the level-vqf branch writes pitch=q) must run
+    after this compose, so the framing pitch composed here is the one
+    it discards. Composing after such a replacement would add the
+    framing pitch back on top of a pitch that deliberately dropped it.
+    """
+    from steadycut.render.reframe import ControlPoint
+    return [ControlPoint(t=q.t, yaw=q.yaw,
+                         pitch=float(q.pitch) + float(framing_pitch),
+                         roll=q.roll, fov=q.fov)
+            for q in stab_path]
 
 
 def fit_drift(points: list[tuple[float, float]]) -> tuple[float, float]:

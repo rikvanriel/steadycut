@@ -16,7 +16,8 @@ from steadycut.ingest.cameras.profiles import AxisMap
 # so a test that exercises the path must supply one.
 X4M = replace(X4, axis_map=AxisMap(yaw=(1, -1), pitch=(2, -1), roll=(0, -1)))
 from steadycut.ingest.telemetry import Telemetry
-from steadycut.core.pipeline import ClipSpec, build_gyro_path, gyro_pitch_per_frame
+from steadycut.core.pipeline import (
+    ClipSpec, build_gyro_path, compose_slots, gyro_pitch_per_frame)
 from steadycut.render.reframe import build_command_file
 
 
@@ -43,7 +44,14 @@ def test_profile_path_and_commands_agree(monkeypatch) -> None:
                     framing_pitch=-12.0, profile=X4M)
     pts = build_gyro_path(spec)
     assert len(pts) > 10
-    # Pitch carries the framing offset; the correction itself rides yaw.
+    # The StabPath carries the correction only (the pitch column is
+    # silent in this telemetry, so its median sits at zero); composing
+    # with the framing pitch gives the slots the renderer consumes.
+    median_corr_pitch = float(np.median([p.pitch for p in pts]))
+    assert abs(median_corr_pitch) < 2.0
+    pts = compose_slots(pts, spec.framing_pitch)
+    # Composed pitch carries the framing offset; the correction itself
+    # rides yaw.
     median_pitch = float(np.median([p.pitch for p in pts]))
     assert abs(median_pitch - (-12.0)) < 2.0
     exc_yaw = max(abs(p.yaw) for p in pts)
@@ -52,6 +60,31 @@ def test_profile_path_and_commands_agree(monkeypatch) -> None:
     # And the path converts to a real sendcmd file.
     txt = build_command_file(pts, fps=30.0)
     assert "v360@view yaw" in txt and "v360@view h_fov" in txt
+
+
+def test_stab_path_carries_the_correction_without_the_framing_pitch(
+        monkeypatch) -> None:
+    """build_gyro_path returns corrections; framing pitch composes in.
+
+    With a nonzero framing pitch on the spec, the StabPath pitch must
+    still be the bare correction (median ~0 on this silent pitch
+    column, not ~-12), and compose_slots must add the framing pitch
+    exactly once, changing no other slot. This fails on a builder that
+    still folds the framing pitch in: its StabPath median reads -12.
+    """
+    from steadycut.stabilization.path import StabPath
+    _patch_telemetry(monkeypatch)
+    spec = ClipSpec(source="fake.insv", start=1.0, duration=2.0,
+                    framing_pitch=-12.0, profile=X4M)
+    stab = build_gyro_path(spec)
+    assert isinstance(stab, StabPath)
+    assert abs(float(np.median([p.pitch for p in stab]))) < 2.0
+    slots = compose_slots(stab, spec.framing_pitch)
+    assert len(slots) == len(stab)
+    for s, q in zip(slots, stab):
+        assert s.t == q.t and s.yaw == q.yaw and s.roll == q.roll
+        assert s.fov == q.fov
+        assert s.pitch == q.pitch + spec.framing_pitch
 
 
 def test_permuted_map_moves_the_channels(monkeypatch) -> None:

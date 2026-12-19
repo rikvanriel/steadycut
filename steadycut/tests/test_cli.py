@@ -455,7 +455,9 @@ def test_pitch_depression_dropped_is_reported_when_level_vqf_refuses(
 
     Both halves are pinned: the CLI line a user sees, and the
     certificate key a later reader sees -- with no applied-depression
-    key beside them, and the path's pitch untouched.
+    key beside them, and the path's pitch untouched by the refused
+    branch (the stub correction 99 plus the harness framing pitch -10,
+    composed before the branch runs).
     """
     rc, pts, cert, _ = _run_main_through_level_vqf(
         monkeypatch, tmp_path, refused=True)
@@ -465,4 +467,25 @@ def test_pitch_depression_dropped_is_reported_when_level_vqf_refuses(
     assert cert["pitch_depression_dropped"] is True
     assert "pitch_depression_deg" not in cert
     assert cert["level_vqf"]["applied"] is False
-    assert [p.pitch for p in pts] == [99.0] * 4
+    assert [p.pitch for p in pts] == [89.0] * 4
+
+
+def test_applied_level_vqf_discards_the_nonzero_framing_pitch(
+        monkeypatch, tmp_path: Path) -> None:
+    """Applied level-vqf writes pitch=q, discarding the framing pitch.
+
+    The harness passes --pitch -10, so the slots composed before the
+    level-vqf branch carry framing pitch -10. The branch replaces the
+    pitch slot with the levelled pitch q: the rendered pitches are
+    exactly q, not q-10. Composing the framing pitch after the branch
+    (instead of before it) would put q-10 here and fail. This
+    preserves the behaviour from before the StabPath split, where the
+    builder's framing pitch was likewise discarded by pitch=q; whether
+    framing pitch and depression should merge instead is a later,
+    deliberate change, not this one.
+    """
+    rc, pts, cert, (qs, _dl, _base_roll) = _run_main_through_level_vqf(
+        monkeypatch, tmp_path, refused=False, depression=None)
+    assert rc == 0
+    assert cert["level_vqf"]["applied"] is True
+    assert [p.pitch for p in pts] == pytest.approx(list(qs))
