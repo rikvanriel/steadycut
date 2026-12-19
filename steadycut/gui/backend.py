@@ -48,6 +48,7 @@ class GuiState:
     pitch: float | None = None
     yaw_bias: float = 0.0
     pitch_aim: float | None = None
+    pitch_depression: float | None = None
     stitch: str = "blend"
     preset: str = "medium"
     no_2d: bool = False
@@ -84,6 +85,7 @@ def state_to_render_args(state: GuiState) -> dict:
         "image_only": state.image_only,
         "yaw_bias": float(state.yaw_bias),
         "pitch_aim": state.pitch_aim,
+        "pitch_depression": state.pitch_depression,
         "level_vqf": state.level_vqf,
         "yaw_bias_track": state.yaw_bias_track,
     }
@@ -171,6 +173,8 @@ def literal_argv(state: GuiState) -> list[str]:
         argv += ["--yaw-bias", repr(float(state.yaw_bias))]
     if state.pitch_aim is not None:
         argv += ["--pitch-aim", repr(float(state.pitch_aim))]
+    if state.pitch_depression is not None:
+        argv += ["--pitch-depression", repr(float(state.pitch_depression))]
     if state.yaw_bias_track:
         argv += ["--yaw-bias-track", state.yaw_bias_track]
     return argv

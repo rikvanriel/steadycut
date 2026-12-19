@@ -95,6 +95,14 @@ def build_parser() -> argparse.ArgumentParser:
                          "(gravity-leveling rev2: VQF-predicted body "
                          "gravity through the settled static formula, "
                          "innovation-frozen through turns).")
+    ap.add_argument("--pitch-depression", type=float, default=None,
+                    metavar="DEG",
+                    help="constant elevation offset on the "
+                         "gravity-levelled pitch from --level-vqf "
+                         "(negative looks down, as for --pitch-aim; "
+                         "the levelled pitch shifts by DEG instead of "
+                         "being held absolute). Requires --level-vqf "
+                         "and is mutually exclusive with --pitch-aim.")
     ap.add_argument("--job", default=None, metavar="PATH",
                     help="clip-job envelope written by the GUI (versioned "
                          "JSON): supplies every optional flag by argparse "
@@ -163,6 +171,24 @@ def apply_yaw_bias_track(pts, track_path):
     return ([dataclasses.replace(p, yaw=float(p.yaw)
                                  + lerp_bias_anchors(anchors, p.t))
              for p in pts], len(anchors))
+
+
+def apply_pitch_depression(pts, pitch_shifts, depression_deg):
+    """Set pitch slots to the levelled pitch shift plus a constant offset.
+
+    `pitch_shifts` is the per-point gravity pitch from the VQF leveller
+    (the `q` the level-vqf branch writes when no absolute aim is
+    given). The offset is constant, so the levelled pitch keeps its
+    time variation and only its elevation moves: negative looks down
+    and positive looks up, the same sign as the absolute pitch slot
+    `--pitch-aim` writes. `depression_deg` of None (the flag was not
+    passed) is a zero offset, i.e. exactly the levelled pitch.
+    """
+    import dataclasses
+
+    offset = 0.0 if depression_deg is None else float(depression_deg)
+    return [dataclasses.replace(p, pitch=float(q) + offset)
+            for p, q in zip(pts, pitch_shifts)]
 
 
 def horizon_lock_enabled(aim_coverage, no_lock_env):
@@ -576,6 +602,15 @@ def main(argv=None) -> int:
             apply_envelope(a, env, argv if argv is not None else sys.argv[1:])
         except ValueError as exc:
             return refuse(str(exc), "re-export the job from the GUI")
+    if a.pitch_depression is not None and a.pitch_aim is not None:
+        return refuse("--pitch-depression and --pitch-aim are mutually "
+                      "exclusive",
+                      "pass --level-vqf --pitch-depression DEG alone, "
+                      "or --pitch-aim DEG alone")
+    if a.pitch_depression is not None and not a.level_vqf:
+        return refuse("--pitch-depression needs --level-vqf",
+                      "add --level-vqf: the depression is a constant "
+                      "offset on the gravity-levelled pitch")
     if (a.job is None and a.source is None and a.start is None
             and a.dur is None and not a.check):
         # Bare `steadycut`: no window, no job, nothing to validate --
@@ -1178,6 +1213,9 @@ def main(argv=None) -> int:
                 cert["level_vqf"]["applied"] = False
                 cert["level_vqf"]["reason"] = li["refused"]
                 print(f"CLI| vqf level REFUSED ({li['refused']})")
+                if a.pitch_depression is not None:
+                    cert["pitch_depression_dropped"] = True
+                    print("CLI| pitch depression ignored (vqf refused)")
             else:
                 import numpy as _np
                 pt = _np.array([p.t for p in pts])
@@ -1190,11 +1228,21 @@ def main(argv=None) -> int:
                     pitch=(float(q)
                            if a.pitch_aim is None else float(p.pitch)))
                        for p, d, q in zip(pts, dl, dp)]
+                if a.pitch_depression is not None:
+                    pts = apply_pitch_depression(
+                        pts, dp, a.pitch_depression)
                 cert["level_vqf"] = {k: round(v, 3) for k, v in li.items()}
                 cert["level_vqf"]["applied"] = True
                 cert["level_vqf"]["static_skipped"] = True
+                if a.pitch_depression is not None:
+                    cert["pitch_depression_deg"] = float(
+                        a.pitch_depression)
                 print(f"CLI| vqf level p95 {li['shift_p95']:+.1f}deg "
                       f"turn_frac {li['turn_frac']:.2f}")
+                if a.pitch_depression is not None:
+                    print(f"CLI| pitch depression "
+                          f"{float(a.pitch_depression):+.1f}deg "
+                          f"(constant offset on the levelled pitch)")
         if a.pitch_aim is not None:
             import dataclasses
             pts = [dataclasses.replace(p, pitch=float(a.pitch_aim))

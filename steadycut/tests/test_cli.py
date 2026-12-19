@@ -200,3 +200,225 @@ def test_no_function_local_numpy_shadow():
                         if (a.asname or a.name.split(".")[0]) in mod_imports:
                             bad.append(f"{n.name}:{x.lineno}")
     assert not bad, bad
+
+
+def test_pitch_depression_offset_is_constant_over_swinging_pitch() -> None:
+    """Slot pitch minus levelled pitch is the depression, at every swing.
+
+    The levelled pitch (`q`) carries the camera's +-20 deg swing; the
+    depression must ride on it as a constant, never replace it with an
+    absolute aim. Other slots pass through untouched.
+    """
+    import math
+
+    from steadycut.stabilization.path import PathPoint
+    from steadycut.steadycut import apply_pitch_depression
+
+    qs = [20.0 * math.sin(i * 0.7) for i in range(25)]
+    assert max(qs) > 19.0 and min(qs) < -19.0  # the swing really swings
+    pts = [PathPoint(t=i * 0.25, yaw=3.0 * i, pitch=99.0,
+                     roll=-2.0 * i, fov=140.0) for i in range(len(qs))]
+    for deg in (0.0, -5.0, -10.0):
+        out = apply_pitch_depression(pts, qs, deg)
+        assert [p.pitch - q for p, q in zip(out, qs)] == \
+            pytest.approx([deg] * len(qs))
+        assert [(p.t, p.yaw, p.roll, p.fov) for p in out] == \
+               [(p.t, p.yaw, p.roll, p.fov) for p in pts]
+
+
+def test_pitch_depression_default_is_the_levelled_pitch_unchanged() -> None:
+    """No flag (None) and an explicit zero both pin pitch == q exactly."""
+    from steadycut.stabilization.path import PathPoint
+    from steadycut.steadycut import apply_pitch_depression
+
+    assert build_parser().parse_args(
+        ["f.insv", "--start", "1", "--dur", "2"]).pitch_depression is None
+    qs = [-20.0, -7.5, 0.0, 12.25, 20.0]
+    pts = [PathPoint(t=float(i)) for i in range(len(qs))]
+    for deg in (None, 0.0):
+        out = apply_pitch_depression(pts, qs, deg)
+        assert [p.pitch for p in out] == qs
+
+
+def test_pitch_depression_requires_level_vqf(capsys) -> None:
+    rc = main(["f.insv", "--start", "0", "--dur", "1",
+               "--pitch-depression", "-5"])
+    assert rc == 2
+    out = capsys.readouterr().out
+    assert "--pitch-depression needs --level-vqf" in out
+
+
+def test_pitch_depression_is_mutually_exclusive_with_pitch_aim(capsys) -> None:
+    rc = main(["f.insv", "--start", "0", "--dur", "1", "--level-vqf",
+               "--pitch-aim", "-5", "--pitch-depression", "-10"])
+    assert rc == 2
+    out = capsys.readouterr().out
+    assert "mutually exclusive" in out
+    assert "--pitch-aim" in out and "--pitch-depression" in out
+
+
+def test_pitch_depression_round_trips_through_the_job_envelope(
+        tmp_path: Path) -> None:
+    """Literal argv and a --job envelope carry the same depression value."""
+    from steadycut.job import ENVELOPE_KEYS, apply_envelope, load_envelope, \
+        write_envelope
+
+    assert "pitch_depression" in ENVELOPE_KEYS
+    src = tmp_path / "f.insv"
+    src.write_bytes(b"\x00" * 64)
+    literal = build_parser().parse_args(
+        [str(src), "--start", "10", "--dur", "5", "--level-vqf",
+         "--pitch-depression", "-5"])
+    write_envelope(tmp_path / "j.json", dict(vars(literal)))
+    argv = [str(src), "--start", "10", "--dur", "5",
+            "--job", str(tmp_path / "j.json")]
+    ns = build_parser().parse_args(argv)
+    apply_envelope(ns, load_envelope(tmp_path / "j.json"), argv)
+    assert ns.pitch_depression == literal.pitch_depression == -5.0
+    assert ns.level_vqf == literal.level_vqf is True
+
+
+def _run_main_through_level_vqf(monkeypatch, tmp_path: Path, *,
+                                refused: bool):
+    """Run main() to the render call with the hardware stages stubbed.
+
+    The gyro path, telemetry and leveller are fakes with known shifts;
+    the path handed to the renderer is captured and the certificate
+    main() writes is read back. Returns (rc, captured pts, cert,
+    (pitch shifts, roll shifts)).
+    """
+    import contextlib
+    import json
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    import steadycut.steadycut as S
+    from steadycut.render import reframe as _rf
+    from steadycut.stabilization.path import PathPoint
+
+    pitch_q = np.array([-20.0, -7.5, 0.0, 12.25])
+    roll_d = np.array([1.0, 2.0, 3.0, 4.0])
+    base_pts = [PathPoint(t=10.0 + i, pitch=99.0, fov=140.0)
+                for i in range(4)]
+    imu = SimpleNamespace(time_s=np.linspace(0.0, 30.0, 301),
+                          gyro=np.zeros((301, 3)),
+                          accel=np.zeros((301, 3)))
+    profile = SimpleNamespace(
+        model="testcam", capabilities={"gyro_stabilize"},
+        prestabilized_default=False,
+        axis_map=SimpleNamespace(gyro=[1, 0, 0], accel=[0, 1, 0]),
+        max_useful_hfov={"4:3": 160.0, "9:16": 120.0})
+    captured: dict = {}
+
+    def fake_level_shifts(*args, **kwargs):
+        if refused:
+            return roll_d, pitch_q, {"refused": "stubbed refusal"}
+        return roll_d, pitch_q, {"shift_p95": 2.5, "turn_frac": 0.25}
+
+    def fake_resample(path_t, imu_t, shifts, start):
+        return pitch_q if shifts is pitch_q else roll_d
+
+    @contextlib.contextmanager
+    def fake_claim(out):
+        yield tmp_path / "staged.mp4"
+
+    monkeypatch.setattr(
+        "steadycut.ingest.cameras.registry.identify",
+        lambda *a, **k: {"status": "ok", "via": "test",
+                         "model": "testcam", "serial": None,
+                         "profile": profile})
+    monkeypatch.setattr("steadycut.core.profiles.load_for",
+                        lambda source: None)
+    monkeypatch.setattr(
+        "steadycut.core.pipeline.measure_sync",
+        lambda spec, **k: SimpleNamespace(lag_ms=0.0, r_best=0.9,
+                                          r_thresh=0.1))
+    monkeypatch.setattr("steadycut.core.pipeline.build_gyro_path",
+                        lambda spec, **k: list(base_pts))
+    monkeypatch.setattr("steadycut.ingest.telemetry.read_telemetry",
+                        lambda source, profile=None: imu)
+    monkeypatch.setattr("steadycut.stabilization.vqf_level.level_shifts",
+                        fake_level_shifts)
+    monkeypatch.setattr(
+        "steadycut.stabilization.vqf_level.resample_shifts",
+        fake_resample)
+    monkeypatch.setattr(
+        "steadycut.stabilization.level.measure_shift",
+        lambda *a, **k: {"shift_deg": 0.5, "g_norm": 1.0, "span_s": 5.0})
+    monkeypatch.setattr(
+        "steadycut.core.pipeline.render_path",
+        lambda spec, pts, staged, **k: captured.update(pts=list(pts)))
+    monkeypatch.setattr("steadycut.job.claim_out", fake_claim)
+    monkeypatch.setattr(S, "publish", lambda staged, out: None)
+    monkeypatch.setattr(_rf.render, "stitch_record",
+                        {"method": "legacy"}, raising=False)
+    monkeypatch.setattr(
+        "steadycut.core.pipeline.track_far",
+        lambda out: SimpleNamespace(deltas=np.zeros((4, 2))))
+    monkeypatch.setattr("steadycut.core.pipeline.gyro_pitch_per_frame",
+                        lambda *a, **k: np.zeros(4))
+    monkeypatch.setattr("steadycut.core.pipeline.correlate",
+                        lambda pr, dy: 0.0)
+    monkeypatch.setattr("steadycut.core.pipeline.plate_scale",
+                        lambda fov: (1.0, 1.0))
+    monkeypatch.setattr("steadycut.core.pipeline.render_constant",
+                        lambda *a, **k: None)
+    monkeypatch.setattr(
+        "steadycut.core.pipeline.far_field_score",
+        lambda *a, **k: {"jitter_px": 1.0, "rms_px": 2.0})
+    monkeypatch.setattr(
+        "steadycut.core.pipeline.roll_score",
+        lambda *a, **k: {"mean_abs_deg_per_frame": 0.0,
+                         "rms_deg_per_frame": 0.0})
+    monkeypatch.setattr("steadycut.metrics.level.level_score",
+                        lambda out: {})
+
+    src = tmp_path / "f.insv"
+    src.write_bytes(b"\x00" * 64)
+    out = tmp_path / "o.mp4"
+    rc = main([str(src), "--start", "10", "--dur", "5",
+               "--out", str(out), "--level-vqf",
+               "--pitch-depression", "-5", "--pitch", "-10",
+               "--stitch", "legacy", "--no-2d"])
+    cert_path = out.with_suffix(".cert.json")
+    cert = json.loads(cert_path.read_text()) if cert_path.exists() else {}
+    return rc, captured.get("pts", []), cert, (pitch_q, roll_d)
+
+
+def test_level_vqf_branch_applies_pitch_depression(monkeypatch,
+                                                   tmp_path: Path) -> None:
+    """End to end: the rendered path carries q + DEG, not just q.
+
+    The unit tests pin the offset function itself; this pins the
+    wiring -- that the level-vqf branch of main() applies it to the
+    path it renders. Without that application the pitches below are
+    exactly q and this fails.
+    """
+    rc, pts, cert, (qs, dl) = _run_main_through_level_vqf(
+        monkeypatch, tmp_path, refused=False)
+    assert rc == 0
+    assert [p.pitch for p in pts] == pytest.approx(list(qs - 5.0))
+    assert [p.roll for p in pts] == pytest.approx(list(dl))
+    assert cert["pitch_depression_deg"] == -5.0
+    assert cert["level_vqf"]["applied"] is True
+    assert "pitch_depression_dropped" not in cert
+
+
+def test_pitch_depression_dropped_is_reported_when_level_vqf_refuses(
+        monkeypatch, tmp_path: Path, capsys) -> None:
+    """A refused leveller says the requested depression was dropped.
+
+    Both halves are pinned: the CLI line a user sees, and the
+    certificate key a later reader sees -- with no applied-depression
+    key beside them, and the path's pitch untouched.
+    """
+    rc, pts, cert, _ = _run_main_through_level_vqf(
+        monkeypatch, tmp_path, refused=True)
+    assert rc == 0
+    assert "pitch depression ignored (vqf refused)" in \
+        capsys.readouterr().out
+    assert cert["pitch_depression_dropped"] is True
+    assert "pitch_depression_deg" not in cert
+    assert cert["level_vqf"]["applied"] is False
+    assert [p.pitch for p in pts] == [99.0] * 4
