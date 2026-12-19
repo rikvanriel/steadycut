@@ -279,13 +279,15 @@ def test_pitch_depression_round_trips_through_the_job_envelope(
 
 
 def _run_main_through_level_vqf(monkeypatch, tmp_path: Path, *,
-                                refused: bool):
+                                refused: bool, framing: str = "mtb",
+                                extra_argv=(), depression=-5.0):
     """Run main() to the render call with the hardware stages stubbed.
 
     The gyro path, telemetry and leveller are fakes with known shifts;
     the path handed to the renderer is captured and the certificate
-    main() writes is read back. Returns (rc, captured pts, cert,
-    (pitch shifts, roll shifts)).
+    main() writes is read back. `depression` of None omits
+    --pitch-depression. Returns (rc, captured pts, cert,
+    (pitch shifts, roll shifts, base rolls)).
     """
     import contextlib
     import json
@@ -299,8 +301,12 @@ def _run_main_through_level_vqf(monkeypatch, tmp_path: Path, *,
 
     pitch_q = np.array([-20.0, -7.5, 0.0, 12.25])
     roll_d = np.array([1.0, 2.0, 3.0, 4.0])
-    base_pts = [PathPoint(t=10.0 + i, pitch=99.0, fov=140.0)
-                for i in range(4)]
+    # Nonzero, mixed-sign base rolls: replace (roll == dl) differs
+    # from add (roll == base + dl) at every point.
+    base_roll = np.array([0.5, -1.25, 2.0, -3.0])
+    base_pts = [PathPoint(t=10.0 + i, pitch=99.0, roll=float(r),
+                          fov=140.0)
+                for i, r in enumerate(base_roll)]
     imu = SimpleNamespace(time_s=np.linspace(0.0, 30.0, 301),
                           gyro=np.zeros((301, 3)),
                           accel=np.zeros((301, 3)))
@@ -377,13 +383,16 @@ def _run_main_through_level_vqf(monkeypatch, tmp_path: Path, *,
     src = tmp_path / "f.insv"
     src.write_bytes(b"\x00" * 64)
     out = tmp_path / "o.mp4"
-    rc = main([str(src), "--start", "10", "--dur", "5",
-               "--out", str(out), "--level-vqf",
-               "--pitch-depression", "-5", "--pitch", "-10",
-               "--stitch", "legacy", "--no-2d"])
+    argv = [str(src), "--start", "10", "--dur", "5",
+            "--out", str(out), "--level-vqf",
+            "--framing", framing, "--pitch", "-10",
+            "--stitch", "legacy", "--no-2d", *extra_argv]
+    if depression is not None:
+        argv += ["--pitch-depression", str(depression)]
+    rc = main(argv)
     cert_path = out.with_suffix(".cert.json")
     cert = json.loads(cert_path.read_text()) if cert_path.exists() else {}
-    return rc, captured.get("pts", []), cert, (pitch_q, roll_d)
+    return rc, captured.get("pts", []), cert, (pitch_q, roll_d, base_roll)
 
 
 def test_level_vqf_branch_applies_pitch_depression(monkeypatch,
@@ -395,14 +404,49 @@ def test_level_vqf_branch_applies_pitch_depression(monkeypatch,
     path it renders. Without that application the pitches below are
     exactly q and this fails.
     """
-    rc, pts, cert, (qs, dl) = _run_main_through_level_vqf(
+    rc, pts, cert, (qs, dl, base_roll) = _run_main_through_level_vqf(
         monkeypatch, tmp_path, refused=False)
     assert rc == 0
     assert [p.pitch for p in pts] == pytest.approx(list(qs - 5.0))
-    assert [p.roll for p in pts] == pytest.approx(list(dl))
+    assert [p.roll for p in pts] == pytest.approx(list(base_roll + dl))
     assert cert["pitch_depression_deg"] == -5.0
     assert cert["level_vqf"]["applied"] is True
     assert "pitch_depression_dropped" not in cert
+
+
+@pytest.mark.parametrize("framing, extra_argv, depression, mode", [
+    # mtb's default 0.15 Hz corner is faster than the level-smoothing
+    # corner, so the shift adds to the base roll.
+    ("mtb", (), -5.0, "add"),
+    # ski's 0.02 Hz corner is slower: the shift replaces the base roll.
+    ("ski", (), -5.0, "replace"),
+    # No pitch depression: still replace (roll mode is not tied to it).
+    ("ski", (), None, "replace"),
+    # An explicit --corner wins over the policy corner: ski at
+    # 0.15 Hz adds again.
+    ("ski", ("--corner", "0.15"), -5.0, "add"),
+])
+def test_level_vqf_roll_mode_follows_effective_corner(
+        monkeypatch, tmp_path: Path, capsys, framing, extra_argv,
+        depression, mode) -> None:
+    """Roll slot is dl alone or base + dl, keyed on the effective corner.
+
+    The threshold is the level-smoothing corner
+    1 / (2 * pi * LEVEL_TAU_S): below it the level shift replaces
+    the base roll, above it the shift adds. The explicit-corner
+    case pins that the effective corner (after --corner) decides,
+    not the framing policy's own corner.
+    """
+    rc, pts, cert, (qs, dl, base_roll) = _run_main_through_level_vqf(
+        monkeypatch, tmp_path, refused=False, framing=framing,
+        extra_argv=extra_argv, depression=depression)
+    assert rc == 0
+    expected_roll = dl if mode == "replace" else base_roll + dl
+    assert [p.roll for p in pts] == pytest.approx(list(expected_roll))
+    offset = 0.0 if depression is None else depression
+    assert [p.pitch for p in pts] == pytest.approx(list(qs + offset))
+    assert cert["level_vqf"]["roll_mode"] == mode
+    assert f"roll {mode}" in capsys.readouterr().out
 
 
 def test_pitch_depression_dropped_is_reported_when_level_vqf_refuses(

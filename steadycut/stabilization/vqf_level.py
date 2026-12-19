@@ -22,6 +22,9 @@ never invented. Eye decides magnitude on footage.
 """
 import numpy as np
 
+# Smoothing timescale (s) applied to the roll and pitch level shifts.
+LEVEL_TAU_S = 3.0
+
 
 def quat_to_mat(q):
     """3x3 body->world from (w, x, y, z)."""
@@ -437,8 +440,8 @@ def level_shifts(t, gyro, accel, axis_map, sel=None):
     # VQF attitude otherwise lands straight in the roll slots: measured
     # 24 deg/frame pump on Mar05 from +-8 deg unsmoothed shifts).
     from steadycut.stabilization.orientation import _smooth_1d
-    shifts = _smooth_1d(shifts, t, 3.0)
-    pitch_shifts = _smooth_1d(pitch_shifts, t, 3.0)
+    shifts = _smooth_1d(shifts, t, LEVEL_TAU_S)
+    pitch_shifts = _smooth_1d(pitch_shifts, t, LEVEL_TAU_S)
     if sel is None:
         lo, hi = 0, n
     else:

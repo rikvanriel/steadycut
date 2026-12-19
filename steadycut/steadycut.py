@@ -1223,8 +1223,15 @@ def main(argv=None) -> int:
                                          spec.start)
                 dp = _vl.resample_shifts(pt, imu.time_s[m], psh,
                                          spec.start)
+                # Slower than the level-smoothing corner, the base
+                # roll is already on the slow trend the level shift
+                # carries, so replace it; faster, add the shift.
+                roll_replace = corner < 1.0 / (2.0 * np.pi
+                                               * _vl.LEVEL_TAU_S)
+                roll_mode = "replace" if roll_replace else "add"
                 pts = [dataclasses.replace(
-                    p, roll=float(p.roll) + float(d),
+                    p, roll=(float(d) if roll_replace
+                             else float(p.roll) + float(d)),
                     pitch=(float(q)
                            if a.pitch_aim is None else float(p.pitch)))
                        for p, d, q in zip(pts, dl, dp)]
@@ -1233,12 +1240,13 @@ def main(argv=None) -> int:
                         pts, dp, a.pitch_depression)
                 cert["level_vqf"] = {k: round(v, 3) for k, v in li.items()}
                 cert["level_vqf"]["applied"] = True
+                cert["level_vqf"]["roll_mode"] = roll_mode
                 cert["level_vqf"]["static_skipped"] = True
                 if a.pitch_depression is not None:
                     cert["pitch_depression_deg"] = float(
                         a.pitch_depression)
                 print(f"CLI| vqf level p95 {li['shift_p95']:+.1f}deg "
-                      f"turn_frac {li['turn_frac']:.2f}")
+                      f"turn_frac {li['turn_frac']:.2f} roll {roll_mode}")
                 if a.pitch_depression is not None:
                     print(f"CLI| pitch depression "
                           f"{float(a.pitch_depression):+.1f}deg "
