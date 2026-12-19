@@ -172,6 +172,40 @@ def _pts():
             for t in range(5)]
 
 
+def _aimed(pts, anchors, imu, axis_map, offset_ms, start=0.0):
+    """World anchors -> slots through build_aim/compose.
+
+    The production composition the CLI uses: framing pitch 0
+    because the points handed in already carry the base pitch the
+    test wants outside coverage (inside coverage the aim replaces
+    all three slots either way). Returns (out, n, coverage,
+    covered) with coverage/covered on the pts clock.
+    """
+    from steadycut.framing.aim import build_aim, compose
+    from steadycut.steadycut import _world_aim_context
+    anchors = sorted((float(t), float(y), float(p)) for t, y, p in anchors)
+    pts = list(pts)
+    if not anchors:
+        return pts, 0, None, []
+    ctx = _world_aim_context(imu, axis_map, offset_ms, anchors, start)
+    aim = build_aim(
+        pts, 0.0,
+        world_anchors=tuple((t + start, y, p) for t, y, p in anchors),
+        coverage=(anchors[0][0], anchors[-1][0]),
+        world_context=ctx, world_start=start)
+    out = compose(aim, pts)
+    covered = [i for i, p in enumerate(pts)
+               if anchors[0][0] <= p.t <= anchors[-1][0]]
+    return out, len(anchors), (anchors[0][0], anchors[-1][0]), covered
+
+
+def _aimed_track(pts, track_path, imu, axis_map, offset_ms, start=0.0):
+    """JSON aim track -> _aimed (anchors are [[t, yaw, pitch], ...])."""
+    anchors = sorted((float(t), float(y), float(p))
+                     for t, y, p in json.load(open(track_path)))
+    return _aimed(pts, anchors, imu, axis_map, offset_ms, start=start)
+
+
 def _identity_attitudes(n=1001):
     t = np.arange(n) / 100.0
     q = np.tile(np.array([1.0, 0.0, 0.0, 0.0]), (n, 1))
@@ -427,21 +461,20 @@ def test_aim_track_world_to_body_rotates_with_attitude():
     assert all(abs(b[2] - W_PITCH) < 1e-9 for b in body)
 
 
-def test_apply_absolute_aim_track_clip_relative_times(tmp_path):
+def test_aimed_track_clip_relative_times(tmp_path):
     """Anchor times are clip-relative (the pts clock); IMU stamps are
     absolute. With start=100 the same anchors must land on the same
     body slots as with start=0 on time-shifted telemetry."""
     import dataclasses as _dc
-    from steadycut.steadycut import apply_absolute_aim_track
     from steadycut.testing.synthetic_profile import AXIS
     imu = _telemetry()
     track = tmp_path / "aim.json"
     track.write_text(json.dumps([[0.5, W_YAW, W_PITCH], [2.0, W_YAW, W_PITCH]]))
     pts = [_dc.replace(_pts()[2], t=0.5), _dc.replace(_pts()[2], t=2.0)]
-    out0, _, cov0, covd0 = apply_absolute_aim_track(pts, track, imu, AXIS, OFFSET_MS)
+    out0, _, cov0, covd0 = _aimed_track(pts, track, imu, AXIS, OFFSET_MS)
     shifted = Telemetry(time_s=imu.time_s + 100.0, gyro=imu.gyro,
                         accel=imu.accel, model="synthetic")
-    out1, _, cov1, covd1 = apply_absolute_aim_track(pts, track, shifted, AXIS, OFFSET_MS,
+    out1, _, cov1, covd1 = _aimed_track(pts, track, shifted, AXIS, OFFSET_MS,
                                        start=100.0)
     assert cov0 == cov1 == (0.5, 2.0)
     assert covd0 == covd1 == [0, 1]
@@ -449,14 +482,13 @@ def test_apply_absolute_aim_track_clip_relative_times(tmp_path):
         assert abs(a.yaw - b.yaw) < 1e-9 and abs(a.pitch - b.pitch) < 1e-9
 
 
-def test_apply_absolute_aim_track_empty_track_passes_through(tmp_path):
+def test_aimed_track_empty_track_passes_through(tmp_path):
     """Empty anchor list: no IndexError, points unchanged, no coverage."""
-    from steadycut.steadycut import apply_absolute_aim_track
     from steadycut.testing.synthetic_profile import AXIS
     track = tmp_path / "aim.json"
     track.write_text("[]")
     pts = _pts()
-    out, n, cov, covered = apply_absolute_aim_track(
+    out, n, cov, covered = _aimed_track(
         pts, track, _telemetry(), AXIS, OFFSET_MS)
     assert n == 0 and cov is None and covered == []
     assert [(p.yaw, p.pitch, p.roll) for p in out] == \
@@ -500,7 +532,7 @@ def _rendered_tilt(view, q, up_tracker_world, axis_map):
     return float(np.degrees(np.arctan2(u[0], u[1])))
 
 
-def test_apply_absolute_aim_track_gravity_from_measure_shift_theta(tmp_path):
+def test_aimed_track_gravity_from_measure_shift_theta(tmp_path):
     """CLI sourcing: the roll component of gravity-up in tracker
     WORLD, recovered from a fixture synthesised as a real file
     stores accel (raw = axis signs x tracker body triple).
@@ -508,7 +540,7 @@ def test_apply_absolute_aim_track_gravity_from_measure_shift_theta(tmp_path):
     Static body, tracker up (sin 5, cos 5, 0): the sphere-frame up
     is X @ up = (sin 5, -cos 5, 0), so `tilt_from_gravity` on the
     raw columns reads roll 175 / pitch 0 -- the base levelling's
-    settled reading of this attitude. Through the track helper the
+    settled reading of this attitude. Through the aim composition the
     covered horizon must be gravity-level (through the per-point
     transform) at aim pitch 30 too. Falsifiers, asserted in-code:
     the raw unsigned triple as the tracker up and the
@@ -519,7 +551,6 @@ def test_apply_absolute_aim_track_gravity_from_measure_shift_theta(tmp_path):
         _quat_to_mat, apply_absolute_aim, body_attitudes, sample_attitude,
         view_matrix)
     from steadycut.stabilization.level import tilt_from_gravity
-    from steadycut.steadycut import apply_absolute_aim_track
     from steadycut.testing.synthetic_profile import AXIS
     th = 5.0
     a = np.radians(th)
@@ -550,7 +581,7 @@ def test_apply_absolute_aim_track_gravity_from_measure_shift_theta(tmp_path):
     for aim_yaw in (0.0, 45.0, 90.0):
         track.write_text(json.dumps(
             [[0.0, aim_yaw, 30.0], [4.0, aim_yaw, 30.0]]))
-        out, _n, _cov, _covered = apply_absolute_aim_track(
+        out, _n, _cov, _covered = _aimed_track(
             pts, track, imu, AXIS, 0.0)
         for pt in out:
             tilt = _rendered_tilt(
@@ -575,13 +606,13 @@ def test_apply_absolute_aim_track_gravity_from_measure_shift_theta(tmp_path):
                 f"passes (tilt {max_tilt(old):.3f})")
 
 
-def test_apply_absolute_aim_track_gravity_pitched_origin(tmp_path):
+def test_aimed_track_gravity_pitched_origin(tmp_path):
     """CLI sourcing, pitched origin: gravity-up needs pitch AND roll.
 
     Static body (zero gyro) with tracker up (0, cos 15, sin 15):
     raw columns as a real file stores them (signs x tracker body),
     so `tilt_from_gravity` reads pitch -15 / roll 180 (the sphere
-    up is (0, -cos 15, -sin 15)). Through `apply_absolute_aim_track`
+    up is (0, -cos 15, -sin 15)). Through the aim composition
     the covered horizon must be gravity-level through the
     per-point transform at aim yaw 45/90 and aim pitch 0/30.
 
@@ -603,7 +634,6 @@ def test_apply_absolute_aim_track_gravity_pitched_origin(tmp_path):
         _quat_to_mat, apply_absolute_aim, body_attitudes, sample_attitude,
         view_matrix)
     from steadycut.stabilization.level import tilt_from_gravity
-    from steadycut.steadycut import apply_absolute_aim_track
     from steadycut.testing.synthetic_profile import AXIS
     ph = 15.0
     a = np.radians(ph)
@@ -638,7 +668,7 @@ def test_apply_absolute_aim_track_gravity_pitched_origin(tmp_path):
             anchors = [(0.0, aim_yaw, aim_pitch), (4.0, aim_yaw, aim_pitch)]
             track.write_text(json.dumps(
                 [[0.0, aim_yaw, aim_pitch], [4.0, aim_yaw, aim_pitch]]))
-            out, _n, _cov, _covered = apply_absolute_aim_track(
+            out, _n, _cov, _covered = _aimed_track(
                 pts, track, imu, AXIS, 0.0)
             tilt_new = max_tilt(out)
             assert tilt_new < 0.5, (
@@ -660,7 +690,7 @@ def test_apply_absolute_aim_track_gravity_pitched_origin(tmp_path):
             f"gate (worst tilt {worst:.3f} deg)")
 
 
-def test_apply_absolute_aim_track_gravity_rotating_head(tmp_path):
+def test_aimed_track_gravity_rotating_head(tmp_path):
     """Head rotating inside the window: WORLD-expressed signed median.
 
     Body pitches at a constant rate throughout (80 deg over the
@@ -689,7 +719,6 @@ def test_apply_absolute_aim_track_gravity_rotating_head(tmp_path):
     from steadycut.framing.subject_coords import (
         body_attitudes, sample_attitude, view_matrix,
         world_to_body_dir)
-    from steadycut.steadycut import apply_absolute_aim_track
     from steadycut.testing.synthetic_profile import AXIS
 
     def _dir(pitch_deg, roll_deg):
@@ -716,7 +745,7 @@ def test_apply_absolute_aim_track_gravity_rotating_head(tmp_path):
         tp = tmp_path / "anchors.json"
         tp.write_text(json.dumps(
             [[0.0, yaw, pitch], [4.0, yaw, pitch]]))
-        out, _n, _cov, _covered = apply_absolute_aim_track(
+        out, _n, _cov, _covered = _aimed_track(
             list(pts), str(tp), imu, AXIS, 0.0)
         for pt in out:
             tilt = _rendered_tilt(
@@ -728,7 +757,7 @@ def test_apply_absolute_aim_track_gravity_rotating_head(tmp_path):
 def _fallback_expected(pts, anchors, imu, axis_map, start=0.0):
     """Direct `apply_absolute_aim` with the signed fallback up.
 
-    Mirrors `_apply_world_aim_anchors`' fallback sourcing (first-30-s
+    Mirrors the fallback sourcing in `_world_aim_context` (first-30-s
     accel median, axis-map signed, normalised, read through the
     per-point BODY transform) so a test can assert the integration
     took the fallback branch, not coverage.
@@ -761,8 +790,7 @@ def test_coverage_gravity_fallback_empty_window():
     from types import SimpleNamespace
 
     from steadycut.framing.subject_coords import body_attitudes
-    from steadycut.steadycut import (_apply_world_aim_anchors,
-                                     _coverage_gravity_up_world)
+    from steadycut.steadycut import _coverage_gravity_up_world
     from steadycut.testing.synthetic_profile import AXIS
 
     t = np.arange(0.0, 4.0, 0.005)
@@ -778,7 +806,7 @@ def test_coverage_gravity_fallback_empty_window():
         imu, AXIS, t_stamps, q_w, anchors, 0.0) is None
     pts = [ControlPoint(tt, 0.0, 0.0, 0.0)
            for tt in (100.5, 102.0, 103.5)]
-    out, n, cov, covered = _apply_world_aim_anchors(
+    out, n, cov, covered = _aimed(
         list(pts), anchors, imu, AXIS, 0.0)
     exp, exp_cov, _up = _fallback_expected(list(pts), anchors, imu, AXIS)
     assert cov == (100.0, 104.0) and covered == exp_cov
@@ -802,8 +830,7 @@ def test_coverage_gravity_fallback_cancelling_vectors():
     from types import SimpleNamespace
 
     from steadycut.framing.subject_coords import body_attitudes
-    from steadycut.steadycut import (_apply_world_aim_anchors,
-                                     _coverage_gravity_up_world)
+    from steadycut.steadycut import _coverage_gravity_up_world
     from steadycut.testing.synthetic_profile import AXIS
 
     t = np.arange(0.0, 4.0, 0.005)
@@ -820,7 +847,7 @@ def test_coverage_gravity_fallback_cancelling_vectors():
     assert _coverage_gravity_up_world(
         imu, AXIS, t_stamps, q_w, anchors, 0.0) is None
     pts = [ControlPoint(tt, 0.0, 0.0, 0.0) for tt in (0.5, 2.0, 3.5)]
-    out, n, cov, covered = _apply_world_aim_anchors(
+    out, n, cov, covered = _aimed(
         list(pts), anchors, imu, AXIS, 0.0)
     exp, exp_cov, _up = _fallback_expected(list(pts), anchors, imu, AXIS)
     assert covered == exp_cov
@@ -851,8 +878,7 @@ def test_coverage_gravity_up_yaw_roll_pitch_frame(tmp_path):
     from steadycut.framing.subject_coords import (
         apply_absolute_aim, body_attitudes, body_dir_to_world_dir,
         sample_attitude, view_matrix, world_to_body_dir)
-    from steadycut.steadycut import (_coverage_gravity_up_world,
-                                     apply_absolute_aim_track)
+    from steadycut.steadycut import _coverage_gravity_up_world
     from steadycut.testing.synthetic_profile import AXIS
 
     def _dir(pitch_deg, roll_deg):
@@ -899,7 +925,7 @@ def test_coverage_gravity_up_yaw_roll_pitch_frame(tmp_path):
         tp = tmp_path / "anchors.json"
         tp.write_text(json.dumps(
             [[0.0, yaw, pitch], [4.0, yaw, pitch]]))
-        out, _n, _cov, _covered = apply_absolute_aim_track(
+        out, _n, _cov, _covered = _aimed_track(
             list(pts), str(tp), imu, AXIS, 0.0)
         for label, up_mut in mutants.items():
             old, _c = apply_absolute_aim(
@@ -921,7 +947,7 @@ def test_coverage_gravity_up_yaw_roll_pitch_frame(tmp_path):
             f"gate (worst tilt {worst:.2f} deg)")
 
 
-def test_apply_absolute_aim_track_gravity_combined_pitch_roll(tmp_path):
+def test_aimed_track_gravity_combined_pitch_roll(tmp_path):
     """CLI sourcing, combined pitch+roll: the up must come from the
     accel vector, not from scalar tilts.
 
@@ -948,7 +974,6 @@ def test_apply_absolute_aim_track_gravity_combined_pitch_roll(tmp_path):
         _quat_to_mat, apply_absolute_aim, body_attitudes, sample_attitude,
         view_matrix)
     from steadycut.stabilization.level import tilt_from_gravity
-    from steadycut.steadycut import apply_absolute_aim_track
     from steadycut.testing.synthetic_profile import AXIS
     t = np.arange(4000) / 1000.0
     cases = [(20.0, 15.0), (30.0, 30.0), (66.0, 10.0)]
@@ -987,7 +1012,7 @@ def test_apply_absolute_aim_track_gravity_combined_pitch_roll(tmp_path):
                            (4.0, aim_yaw, aim_pitch)]
                 track.write_text(json.dumps(
                     [[0.0, aim_yaw, aim_pitch], [4.0, aim_yaw, aim_pitch]]))
-                out, _n, _cov, _covered = apply_absolute_aim_track(
+                out, _n, _cov, _covered = _aimed_track(
                     pts, track, imu, AXIS, 0.0)
                 tilt_new = max_tilt(out)
                 assert tilt_new < 0.5, (
@@ -1005,8 +1030,8 @@ def test_apply_absolute_aim_track_gravity_combined_pitch_roll(tmp_path):
 def test_real_x4_render_path_roll_gate():
     """Env-gated (`STEADYCUT_TEST_REAL_X4_DIR`): delivered roll vs
     per-sample gravity on X4 ski footage, through the real
-    render-path slots (`build_gyro_path` base + the CLI track
-    helper composition at a fixed centred aim).
+    render-path slots (`build_gyro_path` base + the production aim
+    composition at a fixed centred aim).
 
     Reference up is independent of the candidate only in its
     sourcing (locally median-filtered per-sample vs the
@@ -1052,7 +1077,6 @@ def test_real_x4_render_path_roll_gate():
     from steadycut.ingest.cameras import registry
     from steadycut.ingest.telemetry import read_telemetry
     from steadycut.render.stitch import StitchSpec
-    from steadycut.steadycut import _apply_world_aim_anchors
 
     cases = [
         ("VID_20260115_120619_00_002-Original", 40.0, 12.0, 10.0),
@@ -1082,7 +1106,7 @@ def test_real_x4_render_path_roll_gate():
         base = compose_slots(build_gyro_path(spec, stamp_offset_ms=off),
                              spec.framing_pitch)
         anchors = [(0.0, 0.0, -12.0), (dur, 0.0, -12.0)]
-        cand, _n, _cov, covered = _apply_world_aim_anchors(
+        cand, _n, _cov, covered = _aimed(
             list(base), anchors, imu, am, off, start=seg)
         # Local reference: signed world accel, 2 s median filter.
         sel = np.flatnonzero((t_s >= seg - 2) & (t_s <= seg + dur + 2))
@@ -1266,7 +1290,6 @@ def _render_stack(tmp, aim):
     from steadycut.core.pipeline import build_gyro_path
     from steadycut.ingest import telemetry as tele_mod
     from steadycut.render.reframe import render
-    from steadycut.steadycut import apply_absolute_aim_track
     from steadycut.testing.synthetic_profile import AXIS, make_spec
 
     cols, rows = 2048, 1024
@@ -1301,7 +1324,7 @@ def _render_stack(tmp, aim):
         track = tmp / "aim.json"
         track.write_text(json.dumps(
             [[0.0, W_YAW, W_PITCH], [DUR, W_YAW, W_PITCH]]))
-        pts, n, _cov, _covered = apply_absolute_aim_track(base, track, imu, AXIS, OFFSET_MS)
+        pts, n, _cov, _covered = _aimed_track(base, track, imu, AXIS, OFFSET_MS)
         assert n == 2
     out = tmp / "rendered.mp4"
     render(src, out, pts, size=(960, 720), input_projection="equirect",

@@ -87,9 +87,17 @@ def build_parser() -> argparse.ArgumentParser:
                          "Measured per recording by the mount calibration; "
                          "pass it here until the registry carries it.")
     ap.add_argument("--pitch-aim", type=float, default=None, metavar="DEG",
-                    help="absolute pitch aim: hold every pitch slot at DEG "
-                         "(world-fixed tripod with frozen yaw; shows ahead "
-                         "even when the head looks down the whole window).")
+                    help="pitch aim against the stabilised trend: every "
+                         "pitch slot is the stabilisation pitch "
+                         "correction plus DEG, so the delivered pitch "
+                         "holds DEG against the trend even as the raw "
+                         "head pitch moves inside it. On a levelled "
+                         "path (--level-vqf) the aim adds to the "
+                         "levelled pitch instead (slot pitch = levelled "
+                         "pitch + DEG, the number a pitch depression "
+                         "of DEG would produce; the two stay mutually "
+                         "exclusive). World-fixed tripod pitch, "
+                         "frozen yaw trend.")
     ap.add_argument("--level-vqf", action="store_true",
                     help="time-varying roll leveling from offlineVQF "
                          "(gravity-leveling rev2: VQF-predicted body "
@@ -149,30 +157,6 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
-def apply_yaw_bias_track(pts, track_path):
-    """Add a time-varying yaw bias from a [[t, deg], ...] JSON track.
-
-    Anchors are euler degrees, so they are UNWRAPPED before lerping: a
-    seam-crossing follow (170 -> -170, i.e. 170 -> 190) then takes the
-    short way. Lerping the wrapped anchors interpolates the long way
-    round (~340 deg of spurious swing) that no downstream unwrap can
-    repair, because the sampled series never jumps.
-
-    Returns (new_pts, n_anchors).
-    """
-    import dataclasses
-
-    from steadycut.render.reframe import (
-        lerp_bias_anchors, unwrap_deg_series)
-    anchors = sorted(json.load(open(track_path)),
-                     key=lambda r: r[0])
-    _bias = unwrap_deg_series([b for _, b in anchors])
-    anchors = [(t, float(b)) for (t, _), b in zip(anchors, _bias)]
-    return ([dataclasses.replace(p, yaw=float(p.yaw)
-                                 + lerp_bias_anchors(anchors, p.t))
-             for p in pts], len(anchors))
-
-
 def horizon_lock_enabled(aim_coverage, no_lock_env):
     """CLI horizon-lock gate: on only inside absolute-aim coverage.
 
@@ -200,62 +184,6 @@ def shift_lens_enabled(is_subject_track, aim_coverage, no_shift_env):
     """
     return (bool(is_subject_track) and aim_coverage is not None
             and not (no_shift_env and no_shift_env != "0"))
-
-
-def apply_absolute_aim_track(pts, track_path, imu, axis_map, offset_ms,
-                             start=0.0, pred_up_out=None):
-    """Absolute world aim track -> per-point slot override (subject_coords).
-
-    Anchors are [[t, yaw_deg, pitch_deg], ...] in WORLD frame (body at
-    the first IMU sample, gyro-only over the whole file -- see
-    `body_attitudes`) at clip-relative times (the pts clock, like
-    --yaw-bias-track). The aim interpolates in WORLD between anchors
-    and the full target rotation is composed through the raw attitude
-    at each covered point (IMU integrated by `body_attitudes` at the
-    render sync offset -- the same offset build_gyro_path used); no
-    base-path delta is read, so legacy and travel-holder
-    (`pitch_tau_s`) paths compose the same way. Covered yaw/pitch/roll
-    are all replaced; see `apply_absolute_aim` for how levelling
-    composes with that (both levellers run in the path builder before
-    this override and are replaced inside coverage -- the cert records
-    that span there too). Returns (new_pts,
-    n_anchors, coverage, covered_indices); coverage is (first, last)
-    anchor time on the pts clock (clip-relative, as passed), and
-    points outside it are unchanged. An empty anchor list passes the
-    points through with zero anchors, no coverage and no covered
-    indices (the pre-coverage behaviour), rather than refusing.
-
-    Gravity: inside coverage each point's roll also carries that
-    point's gravity tilt (`apply_absolute_aim`), from gravity-up in
-    the tracker WORLD frame built from the accel over the coverage
-    window expressed in WORLD per sample
-    (`_coverage_gravity_up_world`): reorder each sample to body
-    (right, up, forward) components `(gx, gy, gz)` (the columns
-    `level.tilt_from_gravity` reads), apply the axis-map signs,
-    rotate by that sample's attitude, and median. The signed
-    vector is the tight one in WORLD (it is a proper rotation of
-    the true up into the tracker frame `q_w` integrates in; the
-    `(-gx, gy, gz)` levelconv pattern is a reflection relative to
-    that frame and scatters by tens of degrees under head motion,
-    which is why renders levelled with it wander as the head
-    turns). The levelling to the base path is recovered at reading
-    time, per point in the BODY frame, by
-    `_gravity_body_transform`: the sphere frame the render
-    composes slots in differs from the tracker frame by a fixed
-    signed flip, and per sample that flip composed with the signed
-    accel is exactly the `(-gx, gy, gz)` vector the validated base
-    levelling reads (`level.tilt_from_gravity`). The first-30-s
-    raw median, axis-map signed, remains the fallback up (in the
-    tracker frame at the origin attitude) when the coverage window
-    holds no usable sample.
-    """
-    from steadycut.framing.subject_coords import (
-        apply_absolute_aim, body_attitudes)
-    anchors = sorted((float(t), float(y), float(p))
-                     for t, y, p in json.load(open(track_path)))
-    return _apply_world_aim_anchors(pts, anchors, imu, axis_map,
-                                    offset_ms, start=start,
-                                    pred_up_out=pred_up_out)
 
 
 def _gravity_body_transform(axis_map):
@@ -352,23 +280,20 @@ def _coverage_gravity_up_world(imu, axis_map, t_stamps, q_w, anchors,
     return med / norm
 
 
-def _apply_world_aim_anchors(pts, anchors, imu, axis_map, offset_ms,
-                             start=0.0, pred_up_out=None):
-    """Clip-relative WORLD aim anchors -> per-point slot override.
+def _world_aim_context(imu, axis_map, offset_ms, anchors, start):
+    """World attitude + gravity sourcing for absolute-aim anchors.
 
-    Shared by `--absolute-aim-track` (anchors read from its JSON) and
-    `--subject-track` (accepted v1 samples converted by
-    `subject_tracker.track_to_aim_anchors`): one composition, one
-    gravity sourcing, one coverage definition. `anchors` are
-    (t, yaw_deg, pitch_deg) on the pts clock (clip-relative).
-    Returns (new_pts, n_anchors, coverage, covered_indices) exactly as
-    `apply_absolute_aim_track` does.
+    `anchors` are (t, yaw_deg, pitch_deg) on the pts clock. Returns
+    the WorldAimContext the projection composes them through: the
+    whole-file gyro attitude (`body_attitudes`, unchanged -- the
+    subject world the anchors were measured in), the gravity-up in
+    that world (coverage-window sourcing with the first-30-s
+    fallback, exactly as the pts-level apply built it), and the
+    body transform that reads it back in the sphere frame.
     """
-    from steadycut.framing.subject_coords import (
-        apply_absolute_aim, body_attitudes)
+    from steadycut.framing.aim import WorldAimContext
+    from steadycut.framing.subject_coords import body_attitudes
     anchors = sorted((float(t), float(y), float(p)) for t, y, p in anchors)
-    if not anchors:
-        return list(pts), 0, None, []
     t_stamps, q_w = body_attitudes(imu.time_s, imu.gyro, axis_map,
                                    sync_offset_ms=offset_ms)
     times = np.asarray(imu.time_s, float)
@@ -396,55 +321,23 @@ def _apply_world_aim_anchors(pts, anchors, imu, axis_map, offset_ms,
         imu, axis_map, t_stamps, q_w, anchors, start)
     if gravity_up_world is None:
         gravity_up_world = fallback_up
-    out, covered = apply_absolute_aim(
-        pts, [(t + start, y, p) for t, y, p in anchors],
-        t_stamps, q_w, time_offset=start,
+    return WorldAimContext(
+        t_stamps=t_stamps, q_w=q_w,
         gravity_up_world=gravity_up_world,
         gravity_body_transform=_gravity_body_transform(axis_map))
-    if pred_up_out is not None:
-        # Predicted-up series on the pts clock for the pixel
-        # horizon lock (render.horizon_lock): same construction
-        # apply_absolute_aim levelled against, at every point time.
-        from steadycut.framing.subject_coords import predicted_up_series
-        _qt = np.array([pt.t + start for pt in pts], float)
-        pred_up_out.append((_qt - start, predicted_up_series(
-            _qt, t_stamps, q_w, gravity_up_world,
-            _gravity_body_transform(axis_map))))
-    return (out, len(anchors),
-            (anchors[0][0], anchors[-1][0]), covered)
 
 
-def apply_subject_track(pts, track_path, imu, axis_map, offset_ms,
-                        start=0.0, pred_up_out=None):
-    """Subject track format v1 -> absolute aim.
+def _append_pred_up(pred_up_out, ctx, path_times, start):
+    """Predicted-up series for a world context, on the pts clock.
 
-    Accepted samples become WORLD aim anchors via
-    `subject_tracker.track_to_aim_anchors` (lost samples carry no
-    anchor, so across a remaining lost span the aim interpolates
-    between the bracketing accepted anchors -- including long spans;
-    bridged samples anchor at their slerp directions, so a bridged
-    span interpolates on the sphere instead). The bridge cap does
-    NOT govern this aim -- a span refused by the cap is still crossed
-    by yaw/pitch interpolation between its bracketing accepted
-    anchors; the cap governs labelling (bridged vs lost) and thus
-    wander segmentation and cert/stats reporting only. Hold-last gap
-    policy is not implemented here. Composition, gravity levelling
-    and coverage are exactly `_apply_world_aim_anchors`.
-    Returns (new_pts, n_anchors, coverage, covered_indices,
-    lost_spans) with `coverage` and `lost_spans` on the pts clock
-    (clip-relative); an all-lost or empty track passes the points
-    through with zero anchors, no coverage, and its lost spans still
-    reported.
+    The same construction the absolute composition levels against,
+    at every path time, for the pixel horizon lock.
     """
-    from steadycut.framing.subject_tracker import (
-        load_track, lost_spans, track_to_aim_anchors)
-    samples = load_track(track_path)
-    spans = [(a - start, b - start) for a, b in lost_spans(samples)]
-    anchors = track_to_aim_anchors(samples, start=start)
-    out, n, cov, covered = _apply_world_aim_anchors(
-        pts, anchors, imu, axis_map, offset_ms, start=start,
-        pred_up_out=pred_up_out)
-    return out, n, cov, covered, spans
+    from steadycut.framing.subject_coords import predicted_up_series
+    _qt = np.array([t + start for t in path_times], float)
+    pred_up_out.append((_qt - start, predicted_up_series(
+        _qt, ctx.t_stamps, ctx.q_w, ctx.gravity_up_world,
+        ctx.gravity_body_transform)))
 
 
 def launch_gui(source: str | None = None,
@@ -538,7 +431,7 @@ def measure_camera(source, start, ident, hint, tmp) -> dict:
 
 def main(argv=None) -> int:
     from steadycut.core.pipeline import (
-        ClipSpec, build_gyro_path, compose_slots, correlate, far_field_score,
+        ClipSpec, build_gyro_path, correlate, far_field_score,
         gyro_pitch_per_frame, hybrid_correct, measure_sync, plate_scale,
         render_constant, render_path, roll_score, stabilize_image_only,
         track_far)
@@ -1129,17 +1022,25 @@ def main(argv=None) -> int:
     from steadycut.job import OutputLocked, claim_out
     try:
         path_info: dict = {}
-        pts = build_gyro_path(spec, stamp_offset_ms=offset_ms,
+        stab_path = build_gyro_path(spec, stamp_offset_ms=offset_ms,
                               corner_hz=corner, yaw_corner_hz=yaw_corner,
                               yaw_adaptive_hz=yaw_adaptive,
                               pitch_tau_s=pitch_tau, out_info=path_info,
                               level_vqf=a.level_vqf,
-                              pitch_depression=a.pitch_depression,
                               static_level=not a.no_level)
-        # Compose the framing pitch into the slots here. A path the
-        # builder levelled with VQF carries the levelled pitch already
-        # and compose_slots leaves it, discarding the framing pitch.
-        pts = compose_slots(pts, spec.framing_pitch)
+        # Framing lands on one Aim; the slots are composed once,
+        # after every aim source below has landed on it. The Aim
+        # pitch field merges the framing pitch and any depression
+        # (on a levelled path the framing base is zero and only the
+        # depression offset rides the levelled pitch); a pitch aim
+        # composes its constant against the stabilisation pitch in
+        # projection instead of overwriting the slot. See
+        # framing.aim for the semantics.
+        import dataclasses
+        from steadycut.framing.aim import build_aim, compose
+        aim = build_aim(stab_path, spec.framing_pitch,
+                        yaw_bias=a.yaw_bias, pitch_aim=a.pitch_aim,
+                        pitch_depression=a.pitch_depression)
         if "world_path" in path_info:
             cert["world_path"] = path_info["world_path"]
             wp = path_info["world_path"]
@@ -1151,9 +1052,6 @@ def main(argv=None) -> int:
                       f"holder {wp['holder_seconds']:.0f}s "
                       f"over {wp['holder_runs']}")
         if a.yaw_bias:
-            import dataclasses
-            pts = [dataclasses.replace(p, yaw=float(p.yaw) + a.yaw_bias)
-                   for p in pts]
             cert["yaw_bias_deg"] = a.yaw_bias
             print(f"CLI| yaw bias {a.yaw_bias:+.1f}deg (mount-travel)")
         # Levelling ran inside the path builder; record here what it
@@ -1186,15 +1084,19 @@ def main(argv=None) -> int:
                           f"{float(a.pitch_depression):+.1f}deg "
                           f"(constant offset on the levelled pitch)")
         if a.pitch_aim is not None:
-            import dataclasses
-            pts = [dataclasses.replace(p, pitch=float(a.pitch_aim))
-                   for p in pts]
             cert["pitch_aim_deg"] = a.pitch_aim
-            print(f"CLI| pitch aim {a.pitch_aim:+.1f}deg (absolute)")
+            print(f"CLI| pitch aim {a.pitch_aim:+.1f}deg "
+                  f"(against the stabilised trend)")
         if a.yaw_bias_track:
-            pts, n_anchors = apply_yaw_bias_track(pts, a.yaw_bias_track)
+            from steadycut.framing.aim import yaw_bias_track_offsets
+            with open(a.yaw_bias_track) as _fh:
+                _yaw_rows = json.load(_fh)
+            aim = dataclasses.replace(
+                aim, yaw_track=yaw_bias_track_offsets(
+                    [(float(t), float(b)) for t, b in _yaw_rows],
+                    [p.t for p in stab_path]))
             cert["yaw_bias_track"] = a.yaw_bias_track
-            print(f"CLI| yaw bias track {n_anchors} anchors")
+            print(f"CLI| yaw bias track {len(_yaw_rows)} anchors")
         if a.subject_track and a.absolute_aim_track:
             raise ValueError(
                 "--subject-track and --absolute-aim-track are both aim "
@@ -1208,12 +1110,30 @@ def main(argv=None) -> int:
                     "subject track needs a measured axis map "
                     "(subject coordinates integrate the IMU attitude)")
             from steadycut.ingest.telemetry import read_telemetry as _rt3
+            from steadycut.framing.subject_tracker import (
+                load_track as _load_track_anchors, lost_spans as _lost_spans,
+                track_to_aim_anchors as _track_anchors)
             imu_subj = _rt3(str(spec.source), profile=spec.profile)
+            _samples = _load_track_anchors(a.subject_track)
+            subj_lost_spans = [(s0 - spec.start, s1 - spec.start)
+                               for s0, s1 in _lost_spans(_samples)]
+            _world_anchors = sorted(_track_anchors(
+                _samples, start=spec.start))
+            n_anchors = len(_world_anchors)
+            aim_coverage = ((_world_anchors[0][0], _world_anchors[-1][0])
+                            if _world_anchors else None)
             _pred_holder = []
-            (pts, n_anchors, aim_coverage, _aim_covered,
-             subj_lost_spans) = apply_subject_track(
-                pts, a.subject_track, imu_subj, am, offset_ms,
-                start=spec.start, pred_up_out=_pred_holder)
+            if _world_anchors:
+                _ctx = _world_aim_context(imu_subj, am, offset_ms,
+                                          _world_anchors, spec.start)
+                _append_pred_up(_pred_holder, _ctx,
+                                [p.t for p in stab_path], spec.start)
+                aim = dataclasses.replace(
+                    aim, coverage=aim_coverage,
+                    world_anchors=tuple(
+                        (t + spec.start, y, p)
+                        for t, y, p in _world_anchors),
+                    world_context=_ctx, world_start=spec.start)
             cert["subject_track"] = a.subject_track
             cert["subject_track_anchors"] = n_anchors
             cert["subject_track_lost_spans_s"] = [
@@ -1251,11 +1171,25 @@ def main(argv=None) -> int:
                     "(subject coordinates integrate the IMU attitude)")
             from steadycut.ingest.telemetry import read_telemetry as _rt2
             imu_aim = _rt2(str(spec.source), profile=spec.profile)
+            with open(a.absolute_aim_track) as _fh:
+                _world_anchors = sorted(
+                    (float(t), float(y), float(p))
+                    for t, y, p in json.load(_fh))
+            n_anchors = len(_world_anchors)
+            aim_coverage = ((_world_anchors[0][0], _world_anchors[-1][0])
+                            if _world_anchors else None)
             _pred_holder = []
-            pts, n_anchors, aim_coverage, _aim_covered = (
-                apply_absolute_aim_track(
-                    pts, a.absolute_aim_track, imu_aim, am, offset_ms,
-                    start=spec.start, pred_up_out=_pred_holder))
+            if _world_anchors:
+                _ctx = _world_aim_context(imu_aim, am, offset_ms,
+                                          _world_anchors, spec.start)
+                _append_pred_up(_pred_holder, _ctx,
+                                [p.t for p in stab_path], spec.start)
+                aim = dataclasses.replace(
+                    aim, coverage=aim_coverage,
+                    world_anchors=tuple(
+                        (t + spec.start, y, p)
+                        for t, y, p in _world_anchors),
+                    world_context=_ctx, world_start=spec.start)
             cert["absolute_aim_track"] = a.absolute_aim_track
             cert["absolute_aim_anchors"] = n_anchors
             if aim_coverage is not None:
@@ -1266,10 +1200,14 @@ def main(argv=None) -> int:
                   f"(world, per-point raw conversion)")
         else:
             aim_coverage = None
-            _aim_covered = None
             _pred_holder = []
-        # level-vqf shifts ran before the aim and are replaced inside
-        # coverage; the cert must not claim them there.
+        # Projection is the one place the slots are written: every
+        # framing source above landed on the Aim, and compose()
+        # builds the renderer slots from the stabilisation path.
+        pts = compose(aim, stab_path)
+        # level-vqf shifts ran in the builder before the aim and are
+        # replaced inside coverage in projection; the cert must not
+        # claim them there.
         if aim_coverage is not None and "level_vqf" in cert \
            and cert["level_vqf"].get("applied"):
             cert["level_vqf"]["replaced_in_absolute_aim_coverage"] = True

@@ -20,7 +20,11 @@ main() itself accepts) and ``sync_offset_ms`` per window (stubbed
 measure_sync). Everything downstream of those inputs -- build_gyro_
 path per policy corner/yaw/pitch-tau with its levelling backend, pitch
 aim, and subject-track coverage where present -- is production code
-exercised end to end.
+exercised end to end. The pitch_aim combos pin the merged Aim
+semantics (framing.aim): the slot pitch is the stabilisation pitch
+correction plus the aim constant, so those combos' pitches differ
+from their pre-Aim fixtures by exactly that correction; every other
+combo is bit-identical to its pre-Aim fixture.
 The render and certificate stages are stubbed exactly as in
 test_cli.py's builder-info harness; they consume pts, they do not
 produce them.

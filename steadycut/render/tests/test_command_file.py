@@ -117,24 +117,26 @@ def test_follow_bias_anchors_unwrap_before_lerping(tmp_path) -> None:
     """The --yaw-bias-track follow lerps the UNWRAPPED anchors.
 
     Anchors at 170 and -170 mean 170 -> 190 (a +20 follow through the
-    seam). This goes through the real CLI path (apply_yaw_bias_track
-    over a JSON track file): mid-window bias must read 180, the short
-    way. Feeding the same helper the wrapped anchors gives 0.0, the
-    ~340-deg long way the old inline lerp emitted -- so reverting the
-    unwrap in the CLI path fails this test.
+    seam). This goes through the production composition
+    (build_aim/compose, the path the CLI's --yaw-bias-track takes):
+    mid-window bias must read 180, the short way. Feeding the same
+    helper the wrapped anchors gives 0.0, the ~340-deg long way the
+    old inline lerp emitted -- so reverting the unwrap in the CLI
+    path fails this test.
     """
     import json
 
     import numpy as np
 
-    from steadycut.steadycut import apply_yaw_bias_track
+    from steadycut.framing.aim import build_aim, compose
     track = tmp_path / "bias.json"
     track.write_text(json.dumps([[0.0, 170.0], [10.0, -170.0]]))
+    rows = json.load(open(track))
     pts = [ControlPoint(t=0.0, yaw=0.0, fov=100.0),
            ControlPoint(t=5.0, yaw=0.0, fov=100.0),
            ControlPoint(t=10.0, yaw=0.0, fov=100.0)]
-    got, n = apply_yaw_bias_track(pts, str(track))
-    assert n == 2
+    got = compose(build_aim(pts, 0.0, yaw_track_anchors=rows), pts)
+    assert len(rows) == 2
     assert [p.yaw for p in got] == [170.0, 180.0, 190.0]
     # The helper lerps raw numbers: wrapped anchors take the long way.
     wrapped = [(0.0, 170.0), (10.0, -170.0)]

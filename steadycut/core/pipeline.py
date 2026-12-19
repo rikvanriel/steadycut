@@ -418,7 +418,7 @@ def build_gyro_path(spec: ClipSpec, stamp_offset_ms: float = 0.0,
                     corner_hz: float = 0.15, drift_ppm: float = 0.0,
                     drift_ref_s: float = 0.0, yaw_corner_hz=None,
                     yaw_adaptive_hz=None, pitch_tau_s=None, out_info=None,
-                    level_vqf: bool = False, pitch_depression=None,
+                    level_vqf: bool = False,
                     static_level: bool = False):
     """Stabilisation corrections for a clip, thinned. Framing pitch is
     NOT applied here: the returned StabPath carries the gyro correction
@@ -451,13 +451,15 @@ def build_gyro_path(spec: ClipSpec, stamp_offset_ms: float = 0.0,
     direct callers keep the unleveled correction path): level_vqf runs
     the VQF leveller on the wide IMU context and applies its shifts to
     the thinned points (roll adds or replaces by the corner predicate,
-    pitch becomes the levelled pitch plus pitch_depression when given,
-    and the path is marked pitch_is_levelled); static_level adds the
-    measured static shift to every roll when the VQF backend did not
-    apply. Both record what ran in out_info under "level_vqf"/"level"
-    for the caller's certificate. A refused VQF backend leaves the
-    corrections untouched (pitch_depression with it), and a static
-    shift requested alongside still applies as the fallback.
+    pitch becomes the levelled pitch, and the path is marked
+    pitch_is_levelled); static_level adds the measured static shift to
+    every roll when the VQF backend did not apply. Both record what
+    ran in out_info under "level_vqf"/"level" for the caller's
+    certificate. A refused VQF backend leaves the corrections
+    untouched, and a static shift requested alongside still applies
+    as the fallback. A pitch depression is framing, not levelling:
+    it rides on the Aim pitch in projection (framing.aim), so it is
+    not a builder input.
     """
     from steadycut.ingest.telemetry import read_telemetry
     from steadycut.stabilization import orientation as O
@@ -536,8 +538,7 @@ def build_gyro_path(spec: ClipSpec, stamp_offset_ms: float = 0.0,
             points = [replace(
                 p, roll=(float(d) if roll_replace
                          else float(p.roll) + float(d)),
-                pitch=(float(q) + float(pitch_depression)
-                       if pitch_depression is not None else float(q)))
+                pitch=float(q))
                 for p, d, q in zip(points, dl, dp)]
             pitch_is_levelled = True
             level_vqf_applied = True
@@ -559,29 +560,20 @@ def build_gyro_path(spec: ClipSpec, stamp_offset_ms: float = 0.0,
 
 
 def compose_slots(stab_path: StabPath, framing_pitch: float):
-    """Renderer slots from a StabPath: correction pitch plus framing pitch.
+    """Renderer slots from a StabPath and a framing pitch alone.
 
-    This is the one place the framing pitch enters the slot pitch, and
-    the only slot a StabPath does not already carry. Yaw, roll, t and
-    fov pass through unchanged.
-
-    A path marked pitch_is_levelled is the exception: its pitch values
-    are already the absolute levelled slot pitches (the builder's
-    level-vqf backend replaced the correction pitch with them), so no
-    framing pitch is added. That preserves the discard a level-vqf branch achieves by
-    writing pitch=q over the composed
-    framing pitch. Adding it back here would put the framing pitch on
-    top of a pitch that deliberately dropped it; storing q minus the
-    framing pitch instead would lose bits in the subtract/re-add round
-    trip and break exact slot equality.
+    The framing-only spelling of framing.aim.compose: the Aim
+    carries just the framing pitch, so the slot pitch is the
+    correction pitch plus it -- except on a levelled path, whose
+    pitches already are the absolute levelled slot pitches and
+    pass through unchanged (the Aim pitch base is zero there; see
+    framing.aim for the merged pitch semantics). Yaw, roll, t and
+    fov pass through unchanged. Callers with yaw biases, a pitch
+    aim or depression, or world anchors build the Aim directly and
+    call compose().
     """
-    from steadycut.render.reframe import ControlPoint
-    levelled = getattr(stab_path, "pitch_is_levelled", False)
-    return [ControlPoint(t=q.t, yaw=q.yaw,
-                         pitch=(float(q.pitch) if levelled
-                                else float(q.pitch) + float(framing_pitch)),
-                         roll=q.roll, fov=q.fov)
-            for q in stab_path]
+    from steadycut.framing.aim import build_aim, compose
+    return compose(build_aim(stab_path, framing_pitch), stab_path)
 
 
 def fit_drift(points: list[tuple[float, float]]) -> tuple[float, float]:

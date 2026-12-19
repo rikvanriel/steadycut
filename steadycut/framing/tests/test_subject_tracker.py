@@ -48,6 +48,52 @@ RESEED_T = 3.0           # manual re-seed time in the crossing stack scene
 REPO = Path(__file__).resolve().parents[3]
 
 
+def _aimed(pts, anchors, imu, axis_map, offset_ms, start=0.0):
+    """World anchors -> slots through build_aim/compose.
+
+    The production composition the CLI uses: framing pitch 0
+    because the points handed in already carry the base pitch the
+    test wants outside coverage (inside coverage the aim replaces
+    all three slots either way). Returns (out, n, coverage,
+    covered) with coverage/covered on the pts clock.
+    """
+    from steadycut.framing.aim import build_aim, compose
+    from steadycut.steadycut import _world_aim_context
+    anchors = sorted((float(t), float(y), float(p)) for t, y, p in anchors)
+    pts = list(pts)
+    if not anchors:
+        return pts, 0, None, []
+    ctx = _world_aim_context(imu, axis_map, offset_ms, anchors, start)
+    aim = build_aim(
+        pts, 0.0,
+        world_anchors=tuple((t + start, y, p) for t, y, p in anchors),
+        coverage=(anchors[0][0], anchors[-1][0]),
+        world_context=ctx, world_start=start)
+    out = compose(aim, pts)
+    covered = [i for i, p in enumerate(pts)
+               if anchors[0][0] <= p.t <= anchors[-1][0]]
+    return out, len(anchors), (anchors[0][0], anchors[-1][0]), covered
+
+
+def _subject_aimed(pts, track_path, imu, axis_map, offset_ms, start=0.0):
+    """Subject track v1 -> slots through build_aim/compose.
+
+    Accepted samples become world anchors via
+    `track_to_aim_anchors` (lost samples carry none, so the aim
+    lerps across a lost span); composition, gravity levelling and
+    coverage are exactly `_aimed`. Returns (out, n, coverage,
+    covered, lost_spans) on the pts clock.
+    """
+    from steadycut.framing.subject_tracker import (
+        load_track, lost_spans, track_to_aim_anchors)
+    samples = load_track(track_path)
+    spans = [(a - start, b - start) for a, b in lost_spans(samples)]
+    anchors = track_to_aim_anchors(samples, start=start)
+    out, n, cov, covered = _aimed(
+        pts, anchors, imu, axis_map, offset_ms, start=start)
+    return out, n, cov, covered, spans
+
+
 def _theta(t):
     rel = (t - OFFSET_MS / 1000.0) + 0.5
     return PAN_DPS * rel + SHAKE_DEG * np.sin(2 * np.pi * SHAKE_HZ * rel)
@@ -266,14 +312,13 @@ def test_cli_flag_and_envelope_key_together():
     assert ns2.subject_track == "t.json"
 
 
-def test_apply_subject_track_identity_and_all_lost(tmp_path):
+def test_subject_track_aim_identity_and_all_lost(tmp_path):
     """V1 -> aim on identity attitudes: accepted anchors land exact,
     lost samples carry no anchor (the aim lerps across the gap), and
     an all-lost track passes through with spans still reported."""
     from steadycut.framing.subject_tracker import TrackSample, write_track
     from steadycut.render.reframe import ControlPoint
     from steadycut.testing.synthetic_profile import AXIS
-    from steadycut.steadycut import apply_subject_track
     # Zero gyro + constant up accel: WORLD == BODY at every sample, so
     # the composed slots read the anchors back exactly.
     tt = np.arange(5000) / 1000.0
@@ -288,18 +333,21 @@ def test_apply_subject_track_identity_and_all_lost(tmp_path):
     write_track(track, [TrackSample(1.0, 170.0, 10.0, 1.0, False),
                         TrackSample(2.0, 180.0, 15.0, 0.0, True),
                         TrackSample(3.0, -170.0, 20.0, 0.9, False)])
-    out, n, cov, covered, spans = apply_subject_track(
+    out, n, cov, covered, spans = _subject_aimed(
         pts, track, imu, AXIS, 0.0)
     assert n == 2 and cov == (1.0, 3.0) and covered == [1, 2, 3]
     assert spans == [(2.0, 2.0)]
-    assert out[0] is pts[0] and out[4] is pts[4]
+    # compose() rebuilds every point; outside coverage the values
+    # pass through unchanged.
+    for o, q in ((out[0], pts[0]), (out[4], pts[4])):
+        assert (o.yaw, o.pitch, o.roll) == (q.yaw, q.pitch, q.roll)
     # Seam: t=2 is the lost sample; the aim lerps 170 -> 190 (the
     # unwrapped -170) across it, halfway at exactly 180.
     assert out[1].yaw == pytest.approx(170.0) and out[1].pitch == pytest.approx(10.0)
     assert out[2].yaw == pytest.approx(180.0) and out[2].pitch == pytest.approx(15.0)
     assert out[3].yaw == pytest.approx(190.0) and out[3].pitch == pytest.approx(20.0)
     write_track(track, [TrackSample(1.0, 0.0, 0.0, 0.0, True)])
-    out2, n2, cov2, covered2, spans2 = apply_subject_track(
+    out2, n2, cov2, covered2, spans2 = _subject_aimed(
         pts, track, imu, AXIS, 0.0)
     assert (n2, cov2, covered2) == (0, None, [])
     assert spans2 == [(1.0, 1.0)]
@@ -492,11 +540,10 @@ def clean_stack(sphere_scene, nano_weights, tmp_path_factory):
     tmp = tmp_path_factory.mktemp("t2stack")
     res = _track_sphere(src, imu)
     from steadycut.framing.subject_tracker import write_track
-    from steadycut.steadycut import apply_subject_track
     from steadycut.testing.synthetic_profile import AXIS
     track_path = write_track(tmp / "track.json", res.samples)
     base = _base_pts(sphere_scene)
-    pts_aimed, n, cov, _covered, spans = apply_subject_track(
+    pts_aimed, n, cov, _covered, spans = _subject_aimed(
         base, track_path, imu, AXIS, OFFSET_MS)
     assert n > 20 and spans == []
     rendered = _rendered(tmp, src, pts_aimed, "aimed.mp4")
@@ -567,7 +614,6 @@ def test_stack_wander_occupancy_on_rendered_pixels(sphere_scene, nano_weights,
     base = _base_pts(sphere_scene)
     from steadycut.framing.path_optimizer import (
         occupancy_against_implied, solve_wander_from_samples)
-    from steadycut.steadycut import _apply_world_aim_anchors
     from steadycut.testing.synthetic_profile import AXIS
     wres = solve_wander_from_samples(
         res.samples, h_fov_deg=float(base[0].fov), aspect_w_h=960.0 / 720.0)
@@ -590,7 +636,7 @@ def test_stack_wander_occupancy_on_rendered_pixels(sphere_scene, nano_weights,
     assert cum <= 0.5
     pts = list(base)
     for seg in wres.segments():
-        pts, n_seg, _cov, _covered = _apply_world_aim_anchors(
+        pts, n_seg, _cov, _covered = _aimed(
             pts, seg, imu, AXIS, OFFSET_MS)
         assert n_seg == len(seg)
     rendered = _rendered(tmp_path, src, pts, "wander.mp4")
@@ -604,9 +650,8 @@ def test_stack_wander_occupancy_on_rendered_pixels(sphere_scene, nano_weights,
     assert np.max(np.abs(u - 0.5)) > 0.03          # it roamed, not centred
     # Control: centred absolute aim on the same track holds u at 0.5.
     from steadycut.framing.subject_tracker import write_track
-    from steadycut.steadycut import apply_subject_track
     track_path = write_track(tmp_path / "track.json", res.samples)
-    pts_c, _n, _cov, _covd, _spans = apply_subject_track(
+    pts_c, _n, _cov, _covd, _spans = _subject_aimed(
         base, track_path, imu, AXIS, OFFSET_MS)
     rendered_c = _rendered(tmp_path, src, pts_c, "centred.mp4")
     uc, _vc = _judge_fractions(rendered_c, tex)
@@ -646,7 +691,7 @@ def test_stack_wander_correcting_aim_on_rendered_pixels(sphere_scene,
     """Stack with a CORRECTING wander aim on pixels: the subject's
     world yaw walks fast enough (18 deg/s, 54 degrees over the
     scene) to leave the flat band at the delivered fov, so the
-    wander aim must MOVE through `_apply_world_aim_anchors` -- the
+    wander aim must MOVE through the aim composition -- the
     held-aim stack test above never exercises the correcting path,
     so a sign error there would pass it while breaking real
     corrections.  Rendered u must track the aim's predicted u."""
@@ -664,7 +709,6 @@ def test_stack_wander_correcting_aim_on_rendered_pixels(sphere_scene,
     assert np.median(errs) < 2.0 and errs.max() < 5.0
     base = _base_pts(scene)
     from steadycut.framing.path_optimizer import solve_wander_from_samples
-    from steadycut.steadycut import _apply_world_aim_anchors
     from steadycut.testing.synthetic_profile import AXIS
     wres = solve_wander_from_samples(
         res.samples, h_fov_deg=float(base[0].fov), aspect_w_h=960.0 / 720.0)
@@ -680,7 +724,7 @@ def test_stack_wander_correcting_aim_on_rendered_pixels(sphere_scene,
     assert wres.report["hard_frame_violations"] == 0
     pts = list(base)
     for seg in wres.segments():
-        pts, n_seg, _cov, _covered = _apply_world_aim_anchors(
+        pts, n_seg, _cov, _covered = _aimed(
             pts, seg, imu, AXIS, OFFSET_MS)
         assert n_seg == len(seg)
     rendered = _rendered(tmp_path, src, pts, "wander_correcting.mp4")
@@ -1175,11 +1219,10 @@ def cross_stack(cross_scene, nano_weights, tmp_path_factory):
     tmp = tmp_path_factory.mktemp("t3crossstack")
     res = _track_cross(src, imu, _cross_seeds())
     from steadycut.framing.subject_tracker import write_track
-    from steadycut.steadycut import apply_subject_track
     from steadycut.testing.synthetic_profile import AXIS
     track_path = write_track(tmp / "track.json", res.samples)
     base = _base_pts_for(src, imu, CROSS_DUR)
-    pts_aimed, n, cov, _covered, spans = apply_subject_track(
+    pts_aimed, n, cov, _covered, spans = _subject_aimed(
         base, track_path, imu, AXIS, OFFSET_MS)
     from steadycut.render.reframe import render
     def _render(pts, name):
@@ -1306,7 +1349,6 @@ def test_midlock_reseed_on_other_skier_is_visible_break(
     from steadycut.framing.subject_coords import yaw_pitch_to_dir
     from steadycut.framing.subject_tracker import (
         TrackSeed, lost_spans, track_to_aim_anchors, write_track)
-    from steadycut.steadycut import apply_subject_track
     from steadycut.testing.synthetic_profile import AXIS
     src, imu, _tex = cross_scene
     reseat_t = 1.0
@@ -1351,7 +1393,7 @@ def test_midlock_reseed_on_other_skier_is_visible_break(
                for t, _y, _p in track_to_aim_anchors(s))
     track_path = write_track(tmp_path / "midlock.json", s)
     base = _base_pts_for(src, imu, CROSS_DUR)
-    _pts, n_anchors, _cov, _covered, spans = apply_subject_track(
+    _pts, n_anchors, _cov, _covered, spans = _subject_aimed(
         base, track_path, imu, AXIS, OFFSET_MS)
     print(f"\nmid-lock aim: {n_anchors} anchors, spans {spans}")
     assert spans == lost_spans(s)
@@ -1636,11 +1678,10 @@ def test_dual_fisheye_rear_first_track_aim_renders_subject_centre(
     assert np.median(errs) < 2.0 and max(errs) < 5.0
 
     track_path = write_track(tmp_path / "track.json", res.samples)
-    from steadycut.steadycut import apply_subject_track
     from steadycut.render.reframe import ControlPoint
     base = [ControlPoint(t=0.0, yaw=0.0, pitch=0.0, roll=0.0, fov=120.0),
             ControlPoint(t=DUR, yaw=0.0, pitch=0.0, roll=0.0, fov=120.0)]
-    aim, n_anchors, _, _, _ = apply_subject_track(base, track_path, imu,
+    aim, n_anchors, _, _, _ = _subject_aimed(base, track_path, imu,
                                                   AXIS, 0.0)
     assert n_anchors > 0
     # Gate away from the provider-yaw-90 stitch seam (t=1.5 would put
@@ -2616,7 +2657,7 @@ def test_real_file006_seam_gap_refused_by_bridge_cap(nano_weights):
     (the torn-meridian fixture and the pitched great-circle bridge
     unit). Note the refusal is labelling only: the render aim still
     interpolates yaw/pitch between the bracketing accepted anchors
-    across this refused span (see `apply_subject_track`). Seed
+    across this refused span (see `_subject_aimed`). Seed
     pixels and the +60 ms sync offset are the measured file006
     values (subject px at t=480 in the right lens; re-seed px at
     t=540)."""

@@ -183,26 +183,30 @@ def test_level_vqf_roll_mode_follows_the_builder_corner(
         assert p.roll == pytest.approx(expected, abs=1e-9)
 
 
-def test_level_vqf_pitch_depression_rides_the_levelled_pitch(
+def test_level_vqf_pitch_is_bare_and_depression_rides_the_aim_pitch(
         monkeypatch) -> None:
-    """Depression offsets the levelled pitch inside the builder.
+    """The builder stores the levelled pitch bare; depression is framing.
 
-    Slot pitch minus levelled pitch is the depression at every point,
-    and the framing pitch (-12 here) is still discarded: composing
-    adds nothing. With no depression the pitch is the levelled pitch
-    unchanged.
+    StabPath pitch is the levelled pitch exactly. The framing pitch
+    (-12 here) still contributes nothing on a levelled path, and a
+    requested depression lands on the Aim pitch in projection:
+    composed slot pitch minus levelled pitch is the depression at
+    every point. With no depression the composed pitch is the
+    levelled pitch unchanged.
     """
+    from steadycut.framing.aim import build_aim, compose
     _patch_telemetry(monkeypatch)
     spec = _level_spec()
     _patch_level_shifts(monkeypatch, spec.start)
-    stab = build_gyro_path(spec, level_vqf=True, pitch_depression=-5.0)
+    stab = build_gyro_path(spec, level_vqf=True)
     for p in stab:
-        assert p.pitch == pytest.approx(0.5 * p.t - 5.0, abs=1e-9)
+        assert p.pitch == pytest.approx(0.5 * p.t, abs=1e-9)
     slots = compose_slots(stab, spec.framing_pitch)
     assert [s.pitch for s in slots] == [p.pitch for p in stab]
-    plain = build_gyro_path(spec, level_vqf=True, pitch_depression=None)
-    for p in plain:
-        assert p.pitch == pytest.approx(0.5 * p.t, abs=1e-9)
+    depressed = compose(
+        build_aim(stab, spec.framing_pitch, pitch_depression=-5.0), stab)
+    for s, p in zip(depressed, stab):
+        assert s.pitch == pytest.approx(p.pitch - 5.0, abs=1e-9)
 
 
 def test_level_vqf_reads_the_wide_context(monkeypatch) -> None:
@@ -262,8 +266,9 @@ def test_refused_level_vqf_falls_back_to_the_static_shift(
         monkeypatch) -> None:
     """A refused VQF backend leaves pitch bare and runs the static shift.
 
-    The requested depression drops with the refused pitch (the caller
-    records that from the same info); the rolls carry the static
+    The requested depression drops with the refused pitch (the Aim
+    refuses to carry it on an unleveled path; the caller records
+    the drop from the same info); the rolls carry the static
     shift instead of the VQF one.
     """
     _patch_telemetry(monkeypatch)
@@ -271,7 +276,7 @@ def test_refused_level_vqf_falls_back_to_the_static_shift(
     _patch_level_shifts(monkeypatch, spec.start, refused=True)
     base = build_gyro_path(spec)
     info: dict = {}
-    stab = build_gyro_path(spec, level_vqf=True, pitch_depression=-5.0,
+    stab = build_gyro_path(spec, level_vqf=True,
                            static_level=True, out_info=info)
     shift = _static_shift_expected(spec)
     assert not stab.pitch_is_levelled

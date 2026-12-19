@@ -389,7 +389,7 @@ def track_to_aim_anchors(samples, start=0.0):
     along the accepted series so a seam-crossing track interpolates the short
     way in the aim. Anchor times are clip-relative (v1 media time
     minus `start`, the clip start on the media clock), matching the
-    absolute-aim track contract `_apply_world_aim_anchors` consumes.
+    absolute-aim track contract the Aim world anchors consume.
     """
     acc = [s for s in samples if not s.lost]
     if not acc:

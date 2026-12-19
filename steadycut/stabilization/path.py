@@ -39,8 +39,9 @@ class StabPath:
 
     `pitch_is_levelled` marks the one exception: when the builder's
     level-vqf backend applied, the pitch values are already the
-    absolute levelled slot pitches (plus any depression offset), not
-    corrections, and compose_slots adds no framing pitch to them.
+    absolute levelled slot pitches, not corrections, and the Aim
+    pitch base is zero for such a path (a depression, when asked
+    for, rides on the Aim pitch in projection).
     """
     points: tuple[PathPoint, ...] = ()
     pitch_is_levelled: bool = False

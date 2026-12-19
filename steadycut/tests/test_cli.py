@@ -241,7 +241,8 @@ def test_pitch_depression_round_trips_through_the_job_envelope(
 
 
 def _run_main_with_builder_levelling(monkeypatch, tmp_path: Path, *,
-                                     applied: bool):
+                                     applied: bool,
+                                     pitch_aim: bool = False):
     """Run main() to the render call with the builder stubbed.
 
     The stub returns the StabPath the real builder would have built
@@ -263,10 +264,12 @@ def _run_main_with_builder_levelling(monkeypatch, tmp_path: Path, *,
     from steadycut.render import reframe as _rf
     from steadycut.stabilization.path import PathPoint, StabPath
 
-    # Levelled pitches (depression already applied by the builder) and
-    # rolls at the four stub points; the refused case carries the bare
-    # correction pitch 99 and the base rolls plus the static shift.
-    qs = np.array([-20.0, -7.5, 0.0, 12.25]) - 5.0
+    # Bare levelled pitches as the builder returns them (the -5
+    # depression lands on the Aim pitch in projection, not in the
+    # builder) and rolls at the four stub points; the refused case
+    # carries the bare correction pitch 99 and the base rolls plus
+    # the static shift.
+    qs = np.array([-20.0, -7.5, 0.0, 12.25])
     base_roll = np.array([0.5, -1.25, 2.0, -3.0])
     if applied:
         pitches = list(qs)
@@ -348,13 +351,17 @@ def _run_main_with_builder_levelling(monkeypatch, tmp_path: Path, *,
     src = tmp_path / "f.insv"
     src.write_bytes(b"\x00" * 64)
     out = tmp_path / "o.mp4"
+    pitch_flags = (["--pitch-aim", "-5"] if pitch_aim
+                   else ["--pitch-depression", "-5"])
     rc = main([str(src), "--start", "10", "--dur", "5",
                "--out", str(out), "--level-vqf",
-               "--pitch", "-10", "--pitch-depression", "-5",
+               "--pitch", "-10", *pitch_flags,
                "--stitch", "legacy", "--no-2d"])
     cert_path = out.with_suffix(".cert.json")
     cert = json.loads(cert_path.read_text()) if cert_path.exists() else {}
-    expected_pitch = list(qs) if applied else [89.0] * 4
+    # Applied: levelled pitches plus the depression the Aim pitch
+    # carries (-5). Refused: bare correction 99 + framing -10.
+    expected_pitch = (list(qs - 5.0) if applied else [89.0] * 4)
     return rc, captured.get("build_kwargs", {}), \
         captured.get("pts", []), cert, expected_pitch
 
@@ -363,17 +370,18 @@ def test_main_records_the_builder_level_vqf_certificate(
         monkeypatch, tmp_path: Path, capsys) -> None:
     """Applied levelling: cert keys, print, and untouched slots.
 
-    The builder flag wiring is pinned too: main must pass its
-    --level-vqf/--pitch-depression/static choices into the builder.
-    The rendered pitches are the builder's levelled pitches exactly
-    (the -10 framing pitch is discarded by the levelled path), and
-    the rolls pass through main unedited.
+    The builder flag wiring is pinned too: main passes its
+    --level-vqf/static choices into the builder and the depression
+    into the Aim (never the builder). The rendered pitches are the
+    levelled pitches plus the Aim depression (the -10 framing pitch
+    is discarded by the levelled path), and the rolls pass through
+    main unedited.
     """
     rc, kwargs, pts, cert, expected = _run_main_with_builder_levelling(
         monkeypatch, tmp_path, applied=True)
     assert rc == 0
     assert kwargs["level_vqf"] is True
-    assert kwargs["pitch_depression"] == -5.0
+    assert "pitch_depression" not in kwargs
     assert kwargs["static_level"] is True
     assert [p.pitch for p in pts] == pytest.approx(expected)
     assert [p.roll for p in pts] == [1.0, 2.0, 3.0, 4.0]
@@ -384,6 +392,33 @@ def test_main_records_the_builder_level_vqf_certificate(
     assert cert["pitch_depression_deg"] == -5.0
     assert "pitch_depression_dropped" not in cert
     assert "roll add" in capsys.readouterr().out
+
+
+def test_main_pitch_aim_line_states_trend_relative_semantics(
+        monkeypatch, tmp_path: Path, capsys) -> None:
+    """Pitch aim composes against the trend; the line says so.
+
+    On the stubbed levelled path the slot pitch is the levelled
+    pitch plus the -5 aim (the number a -5 depression would
+    produce), the certificate carries pitch_aim_deg, and the CLI
+    line reads trend-relative -- never "(absolute)", which was
+    the pre-Aim overwrite semantics. The --pitch-aim help states
+    the levelled case too.
+    """
+    rc, _kwargs, pts, cert, expected = _run_main_with_builder_levelling(
+        monkeypatch, tmp_path, applied=True, pitch_aim=True)
+    assert rc == 0
+    assert [p.pitch for p in pts] == pytest.approx(expected)
+    assert cert["pitch_aim_deg"] == -5.0
+    assert "pitch_depression_deg" not in cert
+    out = capsys.readouterr().out
+    assert "pitch aim -5.0deg (against the stabilised trend)" in out
+    assert "(absolute)" not in out
+    helps = {a.option_strings[0]: a.help
+             for a in build_parser()._actions
+             if a.option_strings}
+    assert "levelled pitch + DEG" in helps["--pitch-aim"]
+    assert "stabilised trend" in helps["--pitch-aim"]
 
 
 def test_main_reports_a_dropped_depression_when_the_builder_refuses(
