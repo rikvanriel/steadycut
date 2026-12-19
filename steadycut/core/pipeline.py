@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING
 
 import cv2
 import numpy as np
+from numpy.lib.stride_tricks import sliding_window_view
 
 if TYPE_CHECKING:
     from steadycut.ingest.cameras.profiles import CameraProfile
@@ -314,6 +315,32 @@ class WorldPathRefused(Exception):
         self.info = info
 
 
+def _median_filter_reflect(x, k):
+    """1-D median filter with scipy.ndimage ``mode='reflect'`` semantics.
+
+    ``reflect`` repeats the edge sample (numpy ``symmetric`` padding),
+    the window extends ``k // 2`` samples left of each output, and the
+    result is the ``k // 2``-th smallest window value -- the upper
+    middle for even ``k``, never an average of the two middles.
+    Windows are partitioned in chunks so a wide window (k=1000 over a
+    10-minute 200 Hz stream) stays bounded instead of materialising
+    every window at once.
+    """
+    x = np.asarray(x)
+    n = len(x)
+    if k <= 1 or n == 0:
+        return x.copy()
+    half = k // 2
+    xp = np.pad(x, (half, k - 1 - half), mode="symmetric")
+    windows = sliding_window_view(xp, k)
+    out = np.empty(n, dtype=x.dtype)
+    rows = max(1, (1 << 22) // k)
+    for s in range(0, n, rows):
+        e = min(n, s + rows)
+        out[s:e] = np.partition(windows[s:e], half, axis=1)[:, half]
+    return out
+
+
 def correction_world_axes(t, gyro, accel, axis_map, psi_tau_s, pitch_tau_s,
                           roll_tau_s, holder=(35.0, 10.0, 30.0),
                           gate_deg=8.0):
@@ -335,7 +362,6 @@ def correction_world_axes(t, gyro, accel, axis_map, psi_tau_s, pitch_tau_s,
     world frame.
     """
     import vqf
-    from scipy.ndimage import median_filter
     from steadycut.stabilization import orientation as O
     from steadycut.stabilization.vqf_level import _handed_signs, quat_to_mat
     t = np.asarray(t, float)
@@ -352,7 +378,8 @@ def correction_world_axes(t, gyro, accel, axis_map, psi_tau_s, pitch_tau_s,
     up_att = R[:, 2, :]  # body components of world-up (row 2)
     an = acc / (np.linalg.norm(acc, axis=1, keepdims=True) + 1e-12)
     k = max(1, int(round(5.0 / dt)))
-    med = np.column_stack([median_filter(an[:, i], size=k) for i in range(3)])
+    med = np.column_stack([_median_filter_reflect(an[:, i], k)
+                           for i in range(3)])
     med = med / (np.linalg.norm(med, axis=1, keepdims=True) + 1e-12)
     gate = np.degrees(np.arccos(np.clip(
         np.einsum("ij,ij->i", up_att, med), -1.0, 1.0)))
