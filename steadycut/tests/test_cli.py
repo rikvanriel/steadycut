@@ -119,6 +119,11 @@ def test_the_corner_default_is_the_validated_one() -> None:
     assert lib == 0.15
     from steadycut.framing.policies import policy_for
     assert policy_for("mtb").corner_hz == 0.15
+    assert policy_for("mtb_travel").corner_hz == 0.15
+    assert policy_for("ski").corner_hz == 0.02
+    # ground registers no corner: the CLI resolves its None to the
+    # same 0.15 default above (policy.corner_hz or 0.15 in main).
+    assert policy_for("ground").corner_hz is None
 
 
 def _exdev_once(monkeypatch):
@@ -277,6 +282,7 @@ def _run_main_with_builder_levelling(monkeypatch, tmp_path: Path, *,
     """
     import contextlib
     import json
+    import math
     from types import SimpleNamespace
 
     import numpy as np
@@ -312,17 +318,25 @@ def _run_main_with_builder_levelling(monkeypatch, tmp_path: Path, *,
         captured["build_kwargs"] = kwargs
         if out_info is not None:
             if applied:
+                # Mirror the real builder's predicate: adaptive
+                # (settled tau 0.5 s, roll replaces) only under the
+                # tau-3 corner; at the default corner here the
+                # effective tau is 3.0 s and the mode is add. A
+                # degraded window reports tau 3 either way.
+                corner = kwargs.get("corner_hz", 0.15)
+                adaptive = corner < 1.0 / (2.0 * math.pi * 3.0)
                 lv_info = {"shift_p95": 2.5, "turn_frac": 0.25,
-                           "roll_tau_settled_s": 0.5}
+                           "roll_tau_settled_s": (
+                               0.5 if adaptive and not degraded
+                               else 3.0)}
                 if degraded:
                     # Turn-majority constant hold, shipped applied.
-                    lv_info = {"shift_p95": 2.5, "turn_frac": 0.85,
-                               "degraded": True,
-                               "roll_tau_settled_s": 3.0}
+                    lv_info = {**lv_info, "turn_frac": 0.85,
+                               "degraded": True}
                 out_info["level_vqf"] = {
                     "applied": True,
                     "info": lv_info,
-                    "roll_mode": "add"}
+                    "roll_mode": "replace" if adaptive else "add"}
             else:
                 out_info["level_vqf"] = {
                     "applied": False,
@@ -421,7 +435,7 @@ def test_main_records_the_builder_level_vqf_certificate(
     assert cert["level_vqf"]["applied"] is True
     assert "degraded" not in cert["level_vqf"]  # present only when true
     assert cert["level_vqf"]["roll_mode"] == "add"
-    assert cert["level_vqf"]["roll_tau_settled_s"] == 0.5
+    assert cert["level_vqf"]["roll_tau_settled_s"] == 3.0
     assert cert["level_vqf"]["static_skipped"] is True
     assert cert["level_vqf"]["shift_p95"] == 2.5
     assert cert["pitch_depression_deg"] == -5.0

@@ -300,17 +300,25 @@ def _gain(truth, out, dt=0.01):
 
 
 def test_settled_roll_tau_tracks_a_fast_tilt():
-    # Settled samples smooth at tau 0.5 s: a 0.2 Hz roll tilt (the
-    # band pixel validation showed is real camera motion) passes at
-    # >= 0.5 gain -- a tau-3 two-pass gain there is ~0.07 --
-    # while 5 Hz vibration is still attenuated to <= 0.01.
+    # Scoped to an adaptive window: the caller hands in the settled
+    # tau (the builder does so only where its corner predicate
+    # held; see test_profile_pipeline). With that tau, settled
+    # samples smooth at 0.5 s: a 0.2 Hz roll tilt (the band pixel
+    # validation showed is real camera motion) passes at >= 0.5
+    # gain -- a tau-3 two-pass gain there is ~0.07 -- while
+    # 5 Hz vibration is still attenuated to <= 0.01.
     t, gyro, accel, th = _sine_tilt(0.2)
     s, _ps, info = VL.level_shifts(t, gyro, accel, Map())
+    assert info["roll_tau_settled_s"] == VL.LEVEL_TAU_S, info
+    assert abs(_gain(th, s)) <= 0.15, _gain(th, s)
+    s, _ps, info = VL.level_shifts(
+        t, gyro, accel, Map(), settled_tau_s=VL.LEVEL_TAU_SETTLED_S)
     assert info["roll_tau_settled_s"] == VL.LEVEL_TAU_SETTLED_S, info
     assert "degraded" not in info and "refused" not in info, info
     assert _gain(th, s) >= 0.5, _gain(th, s)
     t, gyro, accel, th = _sine_tilt(5.0)
-    s, _ps, _info = VL.level_shifts(t, gyro, accel, Map())
+    s, _ps, _info = VL.level_shifts(
+        t, gyro, accel, Map(), settled_tau_s=VL.LEVEL_TAU_SETTLED_S)
     assert abs(_gain(th, s)) <= 0.01, _gain(th, s)
 
 
@@ -319,7 +327,8 @@ def test_pitch_smoothing_stays_at_tau3():
     # 0.2 Hz pitch tilt passes at a tau-3 two-pass gain
     # (~0.07), not at the settled roll gain (>= 0.5 above).
     t, gyro, accel, th = _sine_tilt(0.2, axis="pitch")
-    _s, ps, info = VL.level_shifts(t, gyro, accel, Map())
+    _s, ps, info = VL.level_shifts(
+        t, gyro, accel, Map(), settled_tau_s=VL.LEVEL_TAU_SETTLED_S)
     assert info["roll_tau_settled_s"] == VL.LEVEL_TAU_SETTLED_S, info
     assert abs(_gain(th, ps)) <= 0.15, _gain(th, ps)
 
@@ -376,11 +385,14 @@ def test_frozen_span_keeps_the_slow_tau(monkeypatch):
     # span smoothed at the settled tau would move by the swing
     # attenuation at the midpoints (measured 6-11 deg here).
     t, gyro, accel, n_c, n_t = _slalom_fixture()
-    s, _ps, info = VL.level_shifts(t, gyro, accel, Map())
+    s, _ps, info = VL.level_shifts(
+        t, gyro, accel, Map(), settled_tau_s=VL.LEVEL_TAU_SETTLED_S)
     assert info["n_bridged"] >= 1 and "degraded" not in info, info
     assert info["roll_tau_settled_s"] == VL.LEVEL_TAU_SETTLED_S, info
     monkeypatch.setattr(VL, "LEVEL_TAU_SETTLED_S", VL.LEVEL_TAU_S)
-    s_slow, _ps2, _info2 = VL.level_shifts(t, gyro, accel, Map())
+    s_slow, _ps2, info2 = VL.level_shifts(
+        t, gyro, accel, Map(), settled_tau_s=VL.LEVEL_TAU_SETTLED_S)
+    assert info2["roll_tau_settled_s"] == VL.LEVEL_TAU_S, info2
     for a in (n_c, n_c + n_t):
         mid = a + n_t // 2
         assert abs(float(s[mid] - s_slow[mid])) < 1.0, (
@@ -404,11 +416,14 @@ def test_degraded_window_never_takes_the_settled_tau(monkeypatch):
     gyro[n_c:n_c + n_t, 1] = 10.0
     accel = np.zeros((n, 3))
     accel[:, 1] = 9.81
-    s, ps, info = VL.level_shifts(t, gyro, accel, Map())
+    s, ps, info = VL.level_shifts(
+        t, gyro, accel, Map(), settled_tau_s=VL.LEVEL_TAU_SETTLED_S)
     assert info["degraded"] is True, info
     assert info["roll_tau_settled_s"] == VL.LEVEL_TAU_S, info
     monkeypatch.setattr(VL, "LEVEL_TAU_SETTLED_S", 0.05)
-    s2, ps2, _info2 = VL.level_shifts(t, gyro, accel, Map())
+    s2, ps2, info2 = VL.level_shifts(
+        t, gyro, accel, Map(), settled_tau_s=VL.LEVEL_TAU_SETTLED_S)
+    assert info2["roll_tau_settled_s"] == VL.LEVEL_TAU_S, info2
     assert np.array_equal(s, s2)
     assert np.array_equal(ps, ps2)
 

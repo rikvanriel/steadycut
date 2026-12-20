@@ -23,9 +23,11 @@ never invented. Eye decides magnitude on footage.
 import numpy as np
 
 # Smoothing timescales (s) for the level shifts. Pitch always rides
-# LEVEL_TAU_S; roll rides LEVEL_TAU_SETTLED_S outside frozen spans
-# and LEVEL_TAU_S inside them, and LEVEL_TAU_S everywhere on a
-# degraded window (which keeps the pre-adaptive behaviour).
+# LEVEL_TAU_S. Roll rides the settled tau the caller hands in
+# outside frozen spans and LEVEL_TAU_S inside them, and LEVEL_TAU_S
+# everywhere on a degraded window. The caller hands in
+# LEVEL_TAU_SETTLED_S only on an adaptive window (see
+# level_shifts); the default settled tau is LEVEL_TAU_S.
 LEVEL_TAU_S = 3.0
 LEVEL_TAU_SETTLED_S = 0.5
 
@@ -277,14 +279,14 @@ def _level_refusal(t, reason):
     return zeros, zeros.copy(), {"refused": reason}
 
 
-def level_shifts(t, gyro, accel, axis_map, sel=None):
+def level_shifts(t, gyro, accel, axis_map, sel=None, settled_tau_s=None):
     """Per-sample roll-slot shifts (deg) from VQF-predicted body gravity.
 
     Returns (shifts, pitch_shifts, info); info carries
     turn_frac/n_turns for the cert (rev2: duty-cycle visibility), the
-    settled roll tau actually used (roll_tau_settled_s: the frozen/
-    degraded tau on a degraded window, else the settled tau), and
-    the p95 shift size.
+    settled roll tau actually used (roll_tau_settled_s:
+    LEVEL_TAU_S on a degraded or non-adaptive window, else the
+    settled tau handed in), and the p95 shift size.
 
     sel: optional boolean mask scoping turn_frac to the delivery
     window. Pass WIDE arrays (attitude needs context: q0 from a violent
@@ -293,6 +295,13 @@ def level_shifts(t, gyro, accel, axis_map, sel=None):
     The refusal anchor counts ignore sel: bridged spans (n_b) and
     settled samples (settled_n, outside every frozen span) are counted
     over the full wide arrays handed in.
+
+    settled_tau_s: roll smoothing tau (s) for settled (outside every
+    frozen span) samples. None -- the default -- is LEVEL_TAU_S
+    everywhere, the pre-adaptive behaviour bit for bit. An adaptive
+    caller passes LEVEL_TAU_SETTLED_S; frozen spans still ride
+    LEVEL_TAU_S, and a degraded window overrides the handed-in tau
+    to LEVEL_TAU_S either way.
 
     Refusal policy: failures never raise out of here. VQF errors
     (including a missing vqf module) and non-finite samples or shifts
@@ -306,7 +315,8 @@ def level_shifts(t, gyro, accel, axis_map, sel=None):
     """
     try:
         shifts, pitch_shifts, info = _level_shifts(
-            t, gyro, accel, axis_map, sel=sel)
+            t, gyro, accel, axis_map, sel=sel,
+            settled_tau_s=settled_tau_s)
     except Exception as exc:
         return _level_refusal(
             t, f"vqf level failed: {type(exc).__name__}: {exc}")
@@ -317,7 +327,7 @@ def level_shifts(t, gyro, accel, axis_map, sel=None):
     return shifts, pitch_shifts, info
 
 
-def _level_shifts(t, gyro, accel, axis_map, sel=None):
+def _level_shifts(t, gyro, accel, axis_map, sel=None, settled_tau_s=None):
     import vqf
     from steadycut.stabilization.level import tilt_from_gravity
     t = np.asarray(t, float)
@@ -514,21 +524,28 @@ def _level_shifts(t, gyro, accel, axis_map, sel=None):
     # are refused either way, but tau 3 everywhere leaves even the
     # refused return identical to the pre-adaptive behaviour.
     tau_guard = turn_frac > 0.5 and n_u > 0
+    # Effective settled tau: the handed-in tau on a non-degraded
+    # window, LEVEL_TAU_S when the caller handed in none (the
+    # default) or the degraded guard fires. A window whose
+    # effective tau is LEVEL_TAU_S smooths with the scalar tau,
+    # bit-identical to the pre-adaptive path.
+    requested_tau_s = (LEVEL_TAU_S if settled_tau_s is None
+                       else float(settled_tau_s))
     roll_tau_settled_s = (LEVEL_TAU_S if tau_guard
-                          else LEVEL_TAU_SETTLED_S)
-    if tau_guard:
+                          else requested_tau_s)
+    if roll_tau_settled_s == LEVEL_TAU_S:
         roll_tau = LEVEL_TAU_S
     else:
-        roll_tau = np.full(n, LEVEL_TAU_SETTLED_S)
+        roll_tau = np.full(n, roll_tau_settled_s)
         for a, b in spans:
             roll_tau[a:b + 1] = LEVEL_TAU_S
     # level reference carries no shake: the gyro path owns fast motion.
     # Zero-phase lowpass at level timescales (vibration-speed noise in
     # VQF attitude otherwise lands straight in the roll slots: measured
-    # 24 deg/frame pump measured on real footage from +-8 deg
-    # unsmoothed shifts).
-    # Roll smoothing is per-sample (settled fast, frozen slow, see
-    # the guard above); pitch keeps tau 3 (no measurement at this tau).
+    # 24 deg/frame pump from +-8 deg unsmoothed shifts).
+    # Roll smoothing is per-sample on an adaptive window (settled
+    # fast, frozen slow, see the guard above) and scalar tau 3
+    # otherwise; pitch keeps tau 3 (no measurement at this tau).
     from steadycut.stabilization.orientation import _smooth_1d
     shifts = _smooth_1d(shifts, t, roll_tau)
     pitch_shifts = _smooth_1d(pitch_shifts, t, LEVEL_TAU_S)

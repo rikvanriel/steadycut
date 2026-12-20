@@ -555,9 +555,29 @@ def build_gyro_path(spec: ClipSpec, stamp_offset_ms: float = 0.0,
         w = ((imu.time_s[m] >= spec.start)
              & (imu.time_s[m] < spec.start + spec.duration))
         sh = psh = None
+        # Slower than the level-smoothing corner, the base roll is
+        # already on the slow trend the level shift carries, so
+        # replace it; faster, add the shift. The corner lives here,
+        # so the predicate needs no copy elsewhere.
+        #
+        # The adaptive settled roll tau (LEVEL_TAU_SETTLED_S,
+        # outside frozen spans) applies only on those same
+        # replace-mode windows: the effective corner (the
+        # policy corner, or --corner when given) already sat under
+        # the tau-3 corner before the adaptive tau existed -- ski
+        # at its 0.02 Hz policy corner, say. Everywhere else the
+        # leveller is handed LEVEL_TAU_S, so its smoothing and the
+        # roll mode above are exactly the pre-adaptive ones. A
+        # degraded window the leveller ships still reports the
+        # effective settled tau it used (3.0 s) in its info.
+        roll_replace = corner_hz < 1.0 / (
+            2.0 * math.pi * _vl.LEVEL_TAU_S)
+        settled_tau_s = (_vl.LEVEL_TAU_SETTLED_S if roll_replace
+                         else _vl.LEVEL_TAU_S)
         try:
             sh, psh, li = _vl.level_shifts(imu.time_s[m], imu.gyro[m],
-                                           imu.accel[m], axis_map, sel=w)
+                                           imu.accel[m], axis_map, sel=w,
+                                           settled_tau_s=settled_tau_s)
         except Exception as exc:
             # level_shifts already turns VQF failures (missing module,
             # non-finite samples) into refusals; this guards the
@@ -574,15 +594,6 @@ def build_gyro_path(spec: ClipSpec, stamp_offset_ms: float = 0.0,
             pt = np.array([p.t for p in points])
             dl = _vl.resample_shifts(pt, imu.time_s[m], sh, spec.start)
             dp = _vl.resample_shifts(pt, imu.time_s[m], psh, spec.start)
-            # The leveller reports the settled roll tau it actually
-            # used (0.5 s, or 3.0 s on a degraded window), so the
-            # replace threshold is that tau's corner: slower than
-            # it, the base roll is already on the slow trend the
-            # level shift carries, so replace it; faster, add the
-            # shift. The corner lives here, so the predicate needs
-            # no copy elsewhere.
-            roll_replace = corner_hz < 1.0 / (
-                2.0 * math.pi * li["roll_tau_settled_s"])
             roll_mode = "replace" if roll_replace else "add"
             points = [replace(
                 p, roll=(float(d) if roll_replace
