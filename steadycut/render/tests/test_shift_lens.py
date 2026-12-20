@@ -153,6 +153,16 @@ def _find_dot(img, pred):
     return (cents[i][0] + max(0, x0 - 45), cents[i][1] + max(0, y0 - 45))
 
 
+def _dot_bbox(img):
+    """(w, h) of the largest bright component in the whole frame."""
+    n, _lab, stats, _cents = cv2.connectedComponentsWithStats(
+        (img > 210).astype(np.uint8), 8)
+    assert n >= 2, "planted dot not found"
+    i = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    return int(stats[i, cv2.CC_STAT_WIDTH]), int(
+        stats[i, cv2.CC_STAT_HEIGHT])
+
+
 def _gravity_horizon(img):
     """(tilt_deg, centre_row) of the horizon line, soft-edge tolerant.
 
@@ -219,7 +229,7 @@ def test_slot_right_retained_forward_levelled():
     of the view matrix is bit-for-bit the banked right row (up
     to fp) and the Euler triple reconstructs the rotated basis.
     """
-    pt = _pt(yaw=-151.0, pitch=-38.0, roll=18.0)
+    pt = _pt(yaw=-151.0, pitch=-15.0, roll=18.0)
     plan = plan_shift_lens([pt], SIZE)
     q = plan.points[0]
     assert plan.alphas[0] == 1.0
@@ -273,7 +283,7 @@ def test_slot_reconstruction_grid():
 
 
 def test_short_way_levelling_beyond_90_roll():
-    """|roll| > 90: short-way angle, pitch' = 0, c_z > 0, gravity-x kept.
+    """|roll| > 90: short-way angle, c_z > 0, gravity-x kept.
 
     The levelling equation tan(theta) = -sin(pitch) / (cos(roll) *
     cos(pitch)) has two solutions modulo 360 deg, 180 deg apart; the
@@ -283,8 +293,11 @@ def test_short_way_levelling_beyond_90_roll():
     (c_z < 0), so the shift cap applies a partial rotation the wrong
     way (plan pitch -35.0 at that triple, -78.7 at roll 170). The
     short-way representative in (-90, 90] gives the same pitch' = 0
-    and the same gravity-x preservation (any rotation about
-    camera-right preserves camera-x) with c_z = cos(theta) > 0.
+    at full alpha and the same gravity-x preservation (any rotation
+    about camera-right preserves camera-x) with c_z = cos(theta) >
+    0. The plan caps the applied rotation at 20 deg, so at these
+    triples alpha < 1 and pitch' is the corresponding residual
+    between the banked pitch and 0.
 
     Continuity across |roll| = 90 is modulo 180 deg: the (-90, 90]
     representative wraps there (+87.3 deg just below roll 90 to
@@ -301,10 +314,12 @@ def test_short_way_levelling_beyond_90_roll():
         assert th == pytest.approx(
             _short_level_angle_deg(pitch, roll), abs=1e-12)
         plan = plan_shift_lens([pt], SIZE)
-        assert plan.alphas[0] == 1.0, (pitch, roll, plan.alphas)
+        assert plan.alphas[0] == pytest.approx(
+            min(1.0, 20.0 / abs(th)) if th else 1.0, abs=1e-6), (
+            pitch, roll, plan.alphas)
+        assert abs(plan.alphas[0] * th) <= 20.0 + 1e-6, (pitch, roll)
         q = plan.points[0]
         assert abs(q.pitch) <= abs(pitch), (pitch, roll, q.pitch)
-        assert q.pitch == pytest.approx(0.0, abs=1e-9)
         # original axis stays in front of the new camera
         f = yaw_pitch_to_dir(10.0, pitch)
         c = view_matrix(q.yaw, q.pitch, q.roll) @ f
@@ -417,7 +432,8 @@ def test_zero_roll_y0_is_the_tan_formula():
         _, x0, y0 = plan.crop_origins[0]
         wc, hc = plan.canvas_size
         assert y0 == pytest.approx(
-            (hc - SIZE[1]) / 2.0 - FY * math.tan(math.radians(pitch)),
+            (hc - SIZE[1]) / 2.0
+            - FY * math.tan(math.radians(plan.alphas[0] * pitch)),
             abs=1e-6)
         assert x0 == pytest.approx((wc - SIZE[0]) / 2.0, abs=1e-6)
 
@@ -434,10 +450,11 @@ def test_canvas_preserves_fx_and_fy():
 
 
 def test_canvas_sized_from_max_shift_and_shift_capped():
-    """Extreme pitch: alpha reduced so |shift| <= frame dimension."""
+    """Extreme pitch: alpha reduced so |alpha*theta| <= 20 deg."""
     pt = _pt(0.0, -80.0, 5.0)
     plan = plan_shift_lens([pt], SIZE)
     assert plan.alphas[0] < 1.0
+    assert abs(plan.alphas[0] * _level_angle_deg(pt)) <= 20.0 + 1e-6
     dx, dy = shift_lens_offsets(pt, SIZE, plan.alphas[0])
     assert abs(dx) <= SIZE[0] and abs(dy) <= SIZE[1]
     wc, hc = plan.canvas_size
@@ -502,15 +519,40 @@ def test_canvas_h_fov_carry_and_crop_commands():
 
 
 def test_coverage_gates_alpha_inside_only():
-    pts = [_pt(0, -20, 3, t=0.0), _pt(0, -20, 3, t=1.5), _pt(0, -20, 3, t=3.0)]
+    pts = [_pt(0, -15, 3, t=0.0), _pt(0, -15, 3, t=1.5),
+           _pt(0, -15, 3, t=3.0)]
     plan = plan_shift_lens(pts, SIZE, coverage=(1.0, 2.0))
     assert plan.alphas == [0.0, 1.0, 0.0]
-    assert plan.points[0].pitch == -20.0
+    assert plan.points[0].pitch == -15.0
     assert plan.points[1].pitch == pytest.approx(0.0, abs=1e-9)
-    assert plan.points[2].pitch == -20.0
+    assert plan.points[2].pitch == -15.0
     wc, hc = plan.canvas_size
-    assert plan.crop_origins[0][1] == (wc - SIZE[0]) / 2.0
-    assert plan.crop_origins[0][2] == (hc - SIZE[1]) / 2.0
+    assert plan.crop_origins[0][1] == pytest.approx(
+        (wc - SIZE[0]) / 2.0, abs=1e-9)
+    assert plan.crop_origins[0][2] == pytest.approx(
+        (hc - SIZE[1]) / 2.0, abs=1e-9)
+
+
+def test_applied_rotation_bounded_20deg_grid():
+    """Standing invariant: |alpha*theta| <= 20 deg on a pitch/roll
+    grid to 89 deg, and |dy| <= fy*tan(20deg) at the capped alpha.
+
+    Pure geometry (no render): the cap must hold however far the
+    slot pitches or rolls, since the delivered stretch at the
+    axis grows as sec^2 of the applied rotation.
+    """
+    max_dy = FY * math.tan(math.radians(20.0))
+    for pitch in (-89.0, -80.0, -63.0, -45.0, -38.0, -25.0, -20.0,
+                  -10.0, 0.0, 10.0, 20.0, 38.0, 45.0, 63.0, 80.0, 89.0):
+        for roll in (-89.0, -72.4, -45.0, -20.0, 0.0, 3.0, 18.0, 35.0,
+                     72.0, 89.0):
+            pt = _pt(0.0, pitch, roll)
+            th = _level_angle_deg(pt)
+            plan = plan_shift_lens([pt], SIZE)
+            assert abs(plan.alphas[0] * th) <= 20.0 + 1e-6, (
+                pitch, roll, plan.alphas[0], th)
+            _dx, dy = shift_lens_offsets(pt, SIZE, plan.alphas[0])
+            assert abs(dy) <= max_dy + 1e-6, (pitch, roll, dy)
 
 
 # ------------------------------------------------------------- through ffmpeg
@@ -534,10 +576,19 @@ def test_keystone_vanishes_through_ffmpeg(tmp_path):
         ks_shift, leans = _keystone(
             _render(tmp_path, src, pt, "s.mp4", shift=True), pt, True)
         assert abs(ks_banked) > 3.0, (yaw, pitch, roll, ks_banked)
-        assert abs(ks_shift) <= 0.75, (yaw, pitch, roll, ks_shift)
+        # at full alpha the thirds keystone vanishes; past the
+        # 20-degree cap the residual pitch (theta - 20 deg) leaves
+        # a reduced lean instead (theta ~= 25.5 deg at the second
+        # triple, measured ~2.5 deg against ~11.6 banked)
+        theta = abs(_level_angle_deg(pt))
+        tol = 0.75 if theta <= 20.0 else 3.0
+        assert abs(ks_shift) <= tol, (yaw, pitch, roll, ks_shift)
         # common-mode lean from the retained right vector: both
-        # sides lean together, no differential rotation
-        assert leans[0] == pytest.approx(leans[1], abs=1.5)
+        # sides lean together, no differential rotation (past the
+        # cap the residual pitch is itself differential, so the
+        # lean difference is the ks asserted above)
+        if theta <= 20.0:
+            assert leans[0] == pytest.approx(leans[1], abs=1.5)
 
 
 def test_gravity_horizon_tilt_through_ffmpeg(tmp_path):
@@ -644,7 +695,8 @@ def test_extreme_triples_through_ffmpeg(tmp_path):
 
 def test_legacy_default_unchanged_and_cli_gate(tmp_path):
     """default render() graph carries no crop stage; CLI gate is
-    subject-track-only with the env opt-out."""
+    off by default for subject-track serving (explicit opt-in
+    only, no-shift env veto)."""
     src = _sphere(tmp_path, [])
     pt = _pt(-51, -38, 18)
     plain = " ".join(render(src, tmp_path / "p.mp4", [pt], size=SIZE,
@@ -663,8 +715,52 @@ def test_legacy_default_unchanged_and_cli_gate(tmp_path):
     assert f":w={plan.canvas_size[0]}:h={plan.canvas_size[1]}" in shifted
 
     cov = (0.0, 10.0)
-    assert shift_lens_enabled(True, cov, "") is True
-    assert shift_lens_enabled(True, cov, "0") is True
+    # off by default for subject-track serving; the explicit
+    # STEADYCUT_SHIFT_LENS opt-in enables it, and the no-shift
+    # env vetoes even an opt-in
+    assert shift_lens_enabled(True, cov, "") is False
+    assert shift_lens_enabled(True, cov, "", "0") is False
+    assert shift_lens_enabled(True, cov, "", "1") is True
+    assert shift_lens_enabled(True, cov, "0", "1") is True
+    assert shift_lens_enabled(True, cov, "1", "1") is False
     assert shift_lens_enabled(True, cov, "1") is False
-    assert shift_lens_enabled(False, cov, "") is False
-    assert shift_lens_enabled(True, None, "") is False
+    assert shift_lens_enabled(False, cov, "", "1") is False
+    assert shift_lens_enabled(True, None, "", "1") is False
+
+
+# Production slot triples captured from a ski subject-track serving
+# window (fov 120 on 960x720) at clip-relative 6/8/10/13 s; yaw is
+# wrapped to [-180, 180). Their levelling angles are ~46/70/73/58 deg,
+# so the 20-degree cap binds at every triple.
+_PRODUCTION_TRIPLES = [
+    (6.0, 172.02987783807995, -43.7392381981886, -22.905043667721706),
+    (8.0, -155.6300246912543, -38.07367605074756, -73.00674840727935),
+    (10.0, -151.23900694727683, -41.60386376179216, -74.25846278453047),
+    (13.0, -174.29830563066028, -47.635244129890815, -46.360605184030376),
+]
+
+
+def test_delivered_size_at_production_triples_through_ffmpeg(tmp_path):
+    """Delivered axis-dot size, shift-on (capped) vs off, in [0.8, 1.25].
+
+    The centre-only pins above cannot see the off-centre-crop
+    stretch: the axis always lands at the crop centre, but its
+    delivered scale grows by sec/sec^2 of the angle between the
+    shifted canvas axis and the slot axis. At these triples the
+    uncapped stretch is up to ~5x; the 20-degree cap bounds the
+    bbox ratios at the subject. Serving itself does not request
+    the shift (see the CLI gate pin); this exercises the explicit
+    shift path the cap protects.
+    """
+    for rel, yaw, pitch, roll in _PRODUCTION_TRIPLES:
+        pt = _pt(yaw, pitch, roll)
+        # premise: the cap binds at every triple (theta > 20 deg)
+        assert abs(_level_angle_deg(pt)) > 20.0, (rel, _level_angle_deg(pt))
+        src = _sphere(tmp_path, [(yaw, pitch)])
+        wb, hb = _dot_bbox(_render(tmp_path, src, pt, "b.mp4"))
+        ws, hs = _dot_bbox(_render(tmp_path, src, pt, "s.mp4", shift=True))
+        rw, rh = ws / wb, hs / hb
+        assert 0.8 <= rw <= 1.25, (rel, (wb, hb), (ws, hs), rw)
+        assert 0.8 <= rh <= 1.25, (rel, (wb, hb), (ws, hs), rh)
+        plan = plan_shift_lens([pt], SIZE)
+        assert abs(plan.alphas[0] * _level_angle_deg(pt)) <= 20.0 + 1e-6, rel

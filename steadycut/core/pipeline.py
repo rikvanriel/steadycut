@@ -673,9 +673,10 @@ def render_path(spec: ClipSpec, points, dst: str | Path,
     the points clock); no coverage means the lock stays off.
 
     `shift_lens` likewise forwards to render()'s level-axis + crop
-    transform; it stays off unless the caller is serving a subject
-    track (CLI gate, env STEADYCUT_NO_SHIFT_LENS as opt-out), and
-    acts only inside `shift_lens_coverage`.
+    transform; it stays off by default, serving included (CLI
+    gate: STEADYCUT_SHIFT_LENS opt-in for subject-track renders,
+    STEADYCUT_NO_SHIFT_LENS veto), and acts only inside
+    `shift_lens_coverage`.
     """
     from steadycut.render.reframe import render as _render
     _render(spec.source, dst, points, start=spec.start,

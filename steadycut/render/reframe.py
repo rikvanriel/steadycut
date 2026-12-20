@@ -351,10 +351,10 @@ def build_command_file(path: list[ControlPoint], per_frame: bool = True,
 # form y0 = (Hc-H)/2 - fy*tan(alpha*pitch) at zero roll. The
 # canvas preserves fx AND fy of the output (canvas fovs derived
 # from the same focals), sized from the largest per-point shift so
-# the crop window never leaves it; a shift whose component would
-# exceed the output frame dimension is capped by reducing that
-# point's alpha (a partial rotation angle + partial shift, the
-# same scaling) -- see plan_shift_lens.
+# the crop window never leaves it; a shift whose applied
+# rotation would exceed the standing angular bound is capped
+# by reducing that point's alpha (a partial rotation angle +
+# partial shift, the same scaling) -- see plan_shift_lens.
 
 def _focal_px(fov_deg, width, height):
     """(fx, fy) in pixels for a v360 flat of `fov_deg` horizontal fov.
@@ -511,8 +511,12 @@ def shift_lens_feet_alpha(pitch_deg, feet_elev_deg, fov_deg, width,
     return lo
 
 
+# Standing bound on the applied shift rotation (see _capped_alpha).
+_SHIFT_LENS_MAX_ANGLE_DEG = 20.0
+
+
 def _capped_alpha(point, size, alpha_req):
-    """Largest alpha <= alpha_req with |dx| <= W and |dy| <= H.
+    """Largest alpha <= alpha_req with |dx| <= W and |dy| <= fy*tan(20deg).
 
     dy = fy*tan(alpha * levelling angle) is monotonic in alpha
     for the short-way levelling angle (|theta| <= 90 deg, so
@@ -521,12 +525,24 @@ def _capped_alpha(point, size, alpha_req):
     endpoint), so bisection on the two component caps finds the
     boundary. alpha=0 always satisfies the caps (offsets are
     zero there).
+
+    The 20-degree bound on the applied rotation is a standing
+    invariant, not a frame-size fit: cropping the output window
+    from the enlarged canvas is a rectilinear projection about
+    the canvas axis, so delivered scale at the original axis
+    (where the subject sits) stretches by sec(theta) across and
+    sec^2(theta) along the shift direction. Bounding
+    |alpha*theta| <= 20 deg bounds that stretch (sec^2 ~= 1.13)
+    at any slot pitch or roll, however far the slot itself
+    points from horizontal.
     """
     width, height = size
+    _, fy = _focal_px(point.fov, width, height)
+    max_dy = fy * math.tan(math.radians(_SHIFT_LENS_MAX_ANGLE_DEG))
 
     def ok(a):
         dx, dy = shift_lens_offsets(point, size, a)
-        return abs(dx) <= width and abs(dy) <= height
+        return abs(dx) <= width and abs(dy) <= max_dy
 
     if ok(alpha_req):
         return float(alpha_req)
@@ -742,7 +758,7 @@ def render(
     output window. The outcome is recorded on
     render.shift_lens_record. Serving tracks are centre-only (no
     subject bounding box), so no feet guard can apply in serving:
-    the shift is capped at the output frame dimension per component
+    the applied rotation is capped at 20 degrees per point
     (alpha reduced there) and bottom foreground content can still
     leave the frame -- the documented limitation the cert carries.
 

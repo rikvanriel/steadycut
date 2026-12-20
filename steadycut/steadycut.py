@@ -178,18 +178,32 @@ def horizon_lock_enabled(aim_coverage, no_lock_env):
                                               and no_lock_env != "0")
 
 
-def shift_lens_enabled(is_subject_track, aim_coverage, no_shift_env):
-    """CLI shift-lens gate: on only for a subject-track render.
+def shift_lens_enabled(is_subject_track, aim_coverage, no_shift_env,
+                       shift_env=""):
+    """CLI shift-lens gate: off by default, including subject-track.
 
     Unlike horizon-lock (which serves any absolute-aim coverage),
-    shift-lens is gated to --subject-track renders only, inside
-    their aim coverage; the POV/base path and the absolute-aim-track
-    path never request it, so they render bit-identical. `no_shift_env`
-    is the raw STEADYCUT_NO_SHIFT_LENS value (any value other than
-    "" or "0" opts out).
+    shift-lens was gated to --subject-track renders only. Serving does not
+    request it by default: at a subject aim the crop
+    centre is the subject, so the levelling buys no keystone
+    correction there, while the off-centre canvas crop stretches
+    delivered scale at the subject. The explicit enable path is
+    the environment: `shift_env` is the raw STEADYCUT_SHIFT_LENS
+    value (any value other than "" or "0" requests the shift for
+    a subject-track render inside its aim coverage, where the
+    20-degree cap in the planner bounds the stretch), and
+    `no_shift_env` keeps its opt-out semantics on top: the raw
+    STEADYCUT_NO_SHIFT_LENS value (any value other than "" or
+    "0") vetoes the shift whatever the opt-in says. The
+    render-level `shift_lens` parameter remains the explicit
+    programmatic path. The POV/base path and the
+    absolute-aim-track path never request it, so they render
+    bit-identical.
     """
+    opted_in = bool(shift_env and shift_env != "0")
+    opted_out = bool(no_shift_env and no_shift_env != "0")
     return (bool(is_subject_track) and aim_coverage is not None
-            and not (no_shift_env and no_shift_env != "0"))
+            and opted_in and not opted_out)
 
 
 def _gravity_body_transform(axis_map):
@@ -1284,12 +1298,15 @@ def main(argv=None) -> int:
         # POV/base path never requests it.
         _horizon_on = horizon_lock_enabled(
             aim_coverage, os.environ.get("STEADYCUT_NO_HORIZON_LOCK", ""))
-        # Shift-lens serves --subject-track renders only (inside the
-        # aim coverage), with STEADYCUT_NO_SHIFT_LENS as opt-out; see
+        # Shift-lens is off by default even for --subject-track
+        # renders (the only mode that ever requested it): inside
+        # aim coverage, only with the STEADYCUT_SHIFT_LENS opt-in
+        # and never against a STEADYCUT_NO_SHIFT_LENS opt-out; see
         # shift_lens_enabled. The POV/base path never requests it.
         _shift_on = shift_lens_enabled(
             a.subject_track, aim_coverage,
-            os.environ.get("STEADYCUT_NO_SHIFT_LENS", ""))
+            os.environ.get("STEADYCUT_NO_SHIFT_LENS", ""),
+            os.environ.get("STEADYCUT_SHIFT_LENS", ""))
         with claim_out(out) as staged:
             render_path(spec, pts, staged, preset=a.preset,
                         horizon_lock=_horizon_on,
@@ -1321,6 +1338,13 @@ def main(argv=None) -> int:
                         and os.environ.get("STEADYCUT_NO_SHIFT_LENS", "")
                         not in ("", "0")):
                     _sr["reason"] = "STEADYCUT_NO_SHIFT_LENS opt-out"
+                elif (not _sr.get("applied")
+                        and _sr.get("reason") == "not requested"
+                        and aim_coverage is not None
+                        and os.environ.get("STEADYCUT_SHIFT_LENS", "")
+                        in ("", "0")):
+                    _sr["reason"] = ("off by default for "
+                                    "subject-track serving")
                 if _sr.get("applied"):
                     print(f"CLI| shift-lens canvas "
                           f"{_sr.get('canvas')} alpha "
