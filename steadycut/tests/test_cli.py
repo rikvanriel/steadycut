@@ -203,7 +203,9 @@ def test_no_function_local_numpy_shadow():
 
 
 def test_pitch_depression_requires_level_vqf(capsys) -> None:
-    rc = main(["f.insv", "--start", "0", "--dur", "1",
+    # ski is the remaining policy that does not level by default, so the
+    # depression gate still refuses there without an explicit flag.
+    rc = main(["f.insv", "--start", "0", "--dur", "1", "--framing", "ski",
                "--pitch-depression", "-5"])
     assert rc == 2
     out = capsys.readouterr().out
@@ -217,10 +219,12 @@ def test_level_vqf_flag_is_tri_state() -> None:
     assert p.parse_args(["--level-vqf"]).level_vqf is True
     assert p.parse_args(["--no-level-vqf"]).level_vqf is False
     from steadycut.framing.policies import policy_for
-    travel, ground, plain = (policy_for("mtb_travel"), policy_for("ground"),
-                             policy_for("mtb"))
+    travel, ground, mtb, plain = (policy_for("mtb_travel"),
+                                  policy_for("ground"), policy_for("mtb"),
+                                  policy_for("ski"))
     assert travel is not None and travel.level_vqf is True
     assert ground is not None and ground.level_vqf is True
+    assert mtb is not None and mtb.level_vqf is True
     assert plain is not None and plain.level_vqf is False
 
 
@@ -563,12 +567,42 @@ def test_main_ground_no_level_vqf_selects_the_static_shift(
     assert "level_vqf" not in cert
 
 
-def test_main_default_policy_stays_unlevelled_without_a_flag(
-        monkeypatch, tmp_path: Path) -> None:
-    """No flag under the default policy: unlevelled, as before."""
+def test_main_mtb_levels_by_default(
+        monkeypatch, tmp_path: Path, capsys) -> None:
+    """No level flag under mtb: the builder is asked to level.
+
+    The policy default also satisfies --pitch-depression (the harness
+    passes it), the applied certificate is recorded, and the default
+    line prints. The builder is stubbed, as in the tests above.
+    """
     rc, kwargs, _pts, cert, _expected = _run_main_with_builder_levelling(
-        monkeypatch, tmp_path, applied=False, level_flag=None,
-        pitch_aim=True)
+        monkeypatch, tmp_path, applied=True, framing="mtb",
+        level_flag=None)
+    assert rc == 0
+    assert kwargs["level_vqf"] is True
+    assert cert["level_vqf"]["applied"] is True
+    assert cert["pitch_depression_deg"] == -5.0
+    assert "vqf level on by default (policy mtb)" \
+        in capsys.readouterr().out
+
+
+def test_main_mtb_no_level_vqf_selects_the_static_shift(
+        monkeypatch, tmp_path: Path) -> None:
+    """Explicit --no-level-vqf beats the mtb policy default."""
+    rc, kwargs, _pts, cert, _expected = _run_main_with_builder_levelling(
+        monkeypatch, tmp_path, applied=False, framing="mtb",
+        level_flag="--no-level-vqf", pitch_aim=True)
+    assert rc == 0
+    assert kwargs["level_vqf"] is False
+    assert "level_vqf" not in cert
+
+
+def test_main_ski_stays_unlevelled_without_a_flag(
+        monkeypatch, tmp_path: Path) -> None:
+    """No flag under ski: unlevelled, as before (ski stays off)."""
+    rc, kwargs, _pts, cert, _expected = _run_main_with_builder_levelling(
+        monkeypatch, tmp_path, applied=False, framing="ski",
+        level_flag=None, pitch_aim=True)
     assert rc == 0
     assert kwargs["level_vqf"] is False
     assert "level_vqf" not in cert

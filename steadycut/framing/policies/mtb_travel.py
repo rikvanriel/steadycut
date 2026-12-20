@@ -14,7 +14,7 @@ Levelled by default: the trend already runs in the VQF world frame, so
 the gravity levelling rides it unless --no-level-vqf asks for the static
 shift. Levelling refusals (inverted attitude, no anchor, VQF failure)
 fall back to that static shift for the window; a degraded hold ships
-flagged in the certificate. The default mtb policy is untouched.
+flagged in the certificate.
 """
 from __future__ import annotations
 

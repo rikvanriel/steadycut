@@ -112,7 +112,7 @@ class FramingPolicy:
     # Hz. None = legacy integrate-frame path, bit for bit.
     level_vqf: bool = False  # gravity-level the gyro trend with VQF by
     # default (policies that opt in: mtb_travel, whose trend already runs
-    # in the world frame, and ground). An explicit
+    # in the world frame, ground, and mtb). An explicit
     # --level-vqf/--no-level-vqf or a job envelope value always wins over
     # this default; refusals fall back to the static shift inside the
     # builder.
