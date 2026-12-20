@@ -19,7 +19,9 @@ Pins:
    rejected wholesale; a correction that would land the up at/below
    the view plane is skipped per point.
 4. Smoothing bounds: magnitude clamp and rate cap hold on a step
-   series (the median stage must not let a step through unbounded).
+   series (the median stage must not let a step through unbounded),
+   and the rate cap holds on the merged series across deadband
+   boundaries, with deadband nodes exact zero.
 5. render() plumbing: dry-run/legacy records state why the layer did
    not run, and the default (no horizon_lock) is unchanged.
 """
@@ -293,6 +295,43 @@ def test_deadband_zeroes_below_threshold_and_keeps_above():
     assert correction[0][-1] == times[-1]
     assert np.allclose(correction[1][-1], 0.0, atol=0.0)
     assert FIT_PRED_DEADBAND_DEG == 6.0
+
+
+def test_deadband_merged_series_obeys_rate_cap():
+    # Cap-after-merge pin (fails on the parent code, which capped
+    # only the gated subsequence: the clamped 8 deg gated nodes
+    # stepped to exact-zero deadband nodes in one stride dt, a
+    # ~48 deg/s step against the 3 deg/s cap). Every merged
+    # node-to-node step must obey the cap, in both directions across
+    # deadband boundaries, while deadband nodes stay exact zero and
+    # the gated/deadband counts are unchanged.
+    dt = 10.0 / 59.94  # production tap stride
+    angles = ([3.0] * 3 + [9.0] * 8 + [3.0] * 3 + [9.0] * 8
+              + [3.0] * 2)
+    times = np.arange(len(angles)) * dt
+    pred = np.array([0.0, 1.0, 0.0])
+    preds = np.tile(pred, (len(times), 1))
+    fits = [_fit_at_angle_deg(a) for a in angles]
+    correction, stats = build_correction(times, fits, preds)
+    assert correction is not None and stats["applied"]
+    assert stats["n_gated"] == 16 and stats["n_deadband"] == 8
+    corr_t, corr_rv = correction
+    assert np.allclose(corr_t, times)
+    rates = (np.linalg.norm(np.diff(corr_rv, axis=0), axis=1)
+             / np.diff(corr_t))
+    assert rates.max() <= 3.0 + 1e-9, rates.max()
+    deadband = np.array([a <= FIT_PRED_DEADBAND_DEG for a in angles])
+    assert np.array_equal(corr_rv[deadband],
+                          np.zeros((deadband.sum(), 3)))
+    # The clamp still bounds gated magnitudes, and the cap ramps
+    # toward the deadband zeros instead of zeroing the correction:
+    # a run of 8 gated nodes between deadband zeros peaks above
+    # 1.5 deg (cap travel over half the run).
+    mags = np.linalg.norm(corr_rv[~deadband], axis=1)
+    assert mags.max() <= 8.0 + 1e-9
+    assert mags.max() > 1.5
+    # Record magnitudes describe the applied series.
+    assert stats["max_corr_deg"] == round(float(mags.max()), 3)
 
 
 def test_blank_frames_degrade_to_zero_correction():

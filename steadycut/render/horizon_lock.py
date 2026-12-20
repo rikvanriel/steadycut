@@ -361,27 +361,52 @@ def _clamp_norms(x, max_norm):
     return x * np.minimum(1.0, max_norm / np.maximum(nrm, 1e-300))
 
 
-def _rate_limit(t, x, max_rate_deg_s):
-    """Forward+backward pass so every adjacent step obeys the cap."""
+def _rate_limit(t, x, max_rate_deg_s, fixed=None):
+    """Forward+backward passes so every adjacent step obeys the cap.
+
+    `fixed` marks nodes that must not move (the exact-zero deadband
+    nodes): a violating step into a fixed node pulls the free
+    neighbour toward it instead of moving the fixed node. Pulling a
+    neighbour can disturb its other step, so passes repeat until
+    every step obeys the cap, bounded by the node count; the loop
+    exits after the first feasible pass.
+    """
     x = x.copy()
-    for i in range(1, len(x)):
-        dt = float(t[i] - t[i - 1])
-        if dt <= 0:
-            continue
-        d = x[i] - x[i - 1]
-        nrm = np.linalg.norm(d)
-        cap = max_rate_deg_s * dt
-        if nrm > cap:
-            x[i] = x[i - 1] + d * (cap / nrm)
-    for i in range(len(x) - 2, -1, -1):
-        dt = float(t[i + 1] - t[i])
-        if dt <= 0:
-            continue
-        d = x[i] - x[i + 1]
-        nrm = np.linalg.norm(d)
-        cap = max_rate_deg_s * dt
-        if nrm > cap:
-            x[i] = x[i + 1] + d * (cap / nrm)
+    t = np.asarray(t, float)
+    fixed = (np.zeros(len(x), bool) if fixed is None
+             else np.asarray(fixed, bool))
+    for _ in range(len(x) + 1):
+        for i in range(1, len(x)):
+            dt = float(t[i] - t[i - 1])
+            if dt <= 0:
+                continue
+            d = x[i] - x[i - 1]
+            nrm = np.linalg.norm(d)
+            cap = max_rate_deg_s * dt
+            if nrm > cap:
+                if not fixed[i]:
+                    x[i] = x[i - 1] + d * (cap / nrm)
+                elif not fixed[i - 1]:
+                    x[i - 1] = x[i] - d * (cap / nrm)
+        for i in range(len(x) - 2, -1, -1):
+            dt = float(t[i + 1] - t[i])
+            if dt <= 0:
+                continue
+            d = x[i] - x[i + 1]
+            nrm = np.linalg.norm(d)
+            cap = max_rate_deg_s * dt
+            if nrm > cap:
+                if not fixed[i]:
+                    x[i] = x[i + 1] + d * (cap / nrm)
+                elif not fixed[i + 1]:
+                    x[i + 1] = x[i] - d * (cap / nrm)
+        if len(x) < 2:
+            break
+        dts = np.diff(t)
+        steps = np.linalg.norm(np.diff(x, axis=0), axis=1)
+        if np.all(steps[dts > 0]
+                  <= max_rate_deg_s * dts[dts > 0] + 1e-9):
+            break
     return x
 
 
@@ -421,6 +446,13 @@ def build_correction(sample_times, fits, preds):
     ramps to it) rather than entering the smoothing. The smoothing
     and its magnitude/rate shaping run on the above-deadband fits
     only, exactly as before.
+
+    The rate cap then runs again on the ordered merged series. The
+    smoothing cap bounds steps within the above-deadband
+    subsequence only, so a gated node next to an exact-zero deadband
+    node could otherwise step by its full magnitude in one stride.
+    Deadband nodes stay exact zero; their free neighbours ramp
+    toward them within the cap, in both directions.
     """
     rejects = Counter()
     kept_t, kept_rv, kept_ang = [], [], []
@@ -463,10 +495,15 @@ def build_correction(sample_times, fits, preds):
                                          FIT_PRED_DEADBAND_DEG))
         return None, stats
     sm = smooth_correction(np.array(kept_t), np.array(kept_rv))
-    mags = np.linalg.norm(sm, axis=1)
     all_t = np.array(kept_t + zero_t, float)
     all_rv = np.vstack([sm, np.zeros((len(zero_t), 3))])
+    is_deadband = np.array([False] * len(kept_t) + [True] * len(zero_t))
     order = np.argsort(all_t, kind="stable")
+    merged_t, merged_rv = all_t[order], all_rv[order]
+    merged_rv = _rate_limit(merged_t, merged_rv, MAX_CORR_RATE_DEG_S,
+                            fixed=is_deadband[order])
+    # Record magnitudes are the applied (post-cap) gated values.
+    mags = np.linalg.norm(merged_rv[~is_deadband[order]], axis=1)
     stats.update({
         "applied": True,
         "max_corr_deg": round(float(mags.max()), 3),
@@ -478,7 +515,7 @@ def build_correction(sample_times, fits, preds):
         "max_corr_clamp_deg": MAX_CORR_DEG,
         "corr_rate_cap_deg_s": MAX_CORR_RATE_DEG_S,
     })
-    return (all_t[order], all_rv[order]), stats
+    return (merged_t, merged_rv), stats
 
 
 def tap_filtergraph(spec, gain, fps, stride=STRIDE_FRAMES,
