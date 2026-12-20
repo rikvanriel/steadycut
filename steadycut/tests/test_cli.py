@@ -312,11 +312,13 @@ def _run_main_with_builder_levelling(monkeypatch, tmp_path: Path, *,
         captured["build_kwargs"] = kwargs
         if out_info is not None:
             if applied:
-                lv_info = {"shift_p95": 2.5, "turn_frac": 0.25}
+                lv_info = {"shift_p95": 2.5, "turn_frac": 0.25,
+                           "roll_tau_settled_s": 0.5}
                 if degraded:
                     # Turn-majority constant hold, shipped applied.
                     lv_info = {"shift_p95": 2.5, "turn_frac": 0.85,
-                               "degraded": True}
+                               "degraded": True,
+                               "roll_tau_settled_s": 3.0}
                 out_info["level_vqf"] = {
                     "applied": True,
                     "info": lv_info,
@@ -419,6 +421,7 @@ def test_main_records_the_builder_level_vqf_certificate(
     assert cert["level_vqf"]["applied"] is True
     assert "degraded" not in cert["level_vqf"]  # present only when true
     assert cert["level_vqf"]["roll_mode"] == "add"
+    assert cert["level_vqf"]["roll_tau_settled_s"] == 0.5
     assert cert["level_vqf"]["static_skipped"] is True
     assert cert["level_vqf"]["shift_p95"] == 2.5
     assert cert["pitch_depression_deg"] == -5.0
@@ -468,6 +471,7 @@ def test_main_records_a_degraded_level_vqf_certificate(
     assert rc == 0
     assert cert["level_vqf"]["applied"] is True
     assert cert["level_vqf"]["degraded"] is True
+    assert cert["level_vqf"]["roll_tau_settled_s"] == 3.0
     assert cert["level_vqf"]["static_skipped"] is True
     assert cert["pitch_depression_deg"] == -5.0
     assert "pitch_depression_dropped" not in cert

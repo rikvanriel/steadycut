@@ -574,12 +574,15 @@ def build_gyro_path(spec: ClipSpec, stamp_offset_ms: float = 0.0,
             pt = np.array([p.t for p in points])
             dl = _vl.resample_shifts(pt, imu.time_s[m], sh, spec.start)
             dp = _vl.resample_shifts(pt, imu.time_s[m], psh, spec.start)
-            # Slower than the level-smoothing corner, the base roll is
-            # already on the slow trend the level shift carries, so
-            # replace it; faster, add the shift. The corner lives here,
-            # so the predicate needs no copy elsewhere.
+            # The leveller reports the settled roll tau it actually
+            # used (0.5 s, or 3.0 s on a degraded window), so the
+            # replace threshold is that tau's corner: slower than
+            # it, the base roll is already on the slow trend the
+            # level shift carries, so replace it; faster, add the
+            # shift. The corner lives here, so the predicate needs
+            # no copy elsewhere.
             roll_replace = corner_hz < 1.0 / (
-                2.0 * math.pi * _vl.LEVEL_TAU_S)
+                2.0 * math.pi * li["roll_tau_settled_s"])
             roll_mode = "replace" if roll_replace else "add"
             points = [replace(
                 p, roll=(float(d) if roll_replace

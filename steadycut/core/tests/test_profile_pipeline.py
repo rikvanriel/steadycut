@@ -70,7 +70,12 @@ def _patch_level_shifts(monkeypatch, start, *, refused=False, seen=None,
         else:
             info = {"shift_p95": 2.5, "turn_frac": 0.25, "n_turns": 0,
                     "n_bridged": 0, "n_unbridged": 0, "pitch_p95": 1.0,
-                    "raw_p95": 1.0, "rest_frac": 0.0}
+                    "raw_p95": 1.0, "rest_frac": 0.0,
+                    # The leveller reports the settled roll tau it
+                    # actually used; the builder's replace predicate
+                    # reads it (3.0 on a degraded window, whose
+                    # smoothing never takes the settled tau).
+                    "roll_tau_settled_s": (3.0 if degraded else 0.5)}
             if degraded:
                 info["turn_frac"] = 0.85
                 info["n_unbridged"] = 1
@@ -171,8 +176,9 @@ def test_level_vqf_applies_inside_the_builder(monkeypatch) -> None:
     """The builder levels the thinned path itself (backend flag).
 
     With the stub leveller's shifts known per point, the StabPath
-    must carry pitch = levelled pitch and (at the fast corner) roll =
-    base roll + shift, yaw untouched, marked pitch_is_levelled so
+    must carry pitch = levelled pitch and (at corner 0.15, slower
+    than the settled-tau corner 1/(2*pi*0.5) ~= 0.318 Hz) roll =
+    the level shift alone, yaw untouched, marked pitch_is_levelled so
     compose_slots adds no framing pitch: the composed pitch is the
     levelled pitch exactly, not levelled + framing. Deleting the
     builder's leveller call fails every assertion here.
@@ -186,12 +192,13 @@ def test_level_vqf_applies_inside_the_builder(monkeypatch) -> None:
                            out_info=info)
     assert stab.pitch_is_levelled
     assert info["level_vqf"]["applied"] is True
-    assert info["level_vqf"]["roll_mode"] == "add"
+    assert info["level_vqf"]["roll_mode"] == "replace"
     assert info["level_vqf"]["info"]["shift_p95"] == 2.5
+    assert info["level_vqf"]["info"]["roll_tau_settled_s"] == 0.5
     assert len(stab) == len(base)
     for p, b in zip(stab, base):
         assert p.t == b.t and p.yaw == b.yaw
-        assert p.roll == pytest.approx(b.roll + p.t, abs=1e-9)
+        assert p.roll == pytest.approx(p.t, abs=1e-9)
         assert p.pitch == pytest.approx(0.5 * p.t, abs=1e-9)
     slots = compose_slots(stab, spec.framing_pitch)
     for s, p in zip(slots, stab):
@@ -200,28 +207,34 @@ def test_level_vqf_applies_inside_the_builder(monkeypatch) -> None:
 
 
 @pytest.mark.parametrize("corner,mode", [
-    # 0.15 Hz (the validated default corner the CLI resolves from the
-    # policy or --corner) is faster than the level-smoothing corner
-    # 1/(2*pi*LEVEL_TAU_S): the shift adds to the base roll.
-    (0.15, "add"),
-    # 0.02 Hz (the ski policy corner) is slower: the shift replaces.
+    # 0.02 Hz (the ski policy corner) is slower than the settled-tau
+    # corner 1/(2*pi*0.5) ~= 0.318 Hz: the shift replaces.
     (0.02, "replace"),
-    # Just under the threshold (1/(2*pi*3) ~= 0.053 Hz) still replaces.
-    (0.05, "replace"),
+    # 0.15 Hz (the mtb/ground policy corner the CLI resolves from the
+    # policy or --corner) is slower than that corner too: replace.
+    # (At the pre-adaptive tau 3 corner ~= 0.053 Hz this added.)
+    (0.15, "replace"),
+    # Just under the settled-tau threshold still replaces.
+    (0.30, "replace"),
+    # 0.4 Hz is reachable only as an explicit --corner override
+    # (no policy corner sits there); faster than the threshold,
+    # the shift adds.
+    (0.40, "add"),
 ])
 def test_level_vqf_roll_mode_follows_the_builder_corner(
         monkeypatch, corner, mode) -> None:
     """Roll slot is dl alone or base + dl, keyed on corner_hz.
 
-    The threshold is the level-smoothing corner
-    1 / (2 * pi * LEVEL_TAU_S). The CLI resolves the effective corner
-    (explicit --corner wins over the policy corner) and passes it as
+    The threshold is the corner of the settled roll tau the
+    leveller actually used (reported as roll_tau_settled_s, 0.5 s
+    here). The CLI resolves the effective corner (explicit
+    --corner wins over the policy corner) and passes it as
     corner_hz, so this predicate is the whole roll-mode decision.
     """
     _patch_telemetry(monkeypatch)
     spec = _level_spec()
     _patch_level_shifts(monkeypatch, spec.start)
-    base = build_gyro_path(spec)
+    base = build_gyro_path(spec, corner_hz=corner)
     info: dict = {}
     stab = build_gyro_path(spec, corner_hz=corner, level_vqf=True,
                            out_info=info)
@@ -361,10 +374,43 @@ def test_degraded_level_vqf_still_applies_inside_the_builder(
     assert stab.pitch_is_levelled
     assert info["level_vqf"]["applied"] is True
     assert info["level_vqf"]["info"]["degraded"] is True
+    assert info["level_vqf"]["info"]["roll_tau_settled_s"] == 3.0
+    assert info["level_vqf"]["roll_mode"] == "add"
     assert "level" not in info  # static fallback not run: not refused
     for p, b in zip(stab, base):
         assert p.roll == pytest.approx(b.roll + p.t, abs=1e-9)
         assert p.pitch == pytest.approx(0.5 * p.t, abs=1e-9)
+
+
+@pytest.mark.parametrize("corner,mode", [
+    # The degraded stub reports the tau-3 settled tau it actually
+    # used, so the predicate is the pre-adaptive one (threshold
+    # 1/(2*pi*3) ~= 0.053 Hz): the ski corner replaces, the
+    # mtb/ground corner adds, exactly as before the adaptive tau.
+    (0.02, "replace"),
+    (0.05, "replace"),
+    (0.15, "add"),
+])
+def test_degraded_level_vqf_roll_mode_keeps_the_tau3_corner(
+        monkeypatch, corner, mode) -> None:
+    """A degraded window's roll mode is keyed on tau 3, not 0.5 s.
+
+    Non-degraded windows replace at every policy corner; a degraded
+    window keeps that predicate because that is the tau its
+    smoothing actually uses.
+    """
+    _patch_telemetry(monkeypatch)
+    spec = _level_spec()
+    _patch_level_shifts(monkeypatch, spec.start, degraded=True)
+    base = build_gyro_path(spec, corner_hz=corner)
+    info: dict = {}
+    stab = build_gyro_path(spec, corner_hz=corner, level_vqf=True,
+                           out_info=info)
+    assert info["level_vqf"]["info"]["degraded"] is True
+    assert info["level_vqf"]["roll_mode"] == mode
+    for p, b in zip(stab, base):
+        expected = p.t if mode == "replace" else b.roll + p.t
+        assert p.roll == pytest.approx(expected, abs=1e-9)
 
 
 def test_vqf_failure_inside_the_builder_is_a_refusal(monkeypatch) -> None:

@@ -22,8 +22,12 @@ never invented. Eye decides magnitude on footage.
 """
 import numpy as np
 
-# Smoothing timescale (s) applied to the roll and pitch level shifts.
+# Smoothing timescales (s) for the level shifts. Pitch always rides
+# LEVEL_TAU_S; roll rides LEVEL_TAU_SETTLED_S outside frozen spans
+# and LEVEL_TAU_S inside them, and LEVEL_TAU_S everywhere on a
+# degraded window (which keeps the pre-adaptive behaviour).
 LEVEL_TAU_S = 3.0
+LEVEL_TAU_SETTLED_S = 0.5
 
 
 def quat_to_mat(q):
@@ -277,7 +281,9 @@ def level_shifts(t, gyro, accel, axis_map, sel=None):
     """Per-sample roll-slot shifts (deg) from VQF-predicted body gravity.
 
     Returns (shifts, pitch_shifts, info); info carries
-    turn_frac/n_turns for the cert (rev2: duty-cycle visibility) and
+    turn_frac/n_turns for the cert (rev2: duty-cycle visibility), the
+    settled roll tau actually used (roll_tau_settled_s: the frozen/
+    degraded tau on a degraded window, else the settled tau), and
     the p95 shift size.
 
     sel: optional boolean mask scoping turn_frac to the delivery
@@ -480,13 +486,9 @@ def _level_shifts(t, gyro, accel, axis_map, sel=None):
             shifts[b + 1:b + 1 + m] = ((1 - wgt) * hold + wgt * raw[b + 1:b + 1 + m])
             pitch_shifts[b + 1:b + 1 + m] = (
                 (1 - wgt) * holdp + wgt * raw_pitch[b + 1:b + 1 + m])
-    # level reference carries no shake: the gyro path owns fast motion.
-    # Zero-phase lowpass at level timescales (vibration-speed noise in
-    # VQF attitude otherwise lands straight in the roll slots: measured
-    # 24 deg/frame pump on Mar05 from +-8 deg unsmoothed shifts).
-    from steadycut.stabilization.orientation import _smooth_1d
-    shifts = _smooth_1d(shifts, t, LEVEL_TAU_S)
-    pitch_shifts = _smooth_1d(pitch_shifts, t, LEVEL_TAU_S)
+    # Duty cycle first: whether this window ships degraded decides
+    # the roll smoothing below, so it is computed before smoothing
+    # (it depends only on the spans, the bridge counts and sel).
     if sel is None:
         lo, hi = 0, n
     else:
@@ -496,10 +498,45 @@ def _level_shifts(t, gyro, accel, axis_map, sel=None):
                    for a, b in spans if b >= lo and a < hi)
     scope = float(max(1, hi - lo))
     turn_frac = float(frozen_n / scope)
+    settled_n = n - sum(b - a + 1 for a, b in spans)
+    # Turn-dominated with unbridged spans ships the constant hold
+    # applied above, flagged degraded, rather than refusing the
+    # window outright. The one exception is no anchor at all: zero
+    # bridged spans (n_b == 0) and zero settled samples in the arrays
+    # handed in -- settled means outside every frozen span, so those
+    # samples carry the direct VQF shift the hold is taken from.
+    # Then the hold value itself comes from frozen raw samples and
+    # there is no gravity reference to ship. Fully-bridged windows
+    # are not degraded: each span carries its own anchors, so drift
+    # does not chain across spans.
+    #
+    # The no-anchor refusal rides the same tau-3 guard: its shifts
+    # are refused either way, but tau 3 everywhere leaves even the
+    # refused return identical to the pre-adaptive behaviour.
+    tau_guard = turn_frac > 0.5 and n_u > 0
+    roll_tau_settled_s = (LEVEL_TAU_S if tau_guard
+                          else LEVEL_TAU_SETTLED_S)
+    if tau_guard:
+        roll_tau = LEVEL_TAU_S
+    else:
+        roll_tau = np.full(n, LEVEL_TAU_SETTLED_S)
+        for a, b in spans:
+            roll_tau[a:b + 1] = LEVEL_TAU_S
+    # level reference carries no shake: the gyro path owns fast motion.
+    # Zero-phase lowpass at level timescales (vibration-speed noise in
+    # VQF attitude otherwise lands straight in the roll slots: measured
+    # 24 deg/frame pump measured on real footage from +-8 deg
+    # unsmoothed shifts).
+    # Roll smoothing is per-sample (settled fast, frozen slow, see
+    # the guard above); pitch keeps tau 3 (no measurement at this tau).
+    from steadycut.stabilization.orientation import _smooth_1d
+    shifts = _smooth_1d(shifts, t, roll_tau)
+    pitch_shifts = _smooth_1d(pitch_shifts, t, LEVEL_TAU_S)
     info = {"turn_frac": turn_frac,
             "n_turns": len(spans),
             "n_bridged": n_b,
             "n_unbridged": n_u,
+            "roll_tau_settled_s": roll_tau_settled_s,
             "shift_p95": float(np.percentile(np.abs(shifts[lo:hi]), 95))
             if hi > lo else 0.0,
             "pitch_p95": float(np.percentile(np.abs(pitch_shifts[lo:hi]), 95))
@@ -507,19 +544,7 @@ def _level_shifts(t, gyro, accel, axis_map, sel=None):
             "raw_p95": float(np.percentile(np.abs(raw[lo:hi]), 95))
             if hi > lo else 0.0,
             "rest_frac": float(np.mean(out["restDetected"]))}
-    if turn_frac > 0.5 and n_u > 0:
-        # Turn-dominated with spans no anchor reaches: ship the
-        # constant hold applied above, flagged degraded, rather than
-        # refusing the window outright. The one exception is no
-        # anchor at all: zero bridged spans (n_b == 0) and zero
-        # settled samples in the arrays handed in -- settled means
-        # outside every frozen span, so those samples carry the
-        # direct VQF shift the hold is taken from. Then the hold
-        # value itself comes from frozen raw samples and there is
-        # no gravity reference to ship. Fully-bridged windows are
-        # not degraded: each span carries its own anchors, so drift
-        # does not chain across spans.
-        settled_n = n - sum(b - a + 1 for a, b in spans)
+    if tau_guard:
         if n_b == 0 and settled_n == 0:
             info["refused"] = (f"turn_frac {turn_frac:.2f} > 0.50 with "
                                f"{n_u} unbridged spans and no settled "
