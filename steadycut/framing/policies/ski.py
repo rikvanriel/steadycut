@@ -12,7 +12,11 @@ do not. Validated by the residual metric and the eye on the Jan26 whip
 window (hold-heading 6.5/2.7 vs follow-gaze 15.5/18, watchable vs whippy).
 
 Level comes from gravity (the shipped levelling, which ski needs most: the
-helmet rolls far more than a bike helmet). Pitch is a fixed default for now:
+helmet rolls far more than a bike helmet). Levelled by default: the gyro
+trend is gravity-levelled with VQF unless --no-level-vqf asks for the static
+shift. Levelling refusals (inverted attitude, no anchor, VQF failure)
+fall back to that static shift for the window; a degraded hold ships
+flagged in the certificate. Pitch is a fixed default for now:
 grade-aware pitch (gravity median sees slope grade) is the ground-policy
 junction and is explicitly future work, not smuggled in here.
 
@@ -56,9 +60,11 @@ POLICY = register(FramingPolicy(
     yaw_adaptive_hz=0.16,  # ~1 s leash inside sustained turns
     corner_hz=CORNER_HZ,
     search=None,                    # grade-aware pitch is future work
+    level_vqf=True,                 # gravity-levelled by default
     hint="grade-aware framing pitch is not implemented yet; pass --pitch",
     notes="full travel trend at 0.02 Hz (yaw-only leashing tried and "
           "rejected: Euler-order coupling); needs 30 s+ windows to settle; "
-          "no slew cap in v1 (needs footage)",
+          "no slew cap in v1 (needs footage). Gravity-levelled by default "
+          "(--no-level-vqf selects the static shift).",
     capabilities=frozenset({"travel-yaw"}),
 ))
