@@ -129,3 +129,40 @@ def test_world_coverage_composes_through_the_absolute_aim_unchanged():
     want, covered = apply_absolute_aim(base, list(anchors), t_stamps, q_w)
     assert covered == [0, 1, 2]
     assert got == want
+
+
+def test_compose_carries_coverage_taper_info():
+    """compose() reports the edge taper it blended, delta included.
+
+    Dense knots straddle the entry window so points actually blend;
+    the reported entry delta is the axis angle between the base
+    slot at c0 (the no-anchor compose at that knot, identity
+    attitude) and the aim rotation there, and entry_s is its
+    clamp(delta/240, 0.3, 1.0). Without world anchors there is no
+    taper to carry.
+    """
+    from steadycut.framing.subject_coords import view_matrix
+    t_stamps = np.arange(0.0, 3.0, 0.05)
+    q_w = np.tile(np.array([1.0, 0.0, 0.0, 0.0]),
+                   (len(t_stamps), 1))
+    times = [round(0.1 * k, 10) for k in range(21)]
+    stab = _stab([0.0] * len(times), times=times)
+    anchors = ((1.0, 60.0, 0.0), (1.5, 60.0, 0.0))
+    ctx = WorldAimContext(t_stamps=t_stamps, q_w=q_w)
+    aim = build_aim(stab, 0.0, world_anchors=anchors,
+                    coverage=(1.0, 1.5), world_context=ctx)
+    got = compose(aim, stab)
+    taper = getattr(got, "coverage_taper", None)
+    assert taper is not None
+    assert taper["tapered"] is True
+    base = compose(build_aim(stab, 0.0), stab)
+    at_c0 = next(p for p in base if p.t == 1.0)
+    rel = (view_matrix(at_c0.yaw, at_c0.pitch, at_c0.roll)
+           @ view_matrix(60.0, 0.0, 0.0).T)
+    delta = float(np.degrees(np.arccos(
+        np.clip((np.trace(rel) - 1.0) / 2.0, -1.0, 1.0))))
+    assert taper["entry_delta_deg"] == pytest.approx(delta)
+    assert taper["entry_s"] == pytest.approx(
+        min(1.0, max(0.3, delta / 240.0)))
+    plain = compose(build_aim(stab, 0.0), stab)
+    assert getattr(plain, "coverage_taper", None) is None

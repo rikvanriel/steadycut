@@ -1249,6 +1249,20 @@ def main(argv=None) -> int:
         # framing source above landed on the Aim, and compose()
         # builds the renderer slots from the stabilisation path.
         pts = compose(aim, stab_path)
+        # The coverage taper compose blended in: cert it beside the
+        # coverage interval above, and hand its windows to the
+        # shift-lens alpha below so the shift rides the same weight.
+        _cov_taper = getattr(pts, "coverage_taper", None)
+        if aim_coverage is not None and _cov_taper is not None:
+            cert["coverage_taper"] = {
+                "tapered": bool(_cov_taper["tapered"]),
+                "entry_s": round(float(_cov_taper["entry_s"]), 4),
+                "exit_s": round(float(_cov_taper["exit_s"]), 4),
+                "entry_delta_deg": round(
+                    float(_cov_taper["entry_delta_deg"]), 4),
+                "exit_delta_deg": round(
+                    float(_cov_taper["exit_delta_deg"]), 4),
+            }
         # level-vqf shifts ran in the builder before the aim and are
         # replaced inside coverage in projection; the cert must not
         # claim them there.
@@ -1316,7 +1330,11 @@ def main(argv=None) -> int:
                                               else None),
                         shift_lens=_shift_on,
                         shift_lens_coverage=(aim_coverage if _shift_on
-                                               else None))
+                                               else None),
+                        shift_lens_coverage_taper=(
+                            (_cov_taper["entry_s"], _cov_taper["exit_s"])
+                            if _shift_on and _cov_taper is not None
+                            else None))
             from steadycut.render import reframe as _rf
             if aim_coverage is not None:
                 cert["horizon_lock"] = dict(

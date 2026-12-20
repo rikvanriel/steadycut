@@ -662,7 +662,8 @@ def render_path(spec: ClipSpec, points, dst: str | Path,
                 horizon_coverage=None,
                 shift_lens: bool = False,
                 shift_lens_coverage=None,
-                shift_lens_alpha: float = 1.0) -> Path:
+                shift_lens_alpha: float = 1.0,
+                shift_lens_coverage_taper=None) -> Path:
     """Render a clip along a correction path.
 
     `horizon_lock` forwards to render()'s pixel corrective layer;
@@ -676,7 +677,9 @@ def render_path(spec: ClipSpec, points, dst: str | Path,
     transform; it stays off by default, serving included (CLI
     gate: STEADYCUT_SHIFT_LENS opt-in for subject-track renders,
     STEADYCUT_NO_SHIFT_LENS veto), and acts only inside
-    `shift_lens_coverage`.
+    `shift_lens_coverage`. `shift_lens_coverage_taper` (entry_s,
+    exit_s) makes its alpha ride the coverage taper weight instead
+    of stepping at the coverage edges.
     """
     from steadycut.render.reframe import render as _render
     _render(spec.source, dst, points, start=spec.start,
@@ -687,7 +690,8 @@ def render_path(spec: ClipSpec, points, dst: str | Path,
             horizon_coverage=horizon_coverage,
             shift_lens=shift_lens,
             shift_lens_coverage=shift_lens_coverage,
-            shift_lens_alpha=shift_lens_alpha)
+            shift_lens_alpha=shift_lens_alpha,
+            shift_lens_coverage_taper=shift_lens_coverage_taper)
     return Path(dst)
 
 

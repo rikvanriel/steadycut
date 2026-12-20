@@ -575,7 +575,7 @@ class ShiftLensPlan:
 
 
 def plan_shift_lens(path, size, alpha=1.0, coverage=None,
-                    feet_elevations=None):
+                    feet_elevations=None, coverage_taper=None):
     """Per-point shift-lens transform of `path` at output `size`.
 
     Inside `coverage` (a (t0, t1) pair on the points clock; None =
@@ -590,6 +590,13 @@ def plan_shift_lens(path, size, alpha=1.0, coverage=None,
     coverage alpha is 0: the slot is unchanged but still rides the
     enlarged canvas at the preserved focals, cropped at the canvas
     centre, so the delivered framing matches the unshifted one.
+
+    `coverage_taper` (entry_s, exit_s) makes alpha ride the
+    coverage taper weight instead of stepping at the edges: the
+    same smoothstep windows `apply_absolute_aim` blends rotations
+    over (ending at the coverage start, mirrored at the exit), so
+    the shift grows and decays with the aim it serves. None keeps
+    the hard coverage step.
     """
     width, height = size
     points = sorted((p for p in path if p.t >= 0.0), key=lambda p: p.t)
@@ -601,9 +608,19 @@ def plan_shift_lens(path, size, alpha=1.0, coverage=None,
 
     alphas = []
     offsets = []
+    taper_weight = None
+    if coverage_taper is not None:
+        from steadycut.framing.subject_coords import (
+            coverage_taper_weight as taper_weight)
     for i, p in enumerate(points):
-        a = float(alpha) if coverage is None or (
-            coverage[0] <= p.t <= coverage[1]) else 0.0
+        if coverage is None:
+            a = float(alpha)
+        elif taper_weight is not None:
+            a = float(alpha) * taper_weight(
+                float(p.t), coverage, coverage_taper)
+        else:
+            a = float(alpha) if (
+                coverage[0] <= p.t <= coverage[1]) else 0.0
         if a > 0.0 and feet_elevations is not None \
                 and feet_elevations[i] is not None:
             a = shift_lens_feet_alpha(
@@ -712,6 +729,7 @@ def render(
     shift_lens: bool = False,
     shift_lens_coverage=None,
     shift_lens_alpha: float = 1.0,
+    shift_lens_coverage_taper=None,
 ) -> list[str]:
     """Reproject `source` along `path` and encode to `output`.
 
@@ -755,7 +773,10 @@ def render(
     plan_shift_lens): the stage-two graph
     renders the canvas, then a per-frame crop@view sendcmd (same
     absolute-command doctrine as the v360 commands) positions the
-    output window. The outcome is recorded on
+    output window. Alpha rides the coverage taper when
+    `shift_lens_coverage_taper` (entry_s, exit_s) is given, so the
+    shift itself blends in and out with the aim instead of
+    stepping at the coverage edges. The outcome is recorded on
     render.shift_lens_record. Serving tracks are centre-only (no
     subject bounding box), so no feet guard can apply in serving:
     the applied rotation is capped at 20 degrees per point
@@ -976,7 +997,8 @@ def render(
         try:
             plan = plan_shift_lens(
                 path, size, alpha=shift_lens_alpha,
-                coverage=shift_lens_coverage)
+                coverage=shift_lens_coverage,
+                coverage_taper=shift_lens_coverage_taper)
             path = plan.points
             first = path[0]
             eff_width, eff_height = plan.canvas_size
@@ -999,6 +1021,9 @@ def render(
                 "max_shift_px": [round(v, 1) for v in plan.max_shift_px],
                 "coverage": (list(shift_lens_coverage)
                              if shift_lens_coverage is not None else None),
+                "coverage_taper": (
+                    list(shift_lens_coverage_taper)
+                    if shift_lens_coverage_taper is not None else None),
                 "feet_guard": ("centre-only track (no bbox): "
                                "canvas cap only -- bottom foreground "
                                "content can leave the frame"),

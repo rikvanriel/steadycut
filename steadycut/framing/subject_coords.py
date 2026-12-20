@@ -241,6 +241,232 @@ def cam_ray_to_body_dir(ray_cam, yaw_deg, pitch_deg, roll_deg):
     return np.einsum("nji,nj->ni", m, d)
 
 
+# ------------------------------------------------------- coverage taper
+# The absolute aim replaces the base slots inside coverage; without a
+# taper that replacement is a one-frame rotation step at each edge
+# (a first anchor 114 deg off the base view steps 114 deg in one
+# frame). The taper blends the two ROTATIONS (never Euler slots,
+# whose interpolation is path-dependent near the poles and the seam)
+# over a window ENDING at the coverage start, so the aim is exact
+# from c0 on, mirrored at the exit c1. The window length bounds the
+# blend rate: at the smoothstep peak slope (1.5/T of the edge angle
+# per second) and T = delta / 240 deg/s, the per-frame step at
+# 59.94 fps stays near 6 deg for any edge angle; the 0.3 s floor
+# keeps small-angle edges from becoming a visible snap either.
+COVERAGE_TAPER_RATE_DEG_S = 240.0
+COVERAGE_TAPER_MIN_S = 0.3
+COVERAGE_TAPER_MAX_S = 1.0
+
+
+class AimComposedPath(list):
+    """Control points from `apply_absolute_aim`, plus their taper.
+
+    A list subclass so every consumer keeps seeing ordinary points
+    (indexing, iteration, equality against list fixtures) while
+    compose() callers can read `coverage_taper`: a dict with the
+    per-edge window lengths and edge angles the blend used, or None
+    when no coverage was applied. `tapered` is True only when at
+    least one point was actually blended.
+    """
+
+    def __init__(self, pts=(), coverage_taper=None):
+        super().__init__(pts)
+        self.coverage_taper = coverage_taper
+
+
+def edge_taper_s(delta_deg):
+    """Coverage-edge taper window (s) for an edge axis angle (deg)."""
+    scaled = abs(float(delta_deg)) / COVERAGE_TAPER_RATE_DEG_S
+    return float(min(COVERAGE_TAPER_MAX_S,
+                     max(COVERAGE_TAPER_MIN_S, scaled)))
+
+
+def smoothstep01(u):
+    """Smoothstep ramp on [0, 1]: 0 at 0, 1 at 1, zero slope at both."""
+    u = float(min(1.0, max(0.0, u)))
+    return u * u * (3.0 - 2.0 * u)
+
+
+def coverage_taper_weight(t, coverage, taper):
+    """Aim weight w(t) of the coverage taper at time `t`.
+
+    1 inside `coverage` (c0, c1) on the points clock, 0 outside the
+    taper windows, smoothstep over [c0 - entry_s, c0] ENDING at the
+    coverage start and mirrored over [c1, c1 + exit_s] at the exit.
+    `taper=None` is the hard step (weight 1 inside, 0 outside) and
+    `coverage=None` means every point is covered (weight 1).
+    """
+    if coverage is None:
+        return 1.0
+    c0, c1 = float(coverage[0]), float(coverage[1])
+    if c0 <= t <= c1:
+        return 1.0
+    if taper is None:
+        return 0.0
+    entry_s, exit_s = (float(taper[0]), float(taper[1]))
+    if entry_s > 0 and c0 - entry_s <= t < c0:
+        return smoothstep01((t - (c0 - entry_s)) / entry_s)
+    if exit_s > 0 and c1 < t <= c1 + exit_s:
+        return 1.0 - smoothstep01((t - c1) / exit_s)
+    return 0.0
+
+
+def _slot_quat(yaw_deg, pitch_deg, roll_deg):
+    """Slot triples -> quaternions: Rz(roll) Rx(pitch) Ry(-yaw).
+
+    The same composition `view_matrix` builds as a matrix, so a
+    triple and its quaternion are interchangeable spellings of one
+    rotation (pinned in test_subject_coords against view_matrix).
+    """
+    y, p, r = (np.radians(np.asarray(v, float))
+               for v in (yaw_deg, pitch_deg, roll_deg))
+    z = np.zeros_like(y)
+    q_y = _O.from_rotvec(np.stack([z, -y, z], axis=-1))
+    q_x = _O.from_rotvec(np.stack([p, z, z], axis=-1))
+    q_z = _O.from_rotvec(np.stack([z, z, r], axis=-1))
+    return _O._normalise(_O._mul(_O._mul(q_z, q_x), q_y))
+
+
+def _quat_angle_deg(q_a, q_b):
+    """Shortest axis angle (deg) between two rotations."""
+    dot = abs(float(np.dot(_O._normalise(np.asarray(q_a, float)),
+                           _O._normalise(np.asarray(q_b, float)))))
+    return float(np.degrees(2.0 * np.arccos(min(1.0, dot))))
+
+
+def _slerp_shortest(q_from, q_to, alpha):
+    """Slerp along the short arc (quaternion sign canonicalised)."""
+    q_from = _O._normalise(np.asarray(q_from, float))
+    q_to = _O._normalise(np.asarray(q_to, float))
+    if float(np.dot(q_from, q_to)) < 0.0:
+        q_to = -q_to
+    return _O._slerp_step(q_from, q_to, float(alpha))
+
+
+def _aim_quat_at(tq, ts, yaw_u, pitch_u, t_stamps, q_w,
+                 gravity_up_world=None, gravity_body_transform=None):
+    """Aim rotations at query times `tq` on the stamps clock.
+
+    Anchors interpolate with np.interp semantics, so a query outside
+    the anchor span clamps to the nearest end anchor -- the taper
+    windows rely on exactly that clamped target. With a gravity-up
+    vector the same tilt construction as the covered branch of
+    `apply_absolute_aim` is applied (Rz of the projected-up tilt on
+    top of the composed aim), so a window point blends toward the
+    gravity-levelled aim the covered points carry.
+    """
+    tq = np.atleast_1d(np.asarray(tq, float))
+    ay = np.interp(tq, ts, yaw_u)
+    ap = np.interp(tq, ts, pitch_u)
+    z = np.zeros_like(ay)
+    q_y = _O.from_rotvec(np.column_stack([z, -np.radians(ay), z]))
+    q_x = _O.from_rotvec(np.column_stack([np.radians(ap), z, z]))
+    q_att = sample_attitude(t_stamps, q_w, tq)
+    q_m = _O._mul(_O._mul(q_x, q_y), q_att)
+    if gravity_up_world is None:
+        return _O._normalise(q_m)
+    y2, pb, rb = _O.to_euler_zxy(q_m).T
+    up_w = np.asarray(gravity_up_world, float)
+    up_w = up_w / np.maximum(np.linalg.norm(up_w), 1e-300)
+    r_w2b = np.transpose(_quat_to_mat(q_att), (0, 2, 1))
+    ub = np.einsum("nij,j->ni", r_w2b, up_w)
+    if gravity_body_transform is not None:
+        ub = ub * np.asarray(gravity_body_transform, float)
+    u = np.einsum("nij,nj->ni", view_matrix(-y2, pb, rb), ub)
+    delta = np.degrees(np.arctan2(u[:, 0], u[:, 1]))
+    q_z = _O.from_rotvec(np.column_stack(
+        [z, z, np.radians(delta)]))
+    return _O._normalise(_O._mul(q_z, q_m))
+
+
+def _apply_coverage_taper(pts, out, covered, ts, yaw_u, pitch_u,
+                          t_stamps, q_w, time_offset,
+                          gravity_up_world, gravity_body_transform):
+    """Blend base->aim rotations in the windows outside coverage.
+
+    `out` already carries the exact aim at the covered indices.
+    Entry points in [c0 - T_in, c0) get slerp(R_base, R_aim, w) with
+    w rising smoothstep to 1 AT c0 (the aim rotation at c0 is the
+    clamped first anchor either way, so the blend lands exactly on
+    the covered composition); exit points mirror it over
+    (c1, c1 + T_out]. Each T derives from the axis angle between
+    base and aim AT that edge (base interpolated between its knots
+    at the edge time). Points at w = 0 keep their original objects,
+    bit-identical. Returns (out, taper dict).
+    """
+    from steadycut.render.reframe import unwrap_deg_series
+
+    c0 = float(ts[0]) - time_offset
+    c1 = float(ts[-1]) - time_offset
+    coverage = (c0, c1)
+    base_q = _slot_quat([p.yaw for p in pts], [p.pitch for p in pts],
+                        [p.roll for p in pts])
+    order = np.argsort([p.t for p in pts], kind="stable")
+    sorted_t = np.array([pts[i].t for i in order], float)
+    sorted_q = base_q[order]
+
+    def base_at(t):
+        if t <= sorted_t[0]:
+            return sorted_q[0]
+        if t >= sorted_t[-1]:
+            return sorted_q[-1]
+        j = int(np.clip(np.searchsorted(sorted_t, t), 1, len(sorted_t) - 1))
+        t0, t1 = sorted_t[j - 1], sorted_t[j]
+        alpha = ((t - t0) / (t1 - t0)) if t1 > t0 else 0.0
+        return _slerp_shortest(sorted_q[j - 1], sorted_q[j], alpha)
+
+    aim_args = (ts, yaw_u, pitch_u, t_stamps, q_w,
+                gravity_up_world, gravity_body_transform)
+    delta_in = _quat_angle_deg(
+        base_at(c0), _aim_quat_at([ts[0]], *aim_args)[0])
+    delta_out = _quat_angle_deg(
+        base_at(c1), _aim_quat_at([ts[-1]], *aim_args)[0])
+    taper = (edge_taper_s(delta_in), edge_taper_s(delta_out))
+    info = {"entry_s": taper[0], "exit_s": taper[1],
+            "entry_delta_deg": delta_in, "exit_delta_deg": delta_out,
+            "tapered": False}
+    covered_set = set(covered)
+    sides = (
+        [i for i, p in enumerate(pts)
+         if i not in covered_set and c0 - taper[0] <= p.t < c0],
+        [i for i, p in enumerate(pts)
+         if i not in covered_set and c1 < p.t <= c1 + taper[1]],
+    )
+    seeds = ((out[covered[0]].yaw, out[covered[0]].roll),
+             (out[covered[-1]].yaw, out[covered[-1]].roll))
+    for side, idxs in enumerate(sides):
+        if not idxs:
+            continue
+        tq = np.array([pts[i].t + time_offset for i in idxs], float)
+        aim_q = _aim_quat_at(tq, *aim_args)
+        triples = []
+        for k, i in enumerate(idxs):
+            w = coverage_taper_weight(float(pts[i].t), coverage, taper)
+            if w <= 0.0:
+                continue
+            q = _slerp_shortest(base_q[i], aim_q[k], w)
+            y2, pb, rb = _O.to_euler_zxy(q)
+            triples.append((i, float(-y2), float(pb), float(rb)))
+        if not triples:
+            continue
+        info["tapered"] = True
+        # Unwrap against the covered series: the entry window aligns
+        # to the first covered point (seed appended, then dropped),
+        # the exit window starts from the last covered point (seed
+        # prepended, then dropped). Covered values are untouched.
+        for col in (1, 3):
+            vals = [t[col] for t in triples]
+            seed = seeds[side][0 if col == 1 else 1]
+            joined = (vals + [seed] if side == 0 else [seed] + vals)
+            unwrapped = unwrap_deg_series(joined)
+            fixed = unwrapped[:-1] if side == 0 else unwrapped[1:]
+            triples = [t[:col] + (float(v),) + t[col + 1:]
+                       for t, v in zip(triples, fixed)]
+        for i, y, p, r in triples:
+            out[i] = dataclasses.replace(out[i], yaw=y, pitch=p, roll=r)
+    return out, info
+
+
 # ------------------------------------------------------------- absolute aim
 def aim_track_world_to_body(anchors, t_stamps, q_w):
     """World aim anchors [(t, yaw_deg, pitch_deg)] -> BODY slot anchors.
@@ -333,14 +559,28 @@ def apply_absolute_aim(pts, world_anchors, t_stamps, q_w, time_offset=0.0,
     at every aim yaw and pitch -- not merely level in WORLD. (With
     no gravity vector the composition is WORLD-level only, and a
     mount roll at the first sample remains inside coverage.)
-    Outside coverage the static shift applies unchanged.
+    Outside the taper windows the static shift applies unchanged.
 
-    Outside coverage the base point passes through unchanged (the POV
-    path). Covered yaw and roll are unwrapped along the point series so
+    Outside the taper windows below the base point passes through
+    unchanged (the POV path).
+
+    Coverage taper: replacing the base at c0/c1 outright steps the
+    delivered rotation by the full base->aim angle in one frame, so
+    points just OUTSIDE coverage blend the two rotations instead --
+    slerp(R_base(t), R_aim(t), w(t)) with w a smoothstep over
+    [c0 - T, c0] ENDING at the coverage start (the aim target there
+    is the clamped first anchor, identical to the covered aim at c0,
+    so coverage is exact from c0 on), mirrored over [c1, c1 + T] at
+    the exit. Each edge's T = clamp(delta / 240 deg/s, 0.3, 1.0) s
+    with delta the axis angle base->aim at that edge; the returned
+    points carry it as `coverage_taper`. Covered points are composed
+    exactly as before, taper windows aside.
+
+    Covered yaw and roll are unwrapped along the point series so
     a seam-crossing aim interpolates the short way in the render.
     """
     if not world_anchors:
-        return list(pts), []
+        return AimComposedPath(pts), []
     anchors = sorted(world_anchors, key=lambda a: a[0])
     ts = np.array([a[0] for a in anchors], float)
     yaw_u, pitch_u = unwrap_directions([a[1] for a in anchors],
@@ -348,7 +588,7 @@ def apply_absolute_aim(pts, world_anchors, t_stamps, q_w, time_offset=0.0,
     covered = [i for i, p in enumerate(pts)
                if ts[0] <= p.t + time_offset <= ts[-1]]
     if not covered:
-        return list(pts), []
+        return AimComposedPath(pts), []
     tq = np.array([pts[i].t + time_offset for i in covered])
     ay = np.interp(tq, ts, yaw_u)
     ap = np.interp(tq, ts, pitch_u)
@@ -383,7 +623,10 @@ def apply_absolute_aim(pts, world_anchors, t_stamps, q_w, time_offset=0.0,
     for i, y, p, r in zip(covered, yaw_b, pitch_b, roll_b):
         out[i] = dataclasses.replace(out[i], yaw=float(y), pitch=float(p),
                                      roll=float(r))
-    return out, covered
+    out, taper_info = _apply_coverage_taper(
+        pts, out, covered, ts, yaw_u, pitch_u, t_stamps, q_w,
+        time_offset, gravity_up_world, gravity_body_transform)
+    return AimComposedPath(out, coverage_taper=taper_info), covered
 
 
 def predicted_up_series(query_t, t_stamps, q_w, up_w, gravity_body_transform):

@@ -37,7 +37,10 @@ applied in that order. World aim anchors (subject coverage) carry
 their own coverage interval; inside it the projection composes the
 full target rotation through the gyro-integrated world attitude
 the anchors were measured in, unchanged, and replaces all three
-slots. Outside coverage the base composition above stands.
+slots. Just outside coverage the two rotations blend over an edge
+taper ending at the coverage edge (see `apply_absolute_aim`), so
+the replacement never steps the view in one frame; further out
+the base composition above stands.
 """
 
 from __future__ import annotations
@@ -162,8 +165,10 @@ def compose(aim: Aim, stab_path):
     absolute levelled pitches pass through bit for bit -- and roll,
     t and fov pass through. World anchors, when present, then
     replace yaw/pitch/roll inside their coverage through the
-    absolute-aim composition; the base slots they replace were
-    composed exactly as they are outside coverage.
+    absolute-aim composition, blended in over the edge taper
+    outside it; the base slots they replace were composed exactly
+    as they are outside coverage. The returned points carry the
+    taper as ``coverage_taper`` when the subclass is preserved.
     """
     from steadycut.render.reframe import ControlPoint
 

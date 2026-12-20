@@ -235,6 +235,129 @@ def test_absolute_aim_override_fallback_and_seam():
     assert all(o.fov == p.fov for o, p in zip(out, pts))
 
 
+def _matrix_angle_deg(m_a, m_b):
+    """Axis angle (deg) between two rotation matrices, via the trace."""
+    rel = m_a @ m_b.T
+    return float(np.degrees(np.arccos(
+        np.clip((np.trace(rel) - 1.0) / 2.0, -1.0, 1.0))))
+
+
+def test_slot_quat_matches_view_matrix():
+    """_slot_quat is view_matrix in quaternion spelling, poles included."""
+    from steadycut.framing.subject_coords import (
+        _quat_to_mat, _slot_quat, view_matrix)
+    for yaw, pitch, roll in [(0.0, 0.0, 0.0), (114.0, -20.0, 10.0),
+                             (170.0, 89.0, 3.0), (-179.0, 45.0, -170.0),
+                             (10.0, -89.0, 179.0)]:
+        q = _slot_quat(yaw, pitch, roll)
+        assert np.allclose(_quat_to_mat(q), view_matrix(yaw, pitch, roll),
+                           atol=1e-12), (yaw, pitch, roll)
+
+
+def test_coverage_taper_formula_and_weight():
+    """T = clamp(delta/240, 0.3, 1.0); w ends its ramp AT each edge."""
+    from steadycut.framing.subject_coords import (
+        coverage_taper_weight, edge_taper_s)
+    assert edge_taper_s(114.0) == pytest.approx(114.0 / 240.0)
+    assert edge_taper_s(10.0) == 0.3          # floor
+    assert edge_taper_s(0.0) == 0.3           # floor even at zero angle
+    assert edge_taper_s(300.0) == 1.0         # cap
+    cov, taper = (2.0, 4.0), (0.5, 0.25)
+    assert coverage_taper_weight(3.0, cov, taper) == 1.0
+    assert coverage_taper_weight(1.0, cov, taper) == 0.0
+    assert coverage_taper_weight(1.5, cov, taper) == 0.0   # ramp opens at 0
+    assert coverage_taper_weight(1.75, cov, taper) == pytest.approx(0.5)
+    assert coverage_taper_weight(2.0, cov, taper) == 1.0   # ends AT c0
+    assert coverage_taper_weight(4.0, cov, taper) == 1.0   # exact until c1
+    assert coverage_taper_weight(4.125, cov, taper) == pytest.approx(0.5)
+    assert coverage_taper_weight(4.25, cov, taper) == 0.0
+    assert coverage_taper_weight(5.0, cov, taper) == 0.0
+    # No taper supplied: the hard step, and no coverage covers all.
+    assert coverage_taper_weight(1.99, cov, None) == 0.0
+    assert coverage_taper_weight(2.0, cov, None) == 1.0
+    assert coverage_taper_weight(0.0, None, taper) == 1.0
+
+
+def _frame_pts(n=360, fps=59.94):
+    ts = [float(t) for t in np.arange(n) / fps] + [2.0, 4.0]
+    return [ControlPoint(t=t, yaw=0.0, pitch=0.0, roll=0.0, fov=100.0)
+            for t in sorted(ts)]
+
+
+def test_coverage_taper_bounds_114deg_edge_step():
+    """114 deg first anchor: no one-frame step, aim exact from c0.
+
+    Identity attitude and a static zero base, so the base->aim axis
+    angle at each edge is the anchor yaw itself (114 deg, T = 0.475).
+    Per-frame rotation steps over the whole series (knots at frame
+    cadence) must stay <= 7 deg -- the untapered composition steps
+    the full 114 deg at c0 -- the recovered blend weight is monotone
+    in each window, covered rotations equal the aim exactly, and
+    points outside the windows are the original objects.
+    """
+    from steadycut.framing.subject_coords import (
+        apply_absolute_aim, view_matrix)
+    pts = _frame_pts()
+    t_s, q_w = _identity_attitudes()
+    anchors = [(2.0, 114.0, 0.0), (4.0, 114.0, 0.0)]
+    out, covered = apply_absolute_aim(pts, anchors, t_s, q_w)
+    taper = out.coverage_taper
+    assert taper["tapered"] is True
+    assert taper["entry_s"] == pytest.approx(114.0 / 240.0)
+    assert taper["exit_s"] == pytest.approx(114.0 / 240.0)
+    assert taper["entry_delta_deg"] == pytest.approx(114.0)
+    mats = [view_matrix(p.yaw, p.pitch, p.roll) for p in out]
+    steps = [_matrix_angle_deg(a, b) for a, b in zip(mats, mats[1:])]
+    assert max(steps) <= 7.0, f"max per-frame step {max(steps):.3f} deg"
+    aim_m = view_matrix(114.0, 0.0, 0.0)
+    covered_set = set(covered)
+    for i in covered:
+        assert np.allclose(mats[i], aim_m, atol=1e-12), i
+    at_c0 = next(i for i, p in enumerate(out) if p.t == 2.0)
+    assert at_c0 in covered_set
+    assert np.allclose(mats[at_c0], aim_m, atol=1e-12)
+    # Recovered weight (angle from the identity base, over 114 deg)
+    # is monotone up the entry ramp and monotone down the exit ramp.
+    ident = np.eye(3)
+    w_in = [_matrix_angle_deg(ident, mats[i]) / 114.0
+            for i, p in enumerate(out) if 2.0 - taper["entry_s"] <= p.t < 2.0]
+    w_out = [_matrix_angle_deg(ident, mats[i]) / 114.0
+             for i, p in enumerate(out) if 4.0 < p.t <= 4.0 + taper["exit_s"]]
+    assert w_in and all(b >= a - 1e-12 for a, b in zip(w_in, w_in[1:]))
+    assert w_out and all(b <= a + 1e-12 for a, b in zip(w_out, w_out[1:]))
+    # Outside the windows the original objects pass through untouched.
+    for i, p in enumerate(out):
+        if p.t < 2.0 - taper["entry_s"] or p.t > 4.0 + taper["exit_s"]:
+            assert p is pts[i], i
+
+
+def test_coverage_taper_blends_toward_gravity_levelled_aim():
+    """The taper target is the gravity-levelled aim, not the raw one.
+
+    World up tilted 25 deg toward world forward; identity attitude,
+    aim yaw 90: the covered gravity roll is atan2(-sin25, cos25) =
+    -25 deg (the covered branch's analytic value). If the taper
+    blended toward the unleveled aim, the boundary into coverage
+    would step by that roll; the whole series must stay <= 7 deg
+    per frame instead.
+    """
+    from steadycut.framing.subject_coords import (
+        apply_absolute_aim, view_matrix)
+    pts = _frame_pts()
+    t_s, q_w = _identity_attitudes()
+    up = np.array([0.0, np.cos(np.radians(25.0)),
+                   np.sin(np.radians(25.0))])
+    out, covered = apply_absolute_aim(
+        pts, [(2.0, 90.0, 0.0), (4.0, 90.0, 0.0)], t_s, q_w,
+        gravity_up_world=up,
+        gravity_body_transform=np.array([1.0, 1.0, 1.0]))
+    assert out.coverage_taper["tapered"] is True
+    assert out[covered[0]].roll == pytest.approx(-25.0)
+    mats = [view_matrix(p.yaw, p.pitch, p.roll) for p in out]
+    steps = [_matrix_angle_deg(a, b) for a, b in zip(mats, mats[1:])]
+    assert max(steps) <= 7.0, f"max per-frame step {max(steps):.3f} deg"
+
+
 def test_absolute_aim_cancels_real_gyro_shake():
     """Sparse anchors + 3 Hz/3 deg gyro shake: per-point conversion.
 

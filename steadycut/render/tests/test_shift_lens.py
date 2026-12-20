@@ -533,6 +533,26 @@ def test_coverage_gates_alpha_inside_only():
         (hc - SIZE[1]) / 2.0, abs=1e-9)
 
 
+def test_coverage_taper_rides_alpha():
+    """With a taper, alpha follows w(t) instead of stepping at coverage.
+
+    Entry window [1.5, 2.0] and exit window (4.0, 4.5] at T = 0.5:
+    mid-entry and mid-exit carry half alpha (pitch -15 keeps the
+    20 deg cap inert at every weight here), the far ends of both
+    windows carry none, and inside coverage alpha is full. Without
+    `coverage_taper` the same points keep the hard gate above.
+    """
+    pts = [_pt(0, -15, 3, t=t)
+           for t in (1.0, 1.5, 1.75, 2.0, 3.0, 4.0, 4.25, 4.5, 5.0)]
+    plan = plan_shift_lens(pts, SIZE, coverage=(2.0, 4.0),
+                           coverage_taper=(0.5, 0.5))
+    assert plan.alphas == pytest.approx(
+        [0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 0.5, 0.0, 0.0])
+    hard = plan_shift_lens(pts, SIZE, coverage=(2.0, 4.0))
+    assert hard.alphas == pytest.approx(
+        [0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0])
+
+
 def test_applied_rotation_bounded_20deg_grid():
     """Standing invariant: |alpha*theta| <= 20 deg on a pitch/roll
     grid to 89 deg, and |dy| <= fy*tan(20deg) at the capped alpha.
