@@ -295,16 +295,203 @@ def _rotvec_to_v360(qp, qy, qr):
     confusion at holder scale).
     """
     from steadycut.stabilization import orientation as O
+    return _v360_from_quat(_corr_quat(qp, qy, qr))
+
+
+def _corr_quat(qp, qy, qr):
+    """Correction rotation quats from signed rotvec components.
+
+    Components are (pitch, yaw, roll) in correction_axes' signed
+    output convention, stacked as the (x, y, z) rotvec _rotvec_to_v360
+    has always built. Splitting this out lets levelling compose
+    against the rotation itself, before the single Euler encode.
+    """
+    from steadycut.stabilization import orientation as O
     corr = np.column_stack([qp, qy, qr])
-    out = O.from_rotvec(np.deg2rad(corr))
-    # `to_euler_zxy` inverts the renderer's MEASURED behavior,
-    # R_z(roll) R_x(pitch) R_y(-yaw): yaw negated, pitch and roll as given.
-    # Verified against real renders on fresh angles (0.8 px median vs 25+ px
-    # for every other sign/order combination) and against explicit matrices
-    # (round-trip 2.7e-6 deg). Single-axis probes cannot choose an order and
-    # must not be used to change one.
-    e = O.to_euler_zxy(out)
+    return O.from_rotvec(np.deg2rad(corr))
+
+
+def _v360_from_quat(q):
+    """Correction quats -> v360 (yaw, pitch, roll) commands.
+
+    The encode half of _rotvec_to_v360, unchanged: `to_euler_zxy`
+    inverts the renderer's MEASURED behavior, R_z(roll) R_x(pitch)
+    R_y(-yaw): yaw negated, pitch and roll as given. Verified
+    against real renders on fresh angles (0.8 px median vs 25+ px
+    for every other sign/order combination) and against explicit
+    matrices (round-trip 2.7e-6 deg). Single-axis probes cannot
+    choose an order and must not be used to change one.
+    """
+    from steadycut.stabilization import orientation as O
+    e = O.to_euler_zxy(q)
     return -e[:, 0], e[:, 1], e[:, 2]            # yaw, pitch, roll
+
+
+def _apply_quat(q, v):
+    """Rotate row vectors v by quats q (q * v * conj(q))."""
+    from steadycut.stabilization import orientation as O
+    qv = np.concatenate([np.zeros((len(v), 1)), np.asarray(v, float)],
+                          axis=1)
+    return O._mul(O._mul(q, qv), O._conj(q))[:, 1:]
+
+
+def _view_tilts(v):
+    """(pitch, roll) tilt angles (deg) of up vectors in view axes.
+
+    Same convention as tilt_from_gravity on the integrated axes
+    (pitch, yaw, roll): roll reads the pitch-axis component against
+    the yaw (up) axis, pitch the roll-axis component against the
+    horizontal magnitude. A level view has up == (0, 1, 0) here.
+    """
+    v = np.asarray(v, float)
+    pitch = np.degrees(np.arctan2(v[:, 2], np.hypot(v[:, 0], v[:, 1])))
+    roll = np.degrees(np.arctan2(-v[:, 0], v[:, 1]))
+    return pitch, roll
+
+
+def _level_slot_q(corr_q, t, up_body, valid, spans, roll_tau):
+    """View-side levelled slot quats: slot = Lambda * C.
+
+    up_body is the leveller's unsmoothed per-sample gravity up in
+    integrated body axes, aligned by IMU index onto corr_q's
+    samples; valid masks the unbridged frozen spans. The gravity
+    up in the (unlevelled) view is conj(C) applied to up_body --
+    the convention of the former post-thin replacement, whose
+    pitch/roll shifts came from tilt_from_gravity of the body up
+    (rendered upright) and so tracked the slow trend, not the
+    fast correction. Its tilt
+    angles are held/blended through frozen spans in that view
+    frame (1 s pre-span median hold and 2 s raised-cosine rejoin
+    for unbridged spans, a 2 s start-blend for bridged ones: the
+    leveller's own constants), then smoothed with the per-sample
+    roll_tau (pitch at LEVEL_TAU_S). Lambda is the conjugate of
+    A, the shortest arc taking the smoothed view up to (0, 1, 0),
+    composed on the view side, so the one rotation handed to the
+    encode is _mul(Lambda, C). Equivalently Lambda is
+    M^-1 * A * M with M the Ry(180) convention rotation
+    diag(-1, 1, -1) fitted from renderer convention stills
+    (residual < 1.1 deg): conjugation by M negates the arc's
+    horizontal axis. Composing on the body side (C * Lambda)
+    instead is a different rotation at any non-trivial C; it
+    levels a still at fixed C, but its arc is transported by
+    the varying C, so the modulated arc re-injects yaw/twist
+    step into the delivered view (pinned by test).
+    """
+    from steadycut.stabilization import orientation as O
+    from steadycut.stabilization.vqf_level import LEVEL_TAU_S
+    t = np.asarray(t, float)
+    n = len(t)
+    up = np.asarray(up_body, float)
+    ok = np.asarray(valid, bool) & np.all(np.isfinite(up), axis=1)
+    v = np.full((n, 3), np.nan)
+    if ok.any():
+        vv = _apply_quat(O._conj(corr_q[ok]),
+                         up[ok] / np.maximum(
+                             np.linalg.norm(up[ok], axis=1,
+                                            keepdims=True), 1e-12))
+        v[ok] = vv / np.maximum(
+            np.linalg.norm(vv, axis=1, keepdims=True), 1e-12)
+    pitch_s, roll_s = _view_tilts(
+        np.where(np.isfinite(v), v, 0.0))
+    pitch_s = np.where(ok, pitch_s, np.nan)
+    roll_s = np.where(ok, roll_s, np.nan)
+    dt = float(np.median(np.diff(t))) if n > 1 else 1.0
+    for a, b, bridged_span in spans:
+        a, b = int(a), int(b)
+        if bridged_span:
+            m0 = min(a, int(round(2.0 / dt)), b + 1 - a)
+            if m0 > 1 and a > 0 and np.isfinite(roll_s[a - 1]):
+                wgt = 0.5 - 0.5 * np.cos(np.pi * np.arange(m0) / m0)
+                roll_s[a:a + m0] = ((1 - wgt) * roll_s[a - 1]
+                                    + wgt * roll_s[a:a + m0])
+                pitch_s[a:a + m0] = ((1 - wgt) * pitch_s[a - 1]
+                                     + wgt * pitch_s[a:a + m0])
+            continue
+        lo = max(0, a - int(round(1.0 / dt)))
+        for arr in (pitch_s, roll_s):
+            pre = arr[lo:a]
+            pre = pre[np.isfinite(pre)]
+            if len(pre):
+                hold = float(np.median(pre))
+            elif b + 1 < n and np.isfinite(arr[b + 1]):
+                hold = float(arr[b + 1])
+            elif np.isfinite(arr).any():
+                hold = float(np.nanmedian(arr))
+            else:
+                hold = 0.0
+            arr[a:b + 1] = hold
+            m = min(n - b - 1, int(round(2.0 / dt)))
+            if m > 1 and b + 1 < n and np.isfinite(arr[b + 1:b + 1 + m]).any():
+                wgt = 0.5 - 0.5 * np.cos(np.pi * np.arange(m) / m)
+                post = arr[b + 1:b + 1 + m].copy()
+                arr[b + 1:b + 1 + m] = ((1 - wgt) * hold
+                                        + wgt * post)
+    # Samples with no usable up outside any span (alignment edges):
+    # nearest finite tilt, else level.
+    for arr in (pitch_s, roll_s):
+        good = np.isfinite(arr)
+        if not good.any():
+            arr[:] = 0.0
+        elif not good.all():
+            idx = np.flatnonzero(good)
+            arr[~good] = np.interp(np.flatnonzero(~good), idx,
+                                   arr[good])
+    pitch_s = O._smooth_1d(pitch_s, t, LEVEL_TAU_S)
+    roll_s = O._smooth_1d(roll_s, t, roll_tau)
+    pr, rr = np.radians(pitch_s), np.radians(roll_s)
+    vs = np.column_stack([-np.sin(rr) * np.cos(pr),
+                          np.cos(rr) * np.cos(pr), np.sin(pr)])
+    # Shortest arc vs -> (0, 1, 0): quat (1 + vs_y, vs x target).
+    # A is that arc; Lambda = conj(A) composes on the view side,
+    # so the slot returned is Lambda * C (not C * Lambda).
+    arc = np.column_stack([1.0 + vs[:, 1], -vs[:, 2],
+                           np.zeros(n), vs[:, 0]])
+    norm = np.linalg.norm(arc, axis=1, keepdims=True)
+    q_arc = np.where(norm > 1e-12, arc / np.maximum(norm, 1e-12),
+                     np.array([0.0, 1.0, 0.0, 0.0]))
+    lam = O._conj(O._normalise(q_arc))
+    return O._mul(lam, corr_q)
+
+
+def _align_level_detail(detail, wide_idx, tw_idx):
+    """Leveller detail (wide samples) onto correction samples, by index.
+
+    Both index arrays are positions in the full IMU stream, so the
+    alignment is exact sample identity -- never a time resample
+    (the correction stamps are sync-shifted, the leveller's are
+    raw). Returns (up, valid, spans, roll_tau) on tw_idx: samples
+    outside the wide context are invalid, spans clipped to the
+    correction domain with their bridged flag.
+    """
+    from steadycut.stabilization.vqf_level import LEVEL_TAU_S
+    wide_idx = np.asarray(wide_idx)
+    tw_idx = np.asarray(tw_idx)
+    n_tw = len(tw_idx)
+    up = np.full((n_tw, 3), np.nan)
+    valid = np.zeros(n_tw, bool)
+    roll_tau = np.full(n_tw, LEVEL_TAU_S)
+    if len(wide_idx) and n_tw:
+        pos = np.searchsorted(wide_idx, tw_idx)
+        inside = np.zeros(n_tw, bool)
+        cand = pos < len(wide_idx)
+        if cand.any():
+            inside[cand] = wide_idx[pos[cand]] == tw_idx[cand]
+        if inside.any():
+            up[inside] = detail["up"][pos[inside]]
+            valid[inside] = np.asarray(detail["valid"],
+                                       bool)[pos[inside]]
+            roll_tau[inside] = np.asarray(
+                detail["roll_tau"], float)[pos[inside]]
+    bridged_set = {tuple(s) for s in detail.get("bridged_spans", [])}
+    spans = []
+    for a, b in detail.get("spans", []):
+        if not (0 <= a < len(wide_idx)) or not (0 <= b < len(wide_idx)):
+            continue
+        ta = int(np.searchsorted(tw_idx, wide_idx[a]))
+        tb = int(np.searchsorted(tw_idx, wide_idx[b], side="right")) - 1
+        if tb >= 0 and ta < n_tw and tb >= ta:
+            spans.append((ta, tb, (int(a), int(b)) in bridged_set))
+    return up, valid, spans, roll_tau
 
 
 class WorldPathRefused(Exception):
@@ -472,20 +659,30 @@ def build_gyro_path(spec: ClipSpec, stamp_offset_ms: float = 0.0,
 
     Levelling is opt-in per backend flag (the CLI passes its choices;
     direct callers keep the unleveled correction path): level_vqf runs
-    the VQF leveller on the wide IMU context and applies its shifts to
-    the thinned points (roll adds or replaces by the corner predicate,
-    pitch becomes the levelled pitch, and the path is marked
-    pitch_is_levelled); static_level adds the measured static shift to
-    every roll when the VQF backend did not apply. Both record what
+    the VQF leveller on the wide IMU context and COMPOSES its
+    levelling rotation into the correction rotation before the one
+    Euler encode (the path is marked pitch_is_levelled); static_level
+    composes the measured static roll as a constant rotation the
+    same way when the VQF backend did not apply. Both record what
     ran in out_info under "level_vqf"/"level" for the caller's
     certificate. A degraded VQF backend (turn-majority with
     unbridged spans shipping on their constant hold) still applies
     and carries its flag in the info; a refused one leaves the
-    corrections untouched, and a static shift requested alongside
+    correction rotation untouched -- encode(C) alone, bit-identical
+    to the no-level path -- and a static shift requested alongside
     still applies as the fallback. A pitch depression is framing,
     not levelling:
     it rides on the Aim pitch in projection (framing.aim), so it is
     not a builder input.
+
+    Levelling composes into the correction rotation before the
+    single Euler encode. Replacing the encoded pitch/roll slots after
+    thinning breaks the rotation triple: the kept yaw slot is not an
+    independent yaw correction -- at large correction angles the
+    rotvec->Euler components remix -- so discarding the fast
+    pitch/roll correction components re-acquires raw motion in the
+    delivered view. Composing one rotation and encoding it once
+    keeps the fast correction whole.
     """
     from steadycut.ingest.telemetry import read_telemetry
     from steadycut.stabilization import orientation as O
@@ -504,6 +701,14 @@ def build_gyro_path(spec: ClipSpec, stamp_offset_ms: float = 0.0,
         yaw_tau = (yaw_tau, 1.0 / (2.0 * math.pi * yaw_adaptive_hz))
     axis_map = spec.profile.axis_map if spec.profile is not None else None
     world_info = None
+
+    def _legacy_corr_q():
+        # Signed rotvec components, then the same quat the encode
+        # has always built from them (see _corr_quat).
+        qy0, qp0, qr0 = O.correction_axes(tw, gw, tau, axis_map,
+                                          yaw_tau_s=yaw_tau)
+        return _corr_quat(qp0, qy0, qr0)
+
     if pitch_tau_s is not None and axis_map is not None:
         # Travel-holder path: heading rides the production leash, pitch the
         # slow holder leash, roll production. Refusal falls back to legacy.
@@ -514,35 +719,27 @@ def build_gyro_path(spec: ClipSpec, stamp_offset_ms: float = 0.0,
             (wy, wp, wr), world_info = correction_world_axes(
                 tw, gw, imu.accel[mask], axis_map, tau, pitch_tau_s, tau,
                 sel=sel)
-            # Same rotvec->v360 decomposition as the legacy path: the
-            # world correction is large (tens of degrees under the holder)
-            # where rotvec components and Euler angles differ most.
-            qy, qp, qr = _rotvec_to_v360(wp, wy, wr)
+            # The world correction is a rotation here, not slots:
+            # levelling composes against it below and the one encode
+            # at the end serves both paths identically.
+            corr_q = _corr_quat(wp, wy, wr)
         except WorldPathRefused as e:
             world_info = {"refused": str(e), **e.info}
-            qy, qp, qr = correction_euler_axes(tw, gw, tau, axis_map,
-                                               yaw_tau_s=yaw_tau)
+            corr_q = _legacy_corr_q()
         except Exception as exc:
             # A VQF failure (missing module, non-finite attitude) is a
             # refusal of this path, not a crash after the sync spend:
             # record the reason and serve the legacy correction.
             world_info = {"refused": "vqf world path failed: "
                         f"{type(exc).__name__}: {exc}"}
-            qy, qp, qr = correction_euler_axes(tw, gw, tau, axis_map,
-                                               yaw_tau_s=yaw_tau)
+            corr_q = _legacy_corr_q()
     else:
-        qy, qp, qr = correction_euler_axes(tw, gw, tau, axis_map,
-                                           yaw_tau_s=yaw_tau)
+        corr_q = _legacy_corr_q()
     if out_info is not None and world_info is not None:
         out_info["world_path"] = world_info
-    raw = [PathPoint(t=float(tt), yaw=float(y), pitch=float(p),
-                     roll=float(r), fov=spec.fov)
-           for tt, y, p, r in zip(tw, qy, qp, qr)]
-    # PathPoint and ControlPoint share the shape; thin selects by time
-    # only, so dropping the framing pitch from the pitch slot here
-    # cannot change which points survive. The renderer boundary takes
-    # ControlPoint, built by compose_slots at compose time.
-    points = thin(raw, 0.05)
+    # Levelling composes here, at IMU rate, BEFORE the encode and
+    # the thin: one slot rotation per sample, encoded once below.
+    slot_q = corr_q
     pitch_is_levelled = False
     level_vqf_applied = False
     if level_vqf:
@@ -554,68 +751,85 @@ def build_gyro_path(spec: ClipSpec, stamp_offset_ms: float = 0.0,
              & (imu.time_s < spec.start + spec.duration + 60.0))
         w = ((imu.time_s[m] >= spec.start)
              & (imu.time_s[m] < spec.start + spec.duration))
-        sh = psh = None
         # Slower than the level-smoothing corner, the base roll is
-        # already on the slow trend the level shift carries, so
-        # replace it; faster, add the shift. The corner lives here,
-        # so the predicate needs no copy elsewhere.
+        # already on the slow trend the level carries, so the settled
+        # samples ride the fast adaptive tau; faster, they ride
+        # LEVEL_TAU_S. The corner lives here, so the predicate needs
+        # no copy elsewhere. This predicate now only selects the
+        # settled tau (the certificate records it composed(...-tau)):
+        # with a fast corner the trend already carries the slow tilt,
+        # so the composed slot matches either former treatment of
+        # the settled roll -- adding the levelling shift to the
+        # trend roll, or replacing the fast roll slot with the
+        # settled trend roll after thinning.
         #
         # The adaptive settled roll tau (LEVEL_TAU_SETTLED_S,
         # outside frozen spans) applies only on those same
-        # replace-mode windows: the effective corner (the
+        # former-replacement windows: the effective corner (the
         # policy corner, or --corner when given) already sat under
         # the tau-3 corner before the adaptive tau existed -- ski
         # at its 0.02 Hz policy corner, say. Everywhere else the
         # leveller is handed LEVEL_TAU_S, so its smoothing and the
-        # roll mode above are exactly the pre-adaptive ones. A
+        # tau selection above are exactly the pre-adaptive ones. A
         # degraded window the leveller ships still reports the
         # effective settled tau it used (3.0 s) in its info.
         roll_replace = corner_hz < 1.0 / (
             2.0 * math.pi * _vl.LEVEL_TAU_S)
         settled_tau_s = (_vl.LEVEL_TAU_SETTLED_S if roll_replace
                          else _vl.LEVEL_TAU_S)
+        detail = None
         try:
-            sh, psh, li = _vl.level_shifts(imu.time_s[m], imu.gyro[m],
-                                           imu.accel[m], axis_map, sel=w,
-                                           settled_tau_s=settled_tau_s)
+            _sh, _psh, li, detail = _vl.level_shifts_with_up(
+                imu.time_s[m], imu.gyro[m], imu.accel[m], axis_map,
+                sel=w, settled_tau_s=settled_tau_s)
         except Exception as exc:
-            # level_shifts already turns VQF failures (missing module,
-            # non-finite samples) into refusals; this guards the
-            # boundary itself so nothing escapes mid-render either.
+            # level_shifts_with_up already turns VQF failures (missing
+            # module, non-finite samples) into refusals; this guards
+            # the boundary itself so nothing escapes mid-render either.
             li = {"refused": f"vqf level failed: "
                   f"{type(exc).__name__}: {exc}"}
-        if "refused" in li:
+            detail = None
+        if "refused" in li or detail is None:
             if out_info is not None:
                 out_info["level_vqf"] = {"applied": False, "info": li}
         else:
-            # Shifts apply AFTER thinning, resampled onto the thinned
-            # points' clock: folding them in before thinning (or under
-            # the +-15s mask) would change the resample output.
-            pt = np.array([p.t for p in points])
-            dl = _vl.resample_shifts(pt, imu.time_s[m], sh, spec.start)
-            dp = _vl.resample_shifts(pt, imu.time_s[m], psh, spec.start)
-            roll_mode = "replace" if roll_replace else "add"
-            points = [replace(
-                p, roll=(float(d) if roll_replace
-                         else float(p.roll) + float(d)),
-                pitch=float(q))
-                for p, d, q in zip(points, dl, dp)]
+            # Align by IMU INDEX, never by resampling in time: the
+            # correction runs on stamp-shifted stamps, the leveller
+            # on raw ones, and only the shared sample cancels the
+            # fast correction in the view up.
+            up_tw, valid_tw, spans_tw, tau_tw = _align_level_detail(
+                detail, np.flatnonzero(m), np.flatnonzero(mask))
+            slot_q = _level_slot_q(corr_q, tw, up_tw, valid_tw,
+                                   spans_tw, tau_tw)
             pitch_is_levelled = True
             level_vqf_applied = True
+            roll_mode = ("composed(replace-tau)" if roll_replace
+                         else "composed(add-tau)")
             if out_info is not None:
                 out_info["level_vqf"] = {"applied": True, "info": li,
                                          "roll_mode": roll_mode}
     if static_level and not level_vqf_applied:
-        # The static shift on every point: a later absolute-aim
-        # override replaces covered rolls wholesale without reading
-        # the base roll, so shifting here matches the previous
-        # skip-inside-coverage application point for point.
+        # The static shift as a constant roll rotation composed into
+        # the correction before encode, on the view side like the
+        # VQF slot (Rz(shift) * slot_q), in place of adding it to the
+        # encoded roll slot afterwards.
         from steadycut.stabilization.level import measure_shift
         lv = measure_shift(imu, spec.start, spec.duration, axis_map)
-        points = [replace(p, roll=p.roll + lv["shift_deg"])
-                  for p in points]
+        lam = O.from_rotvec(np.column_stack([
+            np.zeros(len(tw)), np.zeros(len(tw)),
+            np.full(len(tw), np.radians(lv["shift_deg"]))]))
+        slot_q = O._mul(lam, slot_q)
         if out_info is not None:
             out_info["level"] = lv
+    qy, qp, qr = _v360_from_quat(slot_q)
+    raw = [PathPoint(t=float(tt), yaw=float(y), pitch=float(p),
+                     roll=float(r), fov=spec.fov)
+           for tt, y, p, r in zip(tw, qy, qp, qr)]
+    # PathPoint and ControlPoint share the shape; thin selects by time
+    # only, so dropping the framing pitch from the pitch slot here
+    # cannot change which points survive. The renderer boundary takes
+    # ControlPoint, built by compose_slots at compose time.
+    points = thin(raw, 0.05)
     return StabPath(tuple(points), pitch_is_levelled=pitch_is_levelled)
 
 

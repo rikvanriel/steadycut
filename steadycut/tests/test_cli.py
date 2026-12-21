@@ -319,9 +319,9 @@ def _run_main_with_builder_levelling(monkeypatch, tmp_path: Path, *,
         if out_info is not None:
             if applied:
                 # Mirror the real builder's predicate: adaptive
-                # (settled tau 0.5 s, roll replaces) only under the
-                # tau-3 corner; at the default corner here the
-                # effective tau is 3.0 s and the mode is add. A
+                # (settled tau 0.5 s, composed(replace-tau)) only under
+                # the tau-3 corner; at the default corner here the
+                # effective tau is 3.0 s and the mode is add-tau. A
                 # degraded window reports tau 3 either way.
                 corner = kwargs.get("corner_hz", 0.15)
                 adaptive = corner < 1.0 / (2.0 * math.pi * 3.0)
@@ -336,7 +336,8 @@ def _run_main_with_builder_levelling(monkeypatch, tmp_path: Path, *,
                 out_info["level_vqf"] = {
                     "applied": True,
                     "info": lv_info,
-                    "roll_mode": "replace" if adaptive else "add"}
+                    "roll_mode": ("composed(replace-tau)" if adaptive
+                                else "composed(add-tau)")}
             else:
                 out_info["level_vqf"] = {
                     "applied": False,
@@ -434,13 +435,13 @@ def test_main_records_the_builder_level_vqf_certificate(
     assert [p.roll for p in pts] == [1.0, 2.0, 3.0, 4.0]
     assert cert["level_vqf"]["applied"] is True
     assert "degraded" not in cert["level_vqf"]  # present only when true
-    assert cert["level_vqf"]["roll_mode"] == "add"
+    assert cert["level_vqf"]["roll_mode"] == "composed(add-tau)"
     assert cert["level_vqf"]["roll_tau_settled_s"] == 3.0
     assert cert["level_vqf"]["static_skipped"] is True
     assert cert["level_vqf"]["shift_p95"] == 2.5
     assert cert["pitch_depression_deg"] == -5.0
     assert "pitch_depression_dropped" not in cert
-    assert "roll add" in capsys.readouterr().out
+    assert "roll composed(add-tau)" in capsys.readouterr().out
 
 
 def test_main_pitch_aim_line_states_trend_relative_semantics(

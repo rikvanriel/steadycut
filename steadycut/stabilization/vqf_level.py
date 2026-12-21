@@ -314,7 +314,7 @@ def level_shifts(t, gyro, accel, axis_map, sel=None, settled_tau_s=None):
     samples over the wide arrays.
     """
     try:
-        shifts, pitch_shifts, info = _level_shifts(
+        shifts, pitch_shifts, info, _detail = _level_shifts(
             t, gyro, accel, axis_map, sel=sel,
             settled_tau_s=settled_tau_s)
     except Exception as exc:
@@ -325,6 +325,54 @@ def level_shifts(t, gyro, accel, axis_map, sel=None, settled_tau_s=None):
         return _level_refusal(
             t, "vqf level failed: non-finite shifts")
     return shifts, pitch_shifts, info
+
+
+def level_shifts_with_up(t, gyro, accel, axis_map, sel=None,
+                         settled_tau_s=None):
+    """level_shifts plus the unsmoothed per-sample up it came from.
+
+    Returns (shifts, pitch_shifts, info, detail); detail is None on
+    a refusal. detail carries, on the samples handed in:
+
+    - ``up``: (N, 3) unit gravity-up in the integrated body axes
+      correction_axes uses -- components along the raw (pitch, yaw,
+      roll) columns -- BEFORE the _smooth_1d the shifts ride.
+      Settled samples are the VQF up, bridged frozen spans the
+      gyro-carried up, unbridged frozen spans NaN (masked, see
+      ``valid``): the caller holds/blends those in its own frame
+      instead of reading a fabricated vector.
+    - ``valid`` / ``bridged`` / ``frozen``: per-sample masks for
+      usable up, gyro-carried spans, and every frozen span.
+    - ``spans`` / ``bridged_spans``: the (post-split) frozen spans
+      and the subset with a carried up.
+    - ``roll_tau``: the per-sample roll smoothing tau the shifts
+      used (settled tau outside spans, LEVEL_TAU_S inside, scalar
+      LEVEL_TAU_S broadcast on a guarded window).
+
+    turn_frac, the tau guard, the degraded flag and both refusals
+    depend only on spans/counts and are computed exactly as in
+    level_shifts; the shifts returned here are level_shifts'
+    bit for bit.
+    """
+    try:
+        shifts, pitch_shifts, info, detail = _level_shifts(
+            t, gyro, accel, axis_map, sel=sel,
+            settled_tau_s=settled_tau_s)
+    except Exception as exc:
+        s0, p0, info0 = _level_refusal(
+            t, f"vqf level failed: {type(exc).__name__}: {exc}")
+        return s0, p0, info0, None
+    if not (np.all(np.isfinite(shifts))
+            and np.all(np.isfinite(pitch_shifts))):
+        s0, p0, info0 = _level_refusal(
+            t, "vqf level failed: non-finite shifts")
+        return s0, p0, info0, None
+    if ("refused" not in info and detail is not None
+            and not np.all(np.isfinite(detail["up"][detail["valid"]]))):
+        s0, p0, info0 = _level_refusal(
+            t, "vqf level failed: non-finite shifts")
+        return s0, p0, info0, None
+    return shifts, pitch_shifts, info, detail
 
 
 def _level_shifts(t, gyro, accel, axis_map, sel=None, settled_tau_s=None):
@@ -461,6 +509,22 @@ def _level_shifts(t, gyro, accel, axis_map, sel=None, settled_tau_s=None):
     # unbridgeable spans keep the constant hold (no new failure mode)
     bridged, n_b, n_u = bridge_spans(t, gyro, accel, spans, R,
                                      axis_map, dt, flips=_flips)
+    # Unsmoothed per-sample up for callers that compose levelling in
+    # their own frame (level_shifts_with_up): integrated body axes
+    # (pitch, yaw/gravity, roll) raw-column components. Bridged
+    # spans overwrite with the carried up (pure, before the tilt
+    # start-blend below -- that blend is replayed in the caller's
+    # frame); unbridged spans are masked NaN.
+    _up = np.column_stack([gvec[:, p_col], gvec[:, g_col],
+                           gvec[:, r_col]])
+    _up = _up / np.maximum(
+        np.linalg.norm(_up, axis=1, keepdims=True), 1e-12)
+    _valid = np.ones(n, bool)
+    _bridged_m = np.zeros(n, bool)
+    _frozen_m = np.zeros(n, bool)
+    _bridged_spans = []
+    for a, b in spans:
+        _frozen_m[a:b + 1] = True
     for a, b in spans:
         G = bridged.get((a, b))
         if G is not None:
@@ -479,8 +543,16 @@ def _level_shifts(t, gyro, accel, axis_map, sel=None, settled_tau_s=None):
                 carp[:m0] = (1 - wgt) * pitch_shifts[a - 1] + wgt * carp[:m0]
             shifts[a:b + 1] = car
             pitch_shifts[a:b + 1] = carp
+            _cu = np.column_stack([G[:, p_col], G[:, g_col],
+                                   G[:, r_col]])
+            _up[a:b + 1] = _cu / np.maximum(
+                np.linalg.norm(_cu, axis=1, keepdims=True), 1e-12)
+            _bridged_m[a:b + 1] = True
+            _bridged_spans.append((a, b))
             continue
         # unbridgeable (no settled anchor either side): constant hold
+        _up[a:b + 1] = np.nan
+        _valid[a:b + 1] = False
         lo = max(0, a - int(round(1.0 / dt)))
         pre = raw[lo:a] if a > lo else np.array([])
         hold = float(np.median(pre)) if len(pre) else (
@@ -579,4 +651,9 @@ def _level_shifts(t, gyro, accel, axis_map, sel=None, settled_tau_s=None):
             f"for axis map pitch={getattr(axis_map, 'pitch', None)} "
             f"roll={getattr(axis_map, 'roll', None)} "
             f"yaw={getattr(axis_map, 'yaw', None)}")
-    return shifts, pitch_shifts, info
+    detail = {"up": _up, "valid": _valid, "bridged": _bridged_m,
+              "frozen": _frozen_m, "spans": list(spans),
+              "bridged_spans": list(_bridged_spans),
+              "roll_tau": np.broadcast_to(
+                  np.asarray(roll_tau, float), (n,)).copy()}
+    return shifts, pitch_shifts, info, detail

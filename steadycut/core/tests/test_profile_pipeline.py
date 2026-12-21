@@ -39,6 +39,58 @@ def _patch_telemetry(monkeypatch):
                         lambda path, profile=None: _telemetry())
 
 
+def _patch_telemetry_zero(monkeypatch):
+    """Zero-gyro telemetry: the correction rotation is identity, so a
+    stubbed leveller up vector IS the view up vector and the composed
+    slot rotation is known exactly."""
+    import steadycut.ingest.telemetry as T
+
+    def tele():
+        base = _telemetry()
+        return Telemetry(time_s=base.time_s,
+                         gyro=np.zeros_like(base.gyro),
+                         accel=base.accel, model="test")
+    monkeypatch.setattr(T, "read_telemetry",
+                        lambda path, profile=None: tele())
+
+
+def _tilt_up(pitch_deg=4.0, roll_deg=10.0):
+    """Unit up vector (integrated axes) with the given view tilts."""
+    p, r = np.radians(pitch_deg), np.radians(roll_deg)
+    return np.array([-np.sin(r) * np.cos(p), np.cos(r) * np.cos(p),
+                     np.sin(p)])
+
+
+STUB_TILT_PITCH = 4.0
+STUB_TILT_ROLL = 10.0
+
+
+def _expected_lambda():
+    """Lambda for the stub's constant view tilts (C = I, so the
+    view-side and body-side slots coincide): the conjugate of
+    the shortest arc from the tilted up to vertical, built here
+    axis-by-axis, independent of the builder's helper."""
+    from steadycut.stabilization import orientation as O
+    v = _tilt_up(STUB_TILT_PITCH, STUB_TILT_ROLL)
+    axis = np.cross(v, [0.0, 1.0, 0.0])
+    angle = float(np.arccos(np.clip(v[1], -1.0, 1.0)))
+    arc = O.from_rotvec((axis / np.linalg.norm(axis) * angle)[None, :])
+    return O._conj(arc)[0]
+
+
+def _slot_quat(p):
+    from steadycut.stabilization import orientation as O
+    return O._zxy_to_quat(np.radians(-p.yaw), np.radians(p.pitch),
+                          np.radians(p.roll))
+
+
+def _geodesic(a, b):
+    from steadycut.stabilization import orientation as O
+    return float(np.degrees(np.linalg.norm(
+        O.to_rotvec(O.relative(np.asarray(a)[None, :],
+                               np.asarray(b)[None, :])), axis=-1)[0]))
+
+
 def _level_spec():
     return ClipSpec(source="fake.insv", start=1.0, duration=2.0,
                     framing_pitch=-12.0, profile=X4M)
@@ -46,11 +98,15 @@ def _level_spec():
 
 def _patch_level_shifts(monkeypatch, start, *, refused=False, seen=None,
                         degraded=False, raises=None):
-    """Stub the VQF leveller with shifts linear in media time.
+    """Stub the VQF leveller with a constant tilted up vector.
 
-    Roll shift = t - start and pitch shift = (t - start) / 2 on the
-    wide-context clock the builder passes in, so the resampled value
-    at a thinned point is known exactly from the point's own t.
+    The unsmoothed up is constant in body axes at the stub tilts
+    (pitch 4 deg, roll 10 deg), so with a zero-gyro correction the
+    view tilts are those constants, smoothing changes nothing, and
+    the composed slot rotation is _expected_lambda() exactly. The
+    returned shifts keep a linear-in-time shape (the builder
+    does not read them; they pin that the stub matches the
+    leveller's return shape plus detail).
 
     degraded stubs the shipped constant-hold case (turn-majority
     with unbridged spans); raises stubs a leveller that fails
@@ -68,25 +124,35 @@ def _patch_level_shifts(monkeypatch, start, *, refused=False, seen=None,
         rel = tt - start
         if refused:
             info = {"refused": "stubbed refusal", "turn_frac": 0.9}
-        else:
-            info = {"shift_p95": 2.5, "turn_frac": 0.25, "n_turns": 0,
-                    "n_bridged": 0, "n_unbridged": 0, "pitch_p95": 1.0,
-                    "raw_p95": 1.0, "rest_frac": 0.0,
-                    # The leveller reports the effective settled
-                    # roll tau it used: the tau the builder handed
-                    # in, overridden to 3.0 on a degraded window
-                    # (whose smoothing never takes the settled tau).
-                    "roll_tau_settled_s": (
-                        3.0 if degraded or settled_tau_s is None
-                        else settled_tau_s)}
-            if degraded:
-                info["turn_frac"] = 0.85
-                info["n_unbridged"] = 1
-                info["degraded"] = True
-        return rel.copy(), 0.5 * rel, info
+            return rel.copy(), 0.5 * rel, info, None
+        info = {"shift_p95": 2.5, "turn_frac": 0.25, "n_turns": 0,
+                "n_bridged": 0, "n_unbridged": 0, "pitch_p95": 1.0,
+                "raw_p95": 1.0, "rest_frac": 0.0,
+                # The leveller reports the effective settled
+                # roll tau it used: the tau the builder handed
+                # in, overridden to 3.0 on a degraded window
+                # (whose smoothing never takes the settled tau).
+                "roll_tau_settled_s": (
+                    3.0 if degraded or settled_tau_s is None
+                    else settled_tau_s)}
+        if degraded:
+            info["turn_frac"] = 0.85
+            info["n_unbridged"] = 1
+            info["degraded"] = True
+        tau = (3.0 if degraded or settled_tau_s is None
+               else settled_tau_s)
+        detail = {"up": np.tile(_tilt_up(STUB_TILT_PITCH,
+                                         STUB_TILT_ROLL),
+                                (len(tt), 1)),
+                  "valid": np.ones(len(tt), bool),
+                  "bridged": np.zeros(len(tt), bool),
+                  "frozen": np.zeros(len(tt), bool),
+                  "spans": [], "bridged_spans": [],
+                  "roll_tau": np.full(len(tt), tau)}
+        return rel.copy(), 0.5 * rel, info, detail
 
-    monkeypatch.setattr("steadycut.stabilization.vqf_level.level_shifts",
-                        fake)
+    monkeypatch.setattr(
+        "steadycut.stabilization.vqf_level.level_shifts_with_up", fake)
 
 
 def test_profile_path_and_commands_agree(monkeypatch) -> None:
@@ -176,19 +242,20 @@ def test_world_gate_sel_scopes_to_delivery_in_builder(monkeypatch) -> None:
 
 
 def test_level_vqf_applies_inside_the_builder(monkeypatch) -> None:
-    """The builder levels the thinned path itself (backend flag).
+    """The builder composes levelling into the correction (backend flag).
 
-    With the stub leveller's shifts known per point, the StabPath
-    must carry pitch = levelled pitch and (at the default corner
-    0.15 Hz -- the mtb/ground/mtb_travel policy corner, faster
-    than the tau-3 corner 1/(2*pi*3) ~= 0.053 Hz, so the window is
-    not adaptive and the leveller is handed tau 3) roll = base
-    roll + shift, yaw untouched, marked pitch_is_levelled so
-    compose_slots adds no framing pitch: the composed pitch is the
-    levelled pitch exactly, not levelled + framing. Deleting the
-    builder's leveller call fails every assertion here.
+    With zero gyro the correction is identity and the stub up is a
+    constant tilt, so the composed slot rotation must be the
+    levelling arc exactly: the up in the new view (conj(slot)
+    applied to the body up) is vertical, the path is marked
+    pitch_is_levelled so compose_slots adds no framing pitch, and
+    the certificate roll_mode reads composed(add-tau) at the
+    default corner 0.15 Hz (faster than the tau-3 corner
+    1/(2*pi*3) ~= 0.053 Hz, so the leveller is handed tau 3).
+    Deleting the builder's compose fails every assertion here;
+    composing in the wrong order fails the vertical check.
     """
-    _patch_telemetry(monkeypatch)
+    _patch_telemetry_zero(monkeypatch)
     spec = _level_spec()
     _patch_level_shifts(monkeypatch, spec.start)
     base = build_gyro_path(spec)
@@ -197,90 +264,187 @@ def test_level_vqf_applies_inside_the_builder(monkeypatch) -> None:
                            out_info=info)
     assert stab.pitch_is_levelled
     assert info["level_vqf"]["applied"] is True
-    assert info["level_vqf"]["roll_mode"] == "add"
+    assert info["level_vqf"]["roll_mode"] == "composed(add-tau)"
     assert info["level_vqf"]["info"]["shift_p95"] == 2.5
     assert info["level_vqf"]["info"]["roll_tau_settled_s"] == 3.0
     assert len(stab) == len(base)
-    for p, b in zip(stab, base):
-        assert p.t == b.t and p.yaw == b.yaw
-        assert p.roll == pytest.approx(b.roll + p.t, abs=1e-9)
-        assert p.pitch == pytest.approx(0.5 * p.t, abs=1e-9)
+    from steadycut.core.pipeline import _apply_quat
+    from steadycut.stabilization import orientation as O
+    lam = _expected_lambda()
+    up = _tilt_up()
+    for p in stab:
+        assert _geodesic(_slot_quat(p), lam) < 1e-9
+        new_up = _apply_quat(O._conj(_slot_quat(p))[None, :], up[None, :])[0]
+        assert np.max(np.abs(new_up - [0.0, 1.0, 0.0])) < 1e-9
     slots = compose_slots(stab, spec.framing_pitch)
     for s, p in zip(slots, stab):
         assert s.pitch == p.pitch  # framing pitch discarded, exactly
         assert s.roll == p.roll
 
 
+def test_level_slot_composes_on_view_side_for_any_correction() -> None:
+    """View-side composition pin: slot == Lambda * C at arbitrary C.
+
+    Arbitrary correction rotations with a body up chosen so the
+    gravity up in the unlevelled view (conj(C) applied to it)
+    has constant tilts. The builder's helper must return
+    Lambda * C with Lambda = conj(A), A the shortest arc from
+    that constant view up to (0, 1, 0) -- equivalently
+    M^-1 * A * M * C with M the Ry(180) convention rotation
+    diag(-1, 1, -1) (its conjugation negates the arc's
+    horizontal axis) -- and that slot must sit a median > 1 deg
+    from the body-side composition C * Lambda, so the side
+    cannot drift silently. The C * Lambda form fails the
+    Lambda * C equality by that same separation.
+    """
+    from steadycut.core.pipeline import _apply_quat, _level_slot_q
+    from steadycut.stabilization import orientation as O
+    rng = np.random.default_rng(7)
+    n = 2000
+    t = np.arange(n) / 1000.0
+    corr = O._normalise(O.from_rotvec(rng.normal(scale=0.3,
+                                                 size=(n, 3))))
+    v_des = _tilt_up(5.0, 20.0)
+    # Body up whose view up (conj(C) applied to it) is the
+    # constant tilt:
+    up = _apply_quat(corr, np.tile(v_des, (n, 1)))
+    slot = _level_slot_q(corr, t, up, np.ones(n, bool), [],
+                         np.full(n, 0.5))
+    axis = np.cross(v_des, [0.0, 1.0, 0.0])
+    angle = float(np.arccos(np.clip(v_des[1], -1.0, 1.0)))
+    arc = O.from_rotvec((axis / np.linalg.norm(axis) * angle)[None, :])[0]
+    lam = O._conj(arc[None, :])[0]
+    expected = O._mul(np.tile(lam, (n, 1)), corr)
+    body_side = O._mul(corr, np.tile(lam, (n, 1)))
+    m_q = np.array([0.0, 0.0, 1.0, 0.0])
+    expected_m = O._mul(
+        O._mul(np.tile(O._conj(m_q[None, :])[0], (n, 1)),
+               np.tile(arc, (n, 1))),
+        O._mul(np.tile(m_q, (n, 1)), corr))
+    separations = []
+    for i in range(n):
+        assert _geodesic(slot[i], expected[i]) < 1e-9
+        assert _geodesic(slot[i], expected_m[i]) < 1e-9
+        separations.append(_geodesic(slot[i], body_side[i]))
+    assert float(np.median(separations)) > 1.0
+
+
+def test_level_slot_delivered_view_up_vertical_at_large_c() -> None:
+    """Verticality pin at nonzero C: delivered view up vertical.
+
+    Large arbitrary corrections C (median about 90 deg) with a
+    body up chosen so the smoothed view up (conj(C) applied to
+    it) is the constant tilt _tilt_up(5, 20). The delivered view
+    rotation is C * conj(slot) -- q_raw * conj(slot) at trend
+    identity -- and carrying the smoothed view up through it
+    must land on (0, 1, 0) to the 1e-9 class for the view-side
+    slot Lambda * C. The body-side slot C * Lambda misses by
+    degrees at these C (median tilt > 1 deg, asserted below), so
+    composing on the wrong side fails this even though it levels
+    a still at fixed C.
+    """
+    from steadycut.core.pipeline import _apply_quat, _level_slot_q
+    from steadycut.stabilization import orientation as O
+    rng = np.random.default_rng(11)
+    n = 500
+    t = np.arange(n) / 1000.0
+    corr = O._normalise(O.from_rotvec(rng.normal(scale=1.0,
+                                                 size=(n, 3))))
+    angles = np.degrees(np.linalg.norm(O.to_rotvec(corr), axis=1))
+    assert float(np.median(angles)) > 45.0
+    v_des = _tilt_up(5.0, 20.0)
+    up = _apply_quat(corr, np.tile(v_des, (n, 1)))
+    slot = _level_slot_q(corr, t, up, np.ones(n, bool), [],
+                         np.full(n, 0.5))
+    v_tile = np.tile(v_des, (n, 1))
+    delivered = _apply_quat(O._mul(corr, O._conj(slot)), v_tile)
+    err = np.max(np.abs(delivered - np.array([0.0, 1.0, 0.0])),
+                 axis=1)
+    assert float(err.max()) < 1e-9
+    axis = np.cross(v_des, [0.0, 1.0, 0.0])
+    angle = float(np.arccos(np.clip(v_des[1], -1.0, 1.0)))
+    arc = O.from_rotvec((axis / np.linalg.norm(axis)
+                         * angle)[None, :])[0]
+    lam = O._conj(arc[None, :])[0]
+    body_side = O._mul(corr, np.tile(lam, (n, 1)))
+    delivered_f2 = _apply_quat(O._mul(corr, O._conj(body_side)),
+                               v_tile)
+    tilt_f2 = np.degrees(np.arccos(
+        np.clip(delivered_f2[:, 1], -1.0, 1.0)))
+    assert float(np.median(tilt_f2)) > 1.0
+
+
 @pytest.mark.parametrize("corner,mode,settled_tau_s", [
     # 0.02 Hz (the ski policy corner) and just under the tau-3
-    # corner 1/(2*pi*3) ~= 0.053 Hz: the replace-mode windows.
-    # The shift replaces and the leveller is handed the adaptive
-    # settled tau 0.5 s (it reports that effective tau back).
-    (0.02, "replace", 0.5),
-    (0.05, "replace", 0.5),
-    # 0.15 Hz (the mtb, mtb_travel and ground corners: ground's
-    # policy corner is None and the CLI resolves it to this
-    # default) is faster than the tau-3 corner: the shift adds and
-    # the leveller is handed tau 3 -- exactly the pre-adaptive
-    # behaviour. A ski window with --corner 0.15 lands here too:
-    # the effective corner, not the policy name, decides.
-    (0.15, "add", 3.0),
+    # corner 1/(2*pi*3) ~= 0.053 Hz: the former-replacement windows.
+    # The leveller is handed the adaptive settled tau 0.5 s (it
+    # reports that effective tau back) and the certificate records
+    # the composed form.
+    (0.02, "composed(replace-tau)", 0.5),
+    (0.05, "composed(replace-tau)", 0.5),
+    # 0.15 Hz (the mtb, mtb_travel and ground corners) is faster
+    # than the tau-3 corner: the leveller is handed tau 3. A ski
+    # window with --corner 0.15 lands here too: the effective
+    # corner, not the policy name, decides.
+    (0.15, "composed(add-tau)", 3.0),
     # Above the threshold only as an explicit --corner override
-    # (no policy corner sits there): add at tau 3.
-    (0.30, "add", 3.0),
-    (0.40, "add", 3.0),
+    # (no policy corner sits there): add-tau at tau 3.
+    (0.30, "composed(add-tau)", 3.0),
+    (0.40, "composed(add-tau)", 3.0),
 ])
 def test_level_vqf_roll_mode_follows_the_builder_corner(
         monkeypatch, corner, mode, settled_tau_s) -> None:
-    """Roll slot and handed-in settled tau, keyed on corner_hz.
+    """Certificate roll_mode and handed-in settled tau, keyed on corner_hz.
 
     The threshold is the tau-3 corner 1/(2*pi*LEVEL_TAU_S): the
     CLI resolves the effective corner (explicit --corner wins
     over the policy corner) and passes it as corner_hz, so this
-    predicate is the whole roll-mode and adaptive-tau decision.
-    The stub leveller reports the effective tau it was handed, so
-    the certificate value is pinned here too.
+    predicate is the whole settled-tau decision. The composed
+    slot rotation is the levelling arc at every corner (zero
+    gyro, constant stub tilt): the mode changes only the tau it selects,
+    not the slot formula.
     """
-    _patch_telemetry(monkeypatch)
+    _patch_telemetry_zero(monkeypatch)
     spec = _level_spec()
     seen: dict = {}
     _patch_level_shifts(monkeypatch, spec.start, seen=seen)
-    base = build_gyro_path(spec, corner_hz=corner)
     info: dict = {}
     stab = build_gyro_path(spec, corner_hz=corner, level_vqf=True,
                            out_info=info)
     assert info["level_vqf"]["roll_mode"] == mode
     assert seen["settled_tau_s"] == settled_tau_s
     assert info["level_vqf"]["info"]["roll_tau_settled_s"] == settled_tau_s
-    for p, b in zip(stab, base):
-        expected = p.t if mode == "replace" else b.roll + p.t
-        assert p.roll == pytest.approx(expected, abs=1e-9)
-
+    lam = _expected_lambda()
+    for pt in stab:
+        assert _geodesic(_slot_quat(pt), lam) < 1e-9
 
 def test_level_vqf_pitch_is_bare_and_depression_rides_the_aim_pitch(
         monkeypatch) -> None:
     """The builder stores the levelled pitch bare; depression is framing.
 
-    StabPath pitch is the levelled pitch exactly. The framing pitch
-    (-12 here) still contributes nothing on a levelled path, and a
+    StabPath pitch is the composed slot pitch exactly (the encode
+    of the levelling arc at zero gyro). The framing pitch (-12
+    here) still contributes nothing on a levelled path, and a
     requested depression lands on the Aim pitch in projection:
     composed slot pitch minus levelled pitch is the depression at
     every point. With no depression the composed pitch is the
     levelled pitch unchanged.
     """
     from steadycut.framing.aim import build_aim, compose
-    _patch_telemetry(monkeypatch)
+    from steadycut.stabilization import orientation as O
+    _patch_telemetry_zero(monkeypatch)
     spec = _level_spec()
     _patch_level_shifts(monkeypatch, spec.start)
     stab = build_gyro_path(spec, level_vqf=True)
-    for p in stab:
-        assert p.pitch == pytest.approx(0.5 * p.t, abs=1e-9)
+    e = O.to_euler_zxy(_expected_lambda()[None, :])[0]
+    for pt in stab:
+        assert pt.pitch == pytest.approx(float(e[1]), abs=1e-9)
     slots = compose_slots(stab, spec.framing_pitch)
-    assert [s.pitch for s in slots] == [p.pitch for p in stab]
+    assert [s.pitch for s in slots] == [pt.pitch for pt in stab]
     depressed = compose(
         build_aim(stab, spec.framing_pitch, pitch_depression=-5.0), stab)
-    for s, p in zip(depressed, stab):
-        assert s.pitch == pytest.approx(p.pitch - 5.0, abs=1e-9)
+    for s, pt in zip(depressed, stab):
+        assert s.pitch == pytest.approx(pt.pitch - 5.0, abs=1e-9)
 
 
 def test_level_vqf_reads_the_wide_context(monkeypatch) -> None:
@@ -318,8 +482,14 @@ def _static_shift_expected(spec) -> float:
 
 
 def test_static_level_applies_inside_the_builder(monkeypatch) -> None:
-    """static_level adds the measured shift to every roll, pitch bare."""
-    _patch_telemetry(monkeypatch)
+    """static_level composes the measured roll rotation; pitch bare.
+
+    At zero gyro the composed slot rotation is exactly
+    R_roll(shift) about the roll axis, pitch_is_levelled stays
+    False, and compose_slots still adds the framing pitch.
+    """
+    from steadycut.stabilization import orientation as O
+    _patch_telemetry_zero(monkeypatch)
     spec = _level_spec()
     base = build_gyro_path(spec)
     info: dict = {}
@@ -328,12 +498,42 @@ def test_static_level_applies_inside_the_builder(monkeypatch) -> None:
     assert abs(shift) > 1.0  # the synthetic accel really is tilted
     assert not stab.pitch_is_levelled
     assert info["level"]["shift_deg"] == shift
-    for p, b in zip(stab, base):
-        assert p.roll == pytest.approx(b.roll + shift, abs=1e-12)
-        assert p.pitch == b.pitch and p.yaw == b.yaw
+    lam = O.from_rotvec(np.array([[0.0, 0.0, np.radians(shift)]]))[0]
+    for pt, b in zip(stab, base):
+        assert pt.t == b.t
+        assert _geodesic(_slot_quat(pt),
+                         O._mul(lam[None, :],
+                                _slot_quat(b)[None, :])[0]) < 1e-9
     slots = compose_slots(stab, spec.framing_pitch)
     assert [s.pitch for s in slots] == pytest.approx(
         [b.pitch + spec.framing_pitch for b in base])
+
+
+def test_static_level_composes_on_view_side_at_large_correction(
+        monkeypatch) -> None:
+    """Static fallback is view-side (left) at non-zero correction.
+
+    Zero-gyro tests cannot tell Rz(shift) * C from C * Rz(shift);
+    with the shaking telemetry the base slot is a non-trivial
+    rotation per point, the two sides separate (median > 0.01
+    deg here), and only the left form matches the builder to
+    1e-9. The body-side form fails that equality by the
+    separation, so the side is pinned where it matters.
+    """
+    from steadycut.stabilization import orientation as O
+    _patch_telemetry(monkeypatch)
+    spec = _level_spec()
+    base = build_gyro_path(spec)
+    stab = build_gyro_path(spec, static_level=True)
+    shift = _static_shift_expected(spec)
+    lam = O.from_rotvec(np.array([[0.0, 0.0, np.radians(shift)]]))[0]
+    separations = []
+    for pt, b in zip(stab, base):
+        left = O._mul(lam[None, :], _slot_quat(b)[None, :])[0]
+        right = O._mul(_slot_quat(b)[None, :], lam[None, :])[0]
+        assert _geodesic(_slot_quat(pt), left) < 1e-9
+        separations.append(_geodesic(left, right))
+    assert float(np.median(separations)) > 0.01
 
 
 def test_refused_level_vqf_falls_back_to_the_static_shift(
@@ -342,19 +542,25 @@ def test_refused_level_vqf_falls_back_to_the_static_shift(
 
     The requested depression drops with the refused pitch (the Aim
     refuses to carry it on an unleveled path; the caller records
-    the drop from the same info); the rolls carry the static
-    shift instead of the VQF one.
+    the drop from the same info); the rolls carry the composed
+    static rotation instead of the VQF one. Without static_level
+    a refusal is bit-identical to the no-level path.
 
     The stubbed refusal stands for a hard refusal (inverted, no
     anchor, or a VQF failure): a turn-majority window with
     unbridged spans do not refuse; the window ships degraded -- pinned
     by test_degraded_level_vqf_still_applies_inside_the_builder.
     """
-    _patch_telemetry(monkeypatch)
+    from steadycut.stabilization import orientation as O
+    _patch_telemetry_zero(monkeypatch)
     spec = _level_spec()
     _patch_level_shifts(monkeypatch, spec.start, refused=True)
     base = build_gyro_path(spec)
     info: dict = {}
+    refused_only = build_gyro_path(spec, level_vqf=True)
+    for pt, b in zip(refused_only, base):
+        assert (pt.t, pt.yaw, pt.pitch, pt.roll) == (
+            b.t, b.yaw, b.pitch, b.roll)
     stab = build_gyro_path(spec, level_vqf=True,
                            static_level=True, out_info=info)
     shift = _static_shift_expected(spec)
@@ -362,9 +568,11 @@ def test_refused_level_vqf_falls_back_to_the_static_shift(
     assert info["level_vqf"]["applied"] is False
     assert info["level_vqf"]["info"]["refused"] == "stubbed refusal"
     assert info["level"]["shift_deg"] == shift
-    for p, b in zip(stab, base):
-        assert p.roll == pytest.approx(b.roll + shift, abs=1e-12)
-        assert p.pitch == b.pitch
+    lam = O.from_rotvec(np.array([[0.0, 0.0, np.radians(shift)]]))[0]
+    for pt, b in zip(stab, base):
+        assert _geodesic(_slot_quat(pt),
+                         O._mul(lam[None, :],
+                                _slot_quat(b)[None, :])[0]) < 1e-9
 
 
 def test_degraded_level_vqf_still_applies_inside_the_builder(
@@ -372,15 +580,14 @@ def test_degraded_level_vqf_still_applies_inside_the_builder(
     """A degraded leveller ships applied; only hard refusals fall back.
 
     The stub stands for a turn-majority window whose unbridged spans
-    ship on the constant hold. The builder applies the shifts
-    exactly as for a clean leveller (pitch levelled, roll by the
-    corner predicate, static shift skipped) and carries the
-    degraded flag through in its info for the certificate.
+    ship on the constant hold. The builder composes the levelling
+    exactly as for a clean leveller (marked pitch_is_levelled,
+    static shift skipped) and carries the degraded flag through in
+    its info for the certificate.
     """
-    _patch_telemetry(monkeypatch)
+    _patch_telemetry_zero(monkeypatch)
     spec = _level_spec()
     _patch_level_shifts(monkeypatch, spec.start, degraded=True)
-    base = build_gyro_path(spec)
     info: dict = {}
     stab = build_gyro_path(spec, corner_hz=0.15, level_vqf=True,
                            static_level=True, out_info=info)
@@ -388,41 +595,37 @@ def test_degraded_level_vqf_still_applies_inside_the_builder(
     assert info["level_vqf"]["applied"] is True
     assert info["level_vqf"]["info"]["degraded"] is True
     assert info["level_vqf"]["info"]["roll_tau_settled_s"] == 3.0
-    assert info["level_vqf"]["roll_mode"] == "add"
+    assert info["level_vqf"]["roll_mode"] == "composed(add-tau)"
     assert "level" not in info  # static fallback not run: not refused
-    for p, b in zip(stab, base):
-        assert p.roll == pytest.approx(b.roll + p.t, abs=1e-9)
-        assert p.pitch == pytest.approx(0.5 * p.t, abs=1e-9)
-
+    lam = _expected_lambda()
+    for pt in stab:
+        assert _geodesic(_slot_quat(pt), lam) < 1e-9
 
 @pytest.mark.parametrize("corner,mode,requested_tau_s", [
     # The builder hands in the settled tau its corner predicate
     # selects (0.5 s under the tau-3 corner, else 3.0 s), but the
     # degraded stub -- like the real leveller's guard -- reports
-    # the effective tau it used: 3.0 s either way. The roll mode
-    # keeps the pre-adaptive predicate (threshold 1/(2*pi*3)
-    # ~= 0.053 Hz): the ski corner replaces, the mtb/ground
-    # corner adds, exactly as before the adaptive tau.
-    (0.02, "replace", 0.5),
-    (0.05, "replace", 0.5),
-    (0.15, "add", 3.0),
+    # the effective tau it used: 3.0 s either way. The certificate
+    # mode keeps the tau-3 corner predicate as its tau selector.
+    (0.02, "composed(replace-tau)", 0.5),
+    (0.05, "composed(replace-tau)", 0.5),
+    (0.15, "composed(add-tau)", 3.0),
 ])
 def test_degraded_level_vqf_roll_mode_keeps_the_tau3_corner(
         monkeypatch, corner, mode, requested_tau_s) -> None:
-    """A degraded window's effective tau is 3; its mode is the tau-3 one.
+    """A degraded window's effective tau is 3; its mode names that tau.
 
     The builder's predicate does not read the reported tau: even
     where it handed in the adaptive 0.5 s, a degraded window
     reports (and smooths at) 3.0 s, and the mode is still the
-    tau-3 corner predicate -- replace under ~= 0.053 Hz, add
-    above it.
+    tau-3 corner predicate -- replace-tau under ~= 0.053 Hz,
+    add-tau above it.
     """
-    _patch_telemetry(monkeypatch)
+    _patch_telemetry_zero(monkeypatch)
     spec = _level_spec()
     seen: dict = {}
     _patch_level_shifts(monkeypatch, spec.start, seen=seen,
                         degraded=True)
-    base = build_gyro_path(spec, corner_hz=corner)
     info: dict = {}
     stab = build_gyro_path(spec, corner_hz=corner, level_vqf=True,
                            out_info=info)
@@ -430,9 +633,9 @@ def test_degraded_level_vqf_roll_mode_keeps_the_tau3_corner(
     assert seen["settled_tau_s"] == requested_tau_s
     assert info["level_vqf"]["info"]["roll_tau_settled_s"] == 3.0
     assert info["level_vqf"]["roll_mode"] == mode
-    for p, b in zip(stab, base):
-        expected = p.t if mode == "replace" else b.roll + p.t
-        assert p.roll == pytest.approx(expected, abs=1e-9)
+    lam = _expected_lambda()
+    for pt in stab:
+        assert _geodesic(_slot_quat(pt), lam) < 1e-9
 
 
 def test_vqf_failure_inside_the_builder_is_a_refusal(monkeypatch) -> None:
@@ -442,13 +645,20 @@ def test_vqf_failure_inside_the_builder_is_a_refusal(monkeypatch) -> None:
     builder guards its boundary the same way, so a failure after
     the sync spend falls back to the static shift with the reason
     recorded instead of aborting the render with a traceback.
+    Without static_level the refused slots are the no-level slots
+    bit for bit.
     """
-    _patch_telemetry(monkeypatch)
+    from steadycut.stabilization import orientation as O
+    _patch_telemetry_zero(monkeypatch)
     spec = _level_spec()
     _patch_level_shifts(monkeypatch, spec.start,
                         raises=ImportError("no vqf module"))
     base = build_gyro_path(spec)
     info: dict = {}
+    refused_only = build_gyro_path(spec, level_vqf=True)
+    for pt, b in zip(refused_only, base):
+        assert (pt.t, pt.yaw, pt.pitch, pt.roll) == (
+            b.t, b.yaw, b.pitch, b.roll)
     stab = build_gyro_path(spec, level_vqf=True,
                            static_level=True, out_info=info)
     shift = _static_shift_expected(spec)
@@ -456,9 +666,11 @@ def test_vqf_failure_inside_the_builder_is_a_refusal(monkeypatch) -> None:
     assert info["level_vqf"]["applied"] is False
     assert "ImportError" in info["level_vqf"]["info"]["refused"]
     assert info["level"]["shift_deg"] == shift
-    for p, b in zip(stab, base):
-        assert p.roll == pytest.approx(b.roll + shift, abs=1e-12)
-        assert p.pitch == b.pitch
+    lam = O.from_rotvec(np.array([[0.0, 0.0, np.radians(shift)]]))[0]
+    for pt, b in zip(stab, base):
+        assert _geodesic(_slot_quat(pt),
+                         O._mul(lam[None, :],
+                                _slot_quat(b)[None, :])[0]) < 1e-9
 
 
 def test_world_path_failure_inside_the_builder_falls_back(
