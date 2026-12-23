@@ -148,6 +148,28 @@ def build_parser() -> argparse.ArgumentParser:
                          "tilt from the accel median over the first "
                          "30 s of the file) and the static level shift "
                          "is skipped there")
+    ap.add_argument("--hold", default=None, metavar="START:END",
+                    help="manual fixed-view hold over START:END seconds "
+                         "relative to --start: inside the segment the "
+                         "delivered view is frozen at the mean "
+                         "delivered view of its first second "
+                         "(sign-aligned mean of the delivered rotation "
+                         "over that first second; pinned renderer/gyro "
+                         "composition), blending in and out over 1 s at "
+                         "each bound; outside it the unheld path "
+                         "serves unchanged. The hold gauge is fitted "
+                         "per window at render time from this render's "
+                         "own slots and gyro (registration stills at a "
+                         "fixed internal recipe) and must pass fit, "
+                         "coverage, excitation and closed-loop "
+                         "validation gates or the render refuses "
+                         "before encoding -- a stationary window with "
+                         "anchor overlap is required. Segments under "
+                         "10s refuse (coverage impossible); over 15s "
+                         "warn (stderr + certificate) but are not "
+                         "capped. Refuses with the aim tracks, with "
+                         "--image-only, and with the 2D pass on "
+                         "(pass --no-2d)")
     ap.add_argument("--subject-track", default=None, metavar="JSON",
                     help="subject track format v1 [{t, yaw, pitch, conf, "
                          "lost}, ...] in WORLD frame (see "
@@ -510,6 +532,47 @@ def main(argv=None) -> int:
         return refuse("need source --start --dur (or a --job envelope "
                       "supplying them)",
                       "steadycut SOURCE --start S --dur D [--out clip.mp4]")
+    # The manual hold segment is validated with the window, before any
+    # camera work: a malformed or out-of-window segment refuses here
+    # instead of after the sync spend. The long-hold warning also
+    # lands here (stderr + certificate below); the segment itself is
+    # not capped.
+    hold_window = None
+    if a.hold is not None:
+        from steadycut.stabilization.hold import (
+            HOLD_MIN_S, HOLD_WARN_S, hold_warns, parse_hold,
+            validate_hold_length, validate_hold_window)
+        try:
+            hold_window = validate_hold_window(parse_hold(a.hold), a.dur)
+        except ValueError as exc:
+            return refuse(str(exc),
+                          "pass --hold START:END with 0 <= START < END "
+                          f"<= --dur ({a.dur:g}s), e.g. --hold 3:15")
+        if a.image_only:
+            return refuse("--hold needs the gyro path",
+                          "drop --image-only or --hold: the hold freezes "
+                          "the gyro-delivered view")
+        if a.subject_track or a.absolute_aim_track:
+            return refuse("--hold conflicts with the aim tracks",
+                          "pass --hold alone, or the track alone: both "
+                          "replace the slots inside their spans")
+        if not a.no_2d:
+            return refuse("--hold refuses the 2D pass in v1",
+                          "pass --no-2d with --hold: the 2D pass is "
+                          "unmeasured on a held view")
+        try:
+            validate_hold_length(hold_window)
+        except ValueError as exc:
+            return refuse(str(exc),
+                          f"pass a hold segment of at least {HOLD_MIN_S:g}s "
+                          "(coverage gates cannot be met below that)")
+        if hold_warns(hold_window):
+            print(f"CLI| WARN hold segment {hold_window[1] - hold_window[0]:g}s "
+                  f"exceeds {HOLD_WARN_S:g}s: the closed-loop gate "
+                  "validates the freeze only at sampled times inside "
+                  "the segment and gyro bias over minutes is "
+                  "unbounded -- the anchor stays frozen, the framing "
+                  "may drift with it", file=sys.stderr)
     if a.check:
         from steadycut.job import check_window
         ok, reason = check_window(a.source, a.start, a.dur)
@@ -1263,6 +1326,46 @@ def main(argv=None) -> int:
                 "exit_delta_deg": round(
                     float(_cov_taper["exit_delta_deg"]), 4),
             }
+        # Manual fixed-view hold: the one slot replacement that runs
+        # AFTER projection, on the composed renderer slots themselves.
+        # The hold law is stated on Psi_F(slot) -- the sent angles the
+        # renderer acts on -- so freezing after compose keeps the
+        # delivered view exactly constant on every path (levelled or
+        # not, framing pitch applied or passed through), where a
+        # pre-framing freeze would be shifted by whatever the Aim adds
+        # to pitch afterwards. The aim tracks refuse with --hold above,
+        # so no coverage replacement ever composes over it. Outside
+        # the segment the composed points pass through untouched:
+        # hold-off slots are the unheld slots, bit for bit.
+        if hold_window is not None:
+            from steadycut.stabilization.hold import imu_window_for_hold
+            from steadycut.stabilization.hold_autofit import (
+                HoldRefusal, fit_and_validate_hold)
+            _hold_t, _hold_g = imu_window_for_hold(
+                spec.source, profile, spec.start, spec.duration, offset_ms)
+            try:
+                pts, _hold_cert, _gauge = fit_and_validate_hold(
+                    spec.source, profile.lens, spec.start, pts,
+                    _hold_t, _hold_g, profile.axis_map, hold_window)
+            except HoldRefusal as exc:
+                return refuse(f"--hold refused: {exc}",
+                              "the hold is not encoded: pick a stationary "
+                              "window whose view stays in anchor overlap "
+                              "for the whole segment, or drop --hold")
+            except ValueError as exc:
+                return refuse(f"--hold cannot anchor: {exc}",
+                              "pass a hold segment whose first second "
+                              "contains path knots (a wider --corner "
+                              "smoothing still keeps 20 Hz knots), or "
+                              "drop --hold")
+            cert["hold"] = _hold_cert
+            _af = _hold_cert["autofit"]
+            print(f"CLI| fixed-view hold {hold_window[0]:g}:{hold_window[1]:g}s "
+                  f"(anchor mean delivered view of first 1s, per-window "
+                  f"auto-fit: {_af['still_count']} stills, fit+validate "
+                  f"{_af['fit_validate_s']:.1f}s, worst fit residual "
+                  f"{_af['fit_residual_max_deg']:g}deg, worst closed-loop "
+                  f"{max(v['residual_deg'] for v in _af['validation']):g}deg)")
         # level-vqf shifts ran in the builder before the aim and are
         # replaced inside coverage in projection; the cert must not
         # claim them there.
