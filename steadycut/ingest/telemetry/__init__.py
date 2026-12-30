@@ -14,9 +14,13 @@ the profile states a nominal rate, a 10x rate sanity check.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as _distribution_version
 from pathlib import Path
 
 import numpy as np
+from packaging.specifiers import SpecifierSet
+from packaging.version import InvalidVersion, Version
 
 GRAVITY_NOMINAL = 9.81     # m/s^2
 GRAVITY_TOLERANCE = 1.0    # real X4 medians: 9.65 and 10.22 (pre-roll head load)
@@ -53,6 +57,52 @@ class NoTelemetryError(RuntimeError):
     """The file carries no usable IMU data."""
 
 
+class UnsupportedTelemetryParserVersionError(RuntimeError):
+    """The installed telemetry-parser is outside the validated range."""
+
+
+# Keep in sync with the telemetry-parser pin in pyproject.toml: 0.3.x is
+# the family validated against camera-original footage. Other versions
+# must re-run that validation before they are allowed here -- 0.4.0, for
+# example, returns gyro rows in a different axis order while the stored
+# camera axis map is unchanged, so downstream stages silently apply the
+# wrong axes to it. SpecifierSet semantics decide the edges: a post
+# release of 0.3.0 is in, a prerelease of it (dev/rc) is out.
+_SUPPORTED_TELEMETRY_PARSER_SPEC = ">=0.3.0,<0.4"
+_SUPPORTED_TELEMETRY_PARSER = SpecifierSet(_SUPPORTED_TELEMETRY_PARSER_SPEC)
+
+
+def _installed_telemetry_parser_version() -> str:
+    return _distribution_version("telemetry-parser")
+
+
+def check_telemetry_parser_version() -> None:
+    """Refuse an unsupported telemetry-parser before any ingest.
+
+    Fail closed on an unparseable or uninstalled parser too: an unknown
+    version cannot be trusted to return gyro axes in the validated
+    order, and the failure it causes downstream is silent.
+    """
+    try:
+        installed = _installed_telemetry_parser_version()
+    except PackageNotFoundError:
+        installed = None
+    supported = False
+    if installed is not None:
+        try:
+            supported = Version(installed) in _SUPPORTED_TELEMETRY_PARSER
+        except InvalidVersion:
+            supported = False
+    if not supported:
+        shown = installed if installed is not None else "unknown (not installed)"
+        raise UnsupportedTelemetryParserVersionError(
+            f"unsupported telemetry-parser version {shown}: steadycut "
+            f"requires telemetry-parser{_SUPPORTED_TELEMETRY_PARSER_SPEC} "
+            "(the pin in pyproject.toml); install that range into the "
+            "environment running steadycut instead of ingesting with an "
+            "unvalidated parser whose gyro axis order may differ")
+
+
 # Parsed-telemetry cache keyed by (path, size, mtime): the same pattern the
 # camera registry uses for identity. Without it the CLI's sync scan re-parses
 # the ~2M-sample trailer once per lag (~29 full dumps per run), and the
@@ -79,6 +129,10 @@ def load(path: Path | str, profile=None) -> Telemetry:
             f"{fmt} telemetry loader is not built yet (plan milestone D/E)")
     elif fmt != "insv_trailer":
         raise NoTelemetryError(f"unknown telemetry format {fmt!r}")
+
+    # Before the cache as well as before the parser: cached telemetry
+    # parsed under an unsupported version must not slip through either.
+    check_telemetry_parser_version()
 
     try:
         key = _cache_key(path)

@@ -40,3 +40,24 @@ def test_register_refuses_duplicates() -> None:
     from steadycut.ingest.cameras.profiles import CameraProfile, register
     with pytest.raises(ValueError):
         register(X4)  # already registered by the camera file's import
+
+
+def test_x4_geometry_carries_the_nominal_per_lens_pair() -> None:
+    lens = X4.lens
+    # Per-lens means of the makernotes half-FOV estimates grouped per
+    # lens (track order): A 2*mean(91.077, 91.065), B 2*mean(90.291,
+    # 90.300). Model facts, never a fitted body value.
+    assert lens.fov_pair() == (182.142, 180.591)
+    # The legacy single-FOV mean stays the pair's mean (source
+    # estimates rounded), so single-id_fov paths are unchanged.
+    assert abs(sum(lens.fov_pair()) / 2 - lens.lens_fov_deg) < 0.01
+
+
+def test_lens_geometry_fov_pair_falls_back_to_the_mean() -> None:
+    from steadycut.ingest.cameras.profiles import LensGeometry
+    g = LensGeometry(projection="dfisheye", lenses=2, lens_fov_deg=180.0,
+                     stack_order="rear_first")
+    assert g.fov_pair() == (180.0, 180.0)
+    g2 = LensGeometry(projection="dfisheye", lenses=2, lens_fov_deg=180.0,
+                      stack_order="rear_first", lens_fov_a_deg=190.0)
+    assert g2.fov_pair() == (190.0, 180.0)

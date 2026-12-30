@@ -19,6 +19,11 @@ from pathlib import Path
 
 PROXY_SIZE = (960, 720)
 PROXY_RENDERER = "reframe-1"
+# job.build_proxy renders the explicit legacy sphere (whole-file scrub
+# preview: segment builds stay at seconds, no blend bake per segment).
+# The proxy manifest must name the method the segments are actually
+# built with -- not the panel's delivered-render stitch choice.
+PROXY_STITCH = "legacy"
 PROXY_SPAN_S = 60.0
 
 STAGES = (
@@ -43,11 +48,12 @@ class GuiState:
     pitch: float | None = None
     yaw_bias: float = 0.0
     pitch_aim: float | None = None
-    stitch: str = "legacy"
+    pitch_depression: float | None = None
+    stitch: str = "blend"
     preset: str = "medium"
     no_2d: bool = False
     no_level: bool = False
-    level_vqf: bool = False
+    level_vqf: bool | None = None  # None = the framing policy's default
     repair: bool = False
     repair_spans: str | None = None
     camera: str | None = None
@@ -79,6 +85,7 @@ def state_to_render_args(state: GuiState) -> dict:
         "image_only": state.image_only,
         "yaw_bias": float(state.yaw_bias),
         "pitch_aim": state.pitch_aim,
+        "pitch_depression": state.pitch_depression,
         "level_vqf": state.level_vqf,
         "yaw_bias_track": state.yaw_bias_track,
     }
@@ -146,9 +153,11 @@ def literal_argv(state: GuiState) -> list[str]:
         argv.append("--no-level")
     if state.level_vqf:
         argv.append("--level-vqf")
+    elif state.level_vqf is False:
+        argv.append("--no-level-vqf")
     if state.image_only:
         argv.append("--image-only")
-    if state.stitch != "legacy":
+    if state.stitch != "blend":
         argv += ["--stitch", state.stitch]
     if state.preset != "medium":
         argv += ["--preset", state.preset]
@@ -166,6 +175,8 @@ def literal_argv(state: GuiState) -> list[str]:
         argv += ["--yaw-bias", repr(float(state.yaw_bias))]
     if state.pitch_aim is not None:
         argv += ["--pitch-aim", repr(float(state.pitch_aim))]
+    if state.pitch_depression is not None:
+        argv += ["--pitch-depression", repr(float(state.pitch_depression))]
     if state.yaw_bias_track:
         argv += ["--yaw-bias-track", state.yaw_bias_track]
     return argv

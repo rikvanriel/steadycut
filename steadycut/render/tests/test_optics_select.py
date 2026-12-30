@@ -65,7 +65,7 @@ def test_served_candidate_confirms_on_second_recording(cfg, fake_frames,
     assert fresh is False and prof["status"] == "confirmed"
 
 
-def test_no_serial_serves_bench_without_registry(cfg, fake_frames):
+def test_no_serial_serves_model_pair_without_registry(cfg, fake_frames):
     prof, fresh = S.select_optics("clip.insv", "missing", None, False)
     assert prof["id"] is None and fresh is True
     assert R.optics_for("missing") == []
@@ -84,10 +84,12 @@ def test_hole_profile_never_served(cfg, fake_frames, monkeypatch):
     assert prof.get("fov_a") != 170.0
 
 
-def test_fresh_hole_falls_back_to_bench(cfg, fake_frames, monkeypatch):
-    # A fresh fit below 360 deg serves bench defaults, never the hole.
+def test_fresh_hole_falls_back_to_model(cfg, fake_frames, monkeypatch):
+    # A fresh fit below 360 deg serves the model nominal pair, never the hole.
     R.record_measured("S5", model="Insta360 X4", fw="v1")
     monkeypatch.setattr(S, "fit", lambda A, B: (170.0, 170.0, (0.1, 5.0), []))
     prof, fresh = S.select_optics("clip.insv", "S5", "v1", True)
     assert fresh is True and prof["id"] is None
-    assert (prof["fov_a"], prof["fov_b"]) == (195.9, 197.5)
+    from steadycut.ingest.cameras.insta360_x4 import PROFILE as X4
+    assert (prof["fov_a"], prof["fov_b"]) == X4.lens.fov_pair()
+    assert prof["fov_source"] == "model-fallback"

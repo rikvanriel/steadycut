@@ -48,8 +48,14 @@ def probe_frames(source, start: float, duration: float, workdir: Path,
     from steadycut.stabilization.path import PathPoint
 
     clip = Path(workdir) / "_discover_base.mp4"
+    # Measurement pin: discovery runs before this body's optics are known,
+    # so it must not assume this body's bench blend FOVs. It
+    # measures gyro-axis correlation from image motion -- the seam and any
+    # per-window tone fit are invisible to that, and the |r| gate was
+    # validated under legacy.
+    from steadycut.render.stitch import StitchSpec
     render(source, clip, [PathPoint(t=0.0)], start=start, duration=duration,
-           size=size, preset=preset)
+           size=size, preset=preset, stitch=StitchSpec(method="legacy"))
 
     frames = shake.frames(str(clip))
     motion = np.array([shake.shift(frames[i], frames[i + 1])

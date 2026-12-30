@@ -22,6 +22,15 @@ never invented. Eye decides magnitude on footage.
 """
 import numpy as np
 
+# Smoothing timescales (s) for the level shifts. Pitch always rides
+# LEVEL_TAU_S. Roll rides the settled tau the caller hands in
+# outside frozen spans and LEVEL_TAU_S inside them, and LEVEL_TAU_S
+# everywhere on a degraded window. The caller hands in
+# LEVEL_TAU_SETTLED_S only on an adaptive window (see
+# level_shifts); the default settled tau is LEVEL_TAU_S.
+LEVEL_TAU_S = 3.0
+LEVEL_TAU_SETTLED_S = 0.5
+
 
 def quat_to_mat(q):
     """3x3 body->world from (w, x, y, z)."""
@@ -260,22 +269,123 @@ def resample_shifts(path_t, imu_t, shifts, start):
                       left=shifts[0], right=shifts[-1])
 
 
-def level_shifts(t, gyro, accel, axis_map, sel=None):
+def _level_refusal(t, reason):
+    """Refusal in level_shifts' return shape: zero shifts, refused info."""
+    try:
+        n = len(t)
+    except TypeError:
+        n = 0
+    zeros = np.zeros(n)
+    return zeros, zeros.copy(), {"refused": reason}
+
+
+def level_shifts(t, gyro, accel, axis_map, sel=None, settled_tau_s=None):
     """Per-sample roll-slot shifts (deg) from VQF-predicted body gravity.
 
-    Returns (shifts, info); info carries turn_frac/n_turns for the cert
-    (rev2: duty-cycle visibility) and the p95 shift size.
+    Returns (shifts, pitch_shifts, info); info carries
+    turn_frac/n_turns for the cert (rev2: duty-cycle visibility), the
+    settled roll tau actually used (roll_tau_settled_s:
+    LEVEL_TAU_S on a degraded or non-adaptive window, else the
+    settled tau handed in), and the p95 shift size.
 
-    sel: optional boolean mask scoping turn_frac/refusal to the delivery
+    sel: optional boolean mask scoping turn_frac to the delivery
     window. Pass WIDE arrays (attitude needs context: q0 from a violent
     10 s window poisons the whole prediction) with sel on the window;
     freeze spans are computed wide so rejoins at window edges are sane.
+    The refusal anchor counts ignore sel: bridged spans (n_b) and
+    settled samples (settled_n, outside every frozen span) are counted
+    over the full wide arrays handed in.
+
+    settled_tau_s: roll smoothing tau (s) for settled (outside every
+    frozen span) samples. None -- the default -- is LEVEL_TAU_S
+    everywhere, the pre-adaptive behaviour bit for bit. An adaptive
+    caller passes LEVEL_TAU_SETTLED_S; frozen spans still ride
+    LEVEL_TAU_S, and a degraded window overrides the handed-in tau
+    to LEVEL_TAU_S either way.
+
+    Refusal policy: failures never raise out of here. VQF errors
+    (including a missing vqf module) and non-finite samples or shifts
+    come back as info["refused"] with the reason, so a caller that has
+    already spent a sync scan falls back instead of dying mid-render.
+    An inverted attitude hard-refuses (see _level_shifts). A
+    turn-dominated window with unbridged spans ships its constant
+    hold flagged info["degraded"] (present only when true), unless no
+    anchor exists at all -- zero bridged spans and zero settled
+    samples over the wide arrays.
     """
+    try:
+        shifts, pitch_shifts, info, _detail = _level_shifts(
+            t, gyro, accel, axis_map, sel=sel,
+            settled_tau_s=settled_tau_s)
+    except Exception as exc:
+        return _level_refusal(
+            t, f"vqf level failed: {type(exc).__name__}: {exc}")
+    if not (np.all(np.isfinite(shifts))
+            and np.all(np.isfinite(pitch_shifts))):
+        return _level_refusal(
+            t, "vqf level failed: non-finite shifts")
+    return shifts, pitch_shifts, info
+
+
+def level_shifts_with_up(t, gyro, accel, axis_map, sel=None,
+                         settled_tau_s=None):
+    """level_shifts plus the unsmoothed per-sample up it came from.
+
+    Returns (shifts, pitch_shifts, info, detail); detail is None on
+    a refusal. detail carries, on the samples handed in:
+
+    - ``up``: (N, 3) unit gravity-up in the integrated body axes
+      correction_axes uses -- components along the raw (pitch, yaw,
+      roll) columns -- BEFORE the _smooth_1d the shifts ride.
+      Settled samples are the VQF up, bridged frozen spans the
+      gyro-carried up, unbridged frozen spans NaN (masked, see
+      ``valid``): the caller holds/blends those in its own frame
+      instead of reading a fabricated vector.
+    - ``valid`` / ``bridged`` / ``frozen``: per-sample masks for
+      usable up, gyro-carried spans, and every frozen span.
+    - ``spans`` / ``bridged_spans``: the (post-split) frozen spans
+      and the subset with a carried up.
+    - ``roll_tau``: the per-sample roll smoothing tau the shifts
+      used (settled tau outside spans, LEVEL_TAU_S inside, scalar
+      LEVEL_TAU_S broadcast on a guarded window).
+
+    turn_frac, the tau guard, the degraded flag and both refusals
+    depend only on spans/counts and are computed exactly as in
+    level_shifts; the shifts returned here are level_shifts'
+    bit for bit.
+    """
+    try:
+        shifts, pitch_shifts, info, detail = _level_shifts(
+            t, gyro, accel, axis_map, sel=sel,
+            settled_tau_s=settled_tau_s)
+    except Exception as exc:
+        s0, p0, info0 = _level_refusal(
+            t, f"vqf level failed: {type(exc).__name__}: {exc}")
+        return s0, p0, info0, None
+    if not (np.all(np.isfinite(shifts))
+            and np.all(np.isfinite(pitch_shifts))):
+        s0, p0, info0 = _level_refusal(
+            t, "vqf level failed: non-finite shifts")
+        return s0, p0, info0, None
+    if ("refused" not in info and detail is not None
+            and not np.all(np.isfinite(detail["up"][detail["valid"]]))):
+        s0, p0, info0 = _level_refusal(
+            t, "vqf level failed: non-finite shifts")
+        return s0, p0, info0, None
+    return shifts, pitch_shifts, info, detail
+
+
+def _level_shifts(t, gyro, accel, axis_map, sel=None, settled_tau_s=None):
     import vqf
     from steadycut.stabilization.level import tilt_from_gravity
     t = np.asarray(t, float)
     gyro = np.asarray(gyro, float)
     accel = np.asarray(accel, float)
+    if len(t) < 2:
+        raise ValueError("not enough IMU samples to level")
+    if not (np.all(np.isfinite(t)) and np.all(np.isfinite(gyro))
+            and np.all(np.isfinite(accel))):
+        raise ValueError("non-finite IMU samples")
     dt = float(np.median(np.diff(t)))
     p_col, p_sign = axis_map.pitch
     r_col, r_sign = axis_map.roll
@@ -297,6 +407,8 @@ def level_shifts(t, gyro, accel, axis_map, sel=None):
 
     gyr, acc = _build(p_sign, r_sign, g_sign)
     out = vqf.offlineVQF(gyr, acc, None, dt)
+    if not np.all(np.isfinite(np.asarray(out["quat6D"], float))):
+        raise ValueError("non-finite VQF attitude")
     R = quat_to_mat(np.asarray(out["quat6D"], float))  # body -> world
     # absurdity guard: a bike/ski camera never rides upside-down; if the
     # winning branch still reads |roll| > 90 deg the frame is inverted
@@ -397,6 +509,22 @@ def level_shifts(t, gyro, accel, axis_map, sel=None):
     # unbridgeable spans keep the constant hold (no new failure mode)
     bridged, n_b, n_u = bridge_spans(t, gyro, accel, spans, R,
                                      axis_map, dt, flips=_flips)
+    # Unsmoothed per-sample up for callers that compose levelling in
+    # their own frame (level_shifts_with_up): integrated body axes
+    # (pitch, yaw/gravity, roll) raw-column components. Bridged
+    # spans overwrite with the carried up (pure, before the tilt
+    # start-blend below -- that blend is replayed in the caller's
+    # frame); unbridged spans are masked NaN.
+    _up = np.column_stack([gvec[:, p_col], gvec[:, g_col],
+                           gvec[:, r_col]])
+    _up = _up / np.maximum(
+        np.linalg.norm(_up, axis=1, keepdims=True), 1e-12)
+    _valid = np.ones(n, bool)
+    _bridged_m = np.zeros(n, bool)
+    _frozen_m = np.zeros(n, bool)
+    _bridged_spans = []
+    for a, b in spans:
+        _frozen_m[a:b + 1] = True
     for a, b in spans:
         G = bridged.get((a, b))
         if G is not None:
@@ -415,8 +543,16 @@ def level_shifts(t, gyro, accel, axis_map, sel=None):
                 carp[:m0] = (1 - wgt) * pitch_shifts[a - 1] + wgt * carp[:m0]
             shifts[a:b + 1] = car
             pitch_shifts[a:b + 1] = carp
+            _cu = np.column_stack([G[:, p_col], G[:, g_col],
+                                   G[:, r_col]])
+            _up[a:b + 1] = _cu / np.maximum(
+                np.linalg.norm(_cu, axis=1, keepdims=True), 1e-12)
+            _bridged_m[a:b + 1] = True
+            _bridged_spans.append((a, b))
             continue
         # unbridgeable (no settled anchor either side): constant hold
+        _up[a:b + 1] = np.nan
+        _valid[a:b + 1] = False
         lo = max(0, a - int(round(1.0 / dt)))
         pre = raw[lo:a] if a > lo else np.array([])
         hold = float(np.median(pre)) if len(pre) else (
@@ -432,13 +568,9 @@ def level_shifts(t, gyro, accel, axis_map, sel=None):
             shifts[b + 1:b + 1 + m] = ((1 - wgt) * hold + wgt * raw[b + 1:b + 1 + m])
             pitch_shifts[b + 1:b + 1 + m] = (
                 (1 - wgt) * holdp + wgt * raw_pitch[b + 1:b + 1 + m])
-    # level reference carries no shake: the gyro path owns fast motion.
-    # Zero-phase lowpass at level timescales (vibration-speed noise in
-    # VQF attitude otherwise lands straight in the roll slots: measured
-    # 24 deg/frame pump on Mar05 from +-8 deg unsmoothed shifts).
-    from steadycut.stabilization.orientation import _smooth_1d
-    shifts = _smooth_1d(shifts, t, 3.0)
-    pitch_shifts = _smooth_1d(pitch_shifts, t, 3.0)
+    # Duty cycle first: whether this window ships degraded decides
+    # the roll smoothing below, so it is computed before smoothing
+    # (it depends only on the spans, the bridge counts and sel).
     if sel is None:
         lo, hi = 0, n
     else:
@@ -448,10 +580,52 @@ def level_shifts(t, gyro, accel, axis_map, sel=None):
                    for a, b in spans if b >= lo and a < hi)
     scope = float(max(1, hi - lo))
     turn_frac = float(frozen_n / scope)
+    settled_n = n - sum(b - a + 1 for a, b in spans)
+    # Turn-dominated with unbridged spans ships the constant hold
+    # applied above, flagged degraded, rather than refusing the
+    # window outright. The one exception is no anchor at all: zero
+    # bridged spans (n_b == 0) and zero settled samples in the arrays
+    # handed in -- settled means outside every frozen span, so those
+    # samples carry the direct VQF shift the hold is taken from.
+    # Then the hold value itself comes from frozen raw samples and
+    # there is no gravity reference to ship. Fully-bridged windows
+    # are not degraded: each span carries its own anchors, so drift
+    # does not chain across spans.
+    #
+    # The no-anchor refusal rides the same tau-3 guard: its shifts
+    # are refused either way, but tau 3 everywhere leaves even the
+    # refused return identical to the pre-adaptive behaviour.
+    tau_guard = turn_frac > 0.5 and n_u > 0
+    # Effective settled tau: the handed-in tau on a non-degraded
+    # window, LEVEL_TAU_S when the caller handed in none (the
+    # default) or the degraded guard fires. A window whose
+    # effective tau is LEVEL_TAU_S smooths with the scalar tau,
+    # bit-identical to the pre-adaptive path.
+    requested_tau_s = (LEVEL_TAU_S if settled_tau_s is None
+                       else float(settled_tau_s))
+    roll_tau_settled_s = (LEVEL_TAU_S if tau_guard
+                          else requested_tau_s)
+    if roll_tau_settled_s == LEVEL_TAU_S:
+        roll_tau = LEVEL_TAU_S
+    else:
+        roll_tau = np.full(n, roll_tau_settled_s)
+        for a, b in spans:
+            roll_tau[a:b + 1] = LEVEL_TAU_S
+    # level reference carries no shake: the gyro path owns fast motion.
+    # Zero-phase lowpass at level timescales (vibration-speed noise in
+    # VQF attitude otherwise lands straight in the roll slots: measured
+    # 24 deg/frame pump from +-8 deg unsmoothed shifts).
+    # Roll smoothing is per-sample on an adaptive window (settled
+    # fast, frozen slow, see the guard above) and scalar tau 3
+    # otherwise; pitch keeps tau 3 (no measurement at this tau).
+    from steadycut.stabilization.orientation import _smooth_1d
+    shifts = _smooth_1d(shifts, t, roll_tau)
+    pitch_shifts = _smooth_1d(pitch_shifts, t, LEVEL_TAU_S)
     info = {"turn_frac": turn_frac,
             "n_turns": len(spans),
             "n_bridged": n_b,
             "n_unbridged": n_u,
+            "roll_tau_settled_s": roll_tau_settled_s,
             "shift_p95": float(np.percentile(np.abs(shifts[lo:hi]), 95))
             if hi > lo else 0.0,
             "pitch_p95": float(np.percentile(np.abs(pitch_shifts[lo:hi]), 95))
@@ -459,15 +633,27 @@ def level_shifts(t, gyro, accel, axis_map, sel=None):
             "raw_p95": float(np.percentile(np.abs(raw[lo:hi]), 95))
             if hi > lo else 0.0,
             "rest_frac": float(np.mean(out["restDetected"]))}
-    if turn_frac > 0.5 and n_u > 0:
-        # open-loop most of the run with spans no anchor reaches:
-        # refuse rather than pump. Caller falls back to static.
-        # Fully-bridged windows apply: each span carries its own
-        # anchors, so drift does not chain across spans.
-        info["refused"] = (f"turn_frac {turn_frac:.2f} > 0.50 with "
-                           f"{n_u} unbridged spans: no gravity reference "
-                           "in this window")
-    if abs(float(np.median(_roll))) > 90.0:
-        info["refused"] = ("roll median %.0f deg: inverted attitude" %
-                           float(np.median(_roll)))
-    return shifts, pitch_shifts, info
+    if tau_guard:
+        if n_b == 0 and settled_n == 0:
+            info["refused"] = (f"turn_frac {turn_frac:.2f} > 0.50 with "
+                               f"{n_u} unbridged spans and no settled "
+                               "samples: no gravity reference in this "
+                               "window")
+        else:
+            info["degraded"] = True
+    roll_med = float(np.median(_roll))
+    if abs(roll_med) > 90.0:
+        # Hard refusal, ahead of any degraded shipping: an inverted
+        # reading names the axis map, the first thing to check.
+        info.pop("degraded", None)
+        info["refused"] = (
+            f"roll median {roll_med:.0f} deg: inverted attitude "
+            f"for axis map pitch={getattr(axis_map, 'pitch', None)} "
+            f"roll={getattr(axis_map, 'roll', None)} "
+            f"yaw={getattr(axis_map, 'yaw', None)}")
+    detail = {"up": _up, "valid": _valid, "bridged": _bridged_m,
+              "frozen": _frozen_m, "spans": list(spans),
+              "bridged_spans": list(_bridged_spans),
+              "roll_tau": np.broadcast_to(
+                  np.asarray(roll_tau, float), (n,)).copy()}
+    return shifts, pitch_shifts, info, detail

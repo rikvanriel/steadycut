@@ -24,18 +24,29 @@ def test_blend_stitch_graph_is_wired() -> None:
     fg = _filtergraph(geometry=X4.lens,
                       stitch=StitchSpec(method="blend", gain=(1.0, 1.0, 1.0)))
     # Two-pass blend: per-lens equirect with calibrated FOVs, maskedmerge.
-    assert "v360=input=fisheye:output=e:ih_fov=195.9" in fg
-    assert "v360=input=fisheye:output=e:ih_fov=197.5" in fg
+    assert f"v360=input=fisheye:output=e:ih_fov={X4.lens.fov_pair()[0]:g}" in fg
+    assert f"v360=input=fisheye:output=e:ih_fov={X4.lens.fov_pair()[1]:g}" in fg
     assert "maskedmerge" in fg
     assert "reset_rot=1" in fg
 
 
-def test_legacy_is_the_default_and_survives() -> None:
+def test_explicit_legacy_graph_survives() -> None:
+    """Legacy stays available, but only as an explicit choice."""
     from steadycut.render.stitch import StitchSpec
     fg = _filtergraph(geometry=X4.lens, stitch=StitchSpec(method="legacy"))
     assert fg.startswith("[0:v:1][0:v:0]hstack=inputs=2,")
     # sqrt(2) * 181.37, v360's diagonal convention, computed in resolve_input.
     assert "v360@view=input=dfisheye:output=flat:id_fov=256.49591380760825:" in fg
+    assert "reset_rot=1" in fg
+
+
+def test_default_stitch_is_the_blend_graph() -> None:
+    """No stitch argument must reach the two-pass blend graph, not the
+    single-pass legacy hstack: the default-spec trap this pins."""
+    fg = _filtergraph(geometry=X4.lens)
+    assert f"v360=input=fisheye:output=e:ih_fov={X4.lens.fov_pair()[0]:g}" in fg
+    assert f"v360=input=fisheye:output=e:ih_fov={X4.lens.fov_pair()[1]:g}" in fg
+    assert "maskedmerge" in fg
     assert "reset_rot=1" in fg
 
 

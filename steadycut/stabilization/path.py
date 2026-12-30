@@ -26,6 +26,36 @@ class PathPoint:
     fov: float = 100.0
 
 
+@dataclass(frozen=True)
+class StabPath:
+    """Stabilisation corrections for a clip, with no framing in them.
+
+    Each point's yaw/pitch/roll is the gyro correction only; in
+    particular the pitch correction does NOT carry a framing pitch.
+    Framing enters when slots are composed from this path (see
+    compose_slots in steadycut.core.pipeline). Iterable and indexable
+    like the point sequence it wraps, so existing consumers that read
+    t/yaw/pitch/roll off the points keep working.
+
+    `pitch_is_levelled` marks the one exception: when the builder's
+    level-vqf backend applied, the pitch values are already the
+    absolute levelled slot pitches, not corrections, and the Aim
+    pitch base is zero for such a path (a depression, when asked
+    for, rides on the Aim pitch in projection).
+    """
+    points: tuple[PathPoint, ...] = ()
+    pitch_is_levelled: bool = False
+
+    def __iter__(self):
+        return iter(self.points)
+
+    def __len__(self):
+        return len(self.points)
+
+    def __getitem__(self, index):
+        return self.points[index]
+
+
 def _zero_phase_lowpass(x: np.ndarray, window: int) -> np.ndarray:
     """Smooth with a symmetric kernel.
 
@@ -173,7 +203,12 @@ def stabilise(
     gain: float = 1.0,
     thin_s: float = 0.5,
 ) -> list:
-    """Render a clip with the fast part of the head motion cancelled."""
+    """Render a clip with the fast part of the head motion cancelled.
+
+    Deliberately follows the delivered default (blend): this renders a
+    clip to keep, not a measurement, so it inherits StitchSpec's default
+    seam. Use the main CLI's --stitch legacy to opt out explicitly.
+    """
     from steadycut.render.reframe import render
     from steadycut.ingest.telemetry import read_telemetry
 

@@ -55,20 +55,11 @@ class LoaderThread(QThread):
     store_ready = Signal(object, dict, float, dict, float)
     telemetry_ready = Signal(object, object)
     failed = Signal(str, str)
-    proxy_only = False
 
-    def __init__(self, source: str, camera_hint: str | None,
-                 stitch: str, camera: dict | None = None,
-                 profile=None, total: float = 0.0,
-                 proxy_only: bool = False, parent=None):
+    def __init__(self, source: str, camera_hint: str | None, parent=None):
         super().__init__(parent)
         self.source = source
         self.camera_hint = camera_hint
-        self.stitch = stitch
-        self.camera = camera
-        self.profile = profile
-        self._total_attr = total
-        self._proxy_only = proxy_only
 
     def run(self):
         try:
@@ -78,31 +69,27 @@ class LoaderThread(QThread):
                              "is this a camera-original file?")
 
     def _run(self):
-        if not self._proxy_only:
-            self.note.emit("probing media …")
-            total = B.media_total(self.source)
-            self.note.emit("identifying camera …")
-            ident = B.identify_camera(self.source, self.camera_hint)
-            if ident["status"] != "ok":
-                self.failed.emit(ident.get("reason", "unidentified body"),
-                                 ident.get("action", "see the CLI gates"))
-                return
-            profile = ident.get("profile")
-            camera = {"model": ident.get("model"),
-                      "serial": ident.get("serial")}
-            manifest = B.current_proxy_manifest(self.source, camera,
-                                                self.stitch)
-            self._camera = camera
-            self._ident = ident
-            self._profile = ident.get("profile")
-            self._total = total
-        else:
-            assert self._camera is not None, "proxy rebuild needs a camera"
-            camera = self._camera
-            manifest = B.current_proxy_manifest(self.source, camera,
-                                                self.stitch)
-            profile = self.profile
-            total = self._total_attr
+        self.note.emit("probing media …")
+        total = B.media_total(self.source)
+        self.note.emit("identifying camera …")
+        ident = B.identify_camera(self.source, self.camera_hint)
+        if ident["status"] != "ok":
+            self.failed.emit(ident.get("reason", "unidentified body"),
+                             ident.get("action", "see the CLI gates"))
+            return
+        profile = ident.get("profile")
+        camera = {"model": ident.get("model"),
+                  "serial": ident.get("serial")}
+        # Proxy segments are built legacy (backend.PROXY_STITCH) and the
+        # manifest names those built pixels; the panel's delivered-render
+        # stitch choice never reaches the proxy store, so toggling it
+        # must not reopen anything (see Main._on_option).
+        manifest = B.current_proxy_manifest(self.source, camera,
+                                            B.PROXY_STITCH)
+        self._camera = camera
+        self._ident = ident
+        self._profile = ident.get("profile")
+        self._total = total
         self.note.emit("resolving proxy store …")
         root = B.proxy_cache_dir() / manifest["fingerprint"]
         pitch, info = PX.load_or_resolve_pitch(root, self.source, profile)
@@ -115,8 +102,6 @@ class LoaderThread(QThread):
             self.note.emit("adopted legacy proxy as segment 0 …")
         self.store_ready.emit(store, manifest, float(pitch),
                               dict(info), float(total))
-        if self._proxy_only:
-            return
         self.note.emit("loading gyro …")
         self._emit_gyro()
         self.note.emit("proxy store ready …")
@@ -124,7 +109,7 @@ class LoaderThread(QThread):
     def _emit_gyro(self):
         from steadycut.ingest.telemetry import read_telemetry
 
-        profile = getattr(self, "_profile", None) or self.profile
+        profile = getattr(self, "_profile", None)
         imu = read_telemetry(str(self.source), profile=profile)
         t = np.asarray(imu.time_s, dtype=float)
         mag = np.linalg.norm(np.asarray(imu.gyro, dtype=float),
@@ -224,8 +209,11 @@ class Main(QMainWindow):
         self.aspect.currentIndexChanged.connect(self._on_aspect)
         form.addRow("aspect", self.aspect)
         self.stitch = QComboBox()
-        self.stitch.addItems(["legacy", "blend"])
-        self.stitch.currentTextChanged.connect(self._on_stitch)
+        self.stitch.addItems(["blend", "legacy"])
+        # Stitch is a delivered-render choice only: the proxy manifest
+        # names PROXY_STITCH regardless, so a toggle is a plain panel
+        # update (_on_option) -- no proxy teardown/reopen.
+        self.stitch.currentTextChanged.connect(self._on_option)
         form.addRow("stitch", self.stitch)
         self.preset = QComboBox()
         self.preset.addItems(list(PRESETS))
@@ -339,8 +327,7 @@ class Main(QMainWindow):
         self.strip.thumbs = []
         self.gyro.set_series([], [])
         self._status(f"opening {Path(path).name} …")
-        stitch = self.stitch.currentText()
-        self.loader = LoaderThread(path, hint, stitch)
+        self.loader = LoaderThread(path, hint)
         self.loader.note.connect(self._status)
         self.loader.store_ready.connect(self._on_store_ready)
         self.loader.telemetry_ready.connect(self._on_gyro)
@@ -374,8 +361,8 @@ class Main(QMainWindow):
         self.proxy_pitch = pitch
         self.total = total
         self.fps = float(store.fps)
-        if loader is not None and not loader._proxy_only:
-            self.camera = loader.camera
+        if loader is not None:
+            self.camera = loader._camera
             self.profile = getattr(loader, "_profile", None)
             ident = loader._ident
             self.ident_label = (
@@ -387,12 +374,6 @@ class Main(QMainWindow):
             self.e_destination.setText(
                 self.state.out or B.default_out(
                     self.state.source, in_t, self.state.tall))
-        elif getattr(self, "_pending_window", None) is not None:
-            in_t, dur, play_t = self._pending_window
-            self._pending_window = None
-            self.strip.set_span(0.0, total)
-            self._set_window(in_t, in_t + dur,
-                             min(max(play_t, in_t), in_t + dur))
         usable = info.get("usable", True)
         self.prev.proxy_note = ("proxy · 720p · ready" if usable
                                 else "proxy · 720p · pitch fallback")
@@ -454,24 +435,6 @@ class Main(QMainWindow):
         self.gyro.set_series(times, values)
         self.gyro.set_window(self.play_t, self.state.start,
                              self.state.start + self.state.dur)
-
-    def _on_stitch(self, text: str):
-        self._panel_to_state()
-        self._refresh_meta()
-        if (self.store is None or self.camera is None
-                or self.loader is not None and self.loader.isRunning()):
-            return
-        self._status("stitch changed — reopening proxy store …")
-        play_t, in_t, dur = self.play_t, self.state.start, self.state.dur
-        self._close_proxy_workers()
-        self.loader = LoaderThread(
-            self.state.source, None, text, camera=self.camera,
-            profile=self.profile, total=self.total, proxy_only=True)
-        self.loader.note.connect(self._status)
-        self.loader.store_ready.connect(self._on_store_ready)
-        self.loader.failed.connect(self._on_open_failed)
-        self.loader.start()
-        self._pending_window = (in_t, dur, play_t)
 
     def _status(self, text: str):
         self.status_lbl.setText(text)

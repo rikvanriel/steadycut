@@ -76,6 +76,10 @@ def main(source=None, moment=None):
             h_fov = v_fov * w / h                  # renderer derives v from h
             pitch = pitch_for(v_fov)
             out = tmp / f"{name}_{label}.mp4"
+            # Deliberately follows the delivered default (blend, no stitch
+            # argument): a human reads these tiles to choose framing for
+            # delivered clips, so bar placement must be judged on the
+            # pixels that will actually ship, seam included.
             render(S, out, [P.PathPoint(t=0.0, fov=h_fov, yaw=0.0, pitch=pitch)],
                    start=MOMENT, duration=0.1, size=(w, h), preset="ultrafast")
             png = tmp / f"{name}_{label}.png"

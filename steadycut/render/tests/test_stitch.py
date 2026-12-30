@@ -1,6 +1,11 @@
 """Pins for the blend stitch: cached artifacts, sane gains, wired graph."""
-import numpy as np
+from pathlib import Path
 
+import numpy as np
+import pytest
+
+from steadycut.ingest.footage import footage_root
+from steadycut.ingest.cameras.insta360_x4 import PROFILE as X4
 from steadycut.render.stitch import (GAIN_DEFAULT, StitchSpec, cache_dir,
                                      deflare_frame, mask_path)
 
@@ -51,11 +56,72 @@ def test_gain_default_is_near_unity_and_bounded():
     assert all(0.9 < g < 1.1 for g in GAIN_DEFAULT)
 
 
-def test_stitch_spec_defaults_are_bench_geometry():
-    """Geometry defaults are the bench winner; the METHOD default is legacy
-    for cost (the blend bake is minutes per window), so blend is opt-in."""
+def test_stitch_spec_defaults_are_model_geometry():
+    """Geometry defaults are the model nominal pair; the METHOD default is
+    blend (the working seam), legacy explicit-only. A legacy-for-cost default measures
+    ~80x off the real bake wall."""
     s = StitchSpec()
-    assert (s.lens_fov_a, s.lens_fov_b, s.ramp_deg) == (195.9, 197.5, 4.0)
-    assert s.method == "legacy"
-    assert StitchSpec(method="blend").method == "blend"
+    assert (s.lens_fov_a, s.lens_fov_b, s.ramp_deg) == (*X4.lens.fov_pair(), 4.0)
+    assert s.method == "blend"
+    assert StitchSpec(method="legacy").method == "legacy"
     assert s.gain is None  # measured per clip, never carried
+
+
+# --- delivered pixels: the default path must not ship the blue seam line ---
+
+_SEAM_SRC = Path(f"{footage_root()}/"
+                 "VID_20260519_074911_00_010_011-Original/"
+                 "VID_20260519_074911_00_010.insv")
+_needs_footage = pytest.mark.skipif(not _SEAM_SRC.exists(),
+                                    reason="source footage not present")
+
+
+def _seam_blue_spike(video) -> float:
+    """Blue-excess (B-G, BGR) spike at the frame-center seam column.
+
+    The view is centred on a sphere seam (yaw=90), so the seam sits at
+    the middle column. Legacy draws the rim-blue line there (~+15 DN
+    over both plateaus on the bench footage); blend deflares it away
+    (centre follows the plateaus). Spike = centre 5 columns minus the
+    bluer plateau (40-80 px out on the nearer side).
+    """
+    import cv2
+    cap = cv2.VideoCapture(str(video))
+    ok, fr = False, None
+    for _ in range(16):
+        ok, fr = cap.read()
+    cap.release()
+    assert ok and fr is not None, f"no frames decoded from {video}"
+    f = fr.astype(float)
+    blue = (f[:, :, 0] - f[:, :, 1]).mean(axis=0)
+    cx = f.shape[1] // 2
+    centre = blue[cx - 2:cx + 3].mean()
+    plateau = max(blue[cx - 80:cx - 40].mean(), blue[cx + 40:cx + 80].mean())
+    return float(centre - plateau)
+
+
+@_needs_footage
+def test_default_render_has_no_blue_seam_line(tmp_path):
+    """stitch=None (the API/harness default) must render blend pixels.
+
+    Under a legacy default the centre-seam blue spike
+    reads ~+15 DN there vs <=0 under blend. The explicit-legacy
+    control proves the metric can see the line at all.
+    """
+    from steadycut.render.reframe import ControlPoint, render
+    view = [ControlPoint(t=0.0, fov=100.0, pitch=0.0, yaw=90.0)]
+    default_out = tmp_path / "default.mp4"
+    render(str(_SEAM_SRC), default_out, view, start=10.0, duration=1.0,
+           size=(640, 480), preset="ultrafast")  # stitch=None = trap
+    legacy_out = tmp_path / "legacy.mp4"
+    render(str(_SEAM_SRC), legacy_out, view, start=10.0, duration=1.0,
+           size=(640, 480), preset="ultrafast",
+           stitch=StitchSpec(method="legacy"))
+    legacy_spike = _seam_blue_spike(legacy_out)
+    assert legacy_spike > 10.0, (
+        f"control blind: legacy seam spike {legacy_spike:.1f} DN, "
+        "metric does not see the blue line")
+    default_spike = _seam_blue_spike(default_out)
+    assert default_spike < 5.0, (
+        f"default render ships the legacy blue seam line "
+        f"(spike {default_spike:.1f} DN vs legacy {legacy_spike:.1f})")

@@ -4,8 +4,9 @@
 synthetic driver supplies a real `ClipSpec` and replaces only the telemetry
 loader. That is the right seam: telemetry is the one thing that cannot be
 synthesised by pointing the pipeline at a real file, whereas `spec.start`,
-`spec.duration`, `spec.fov` and `spec.framing_pitch` are ordinary fields that
-happen to be read on the same code path.
+`spec.duration` and `spec.fov` are ordinary fields the builder reads on its
+code path, and `spec.framing_pitch` is the field callers compose into the
+slots afterwards.
 
 See steadycut/testing/synthetic_scene.py for the video and
 synthetic_motion.py for the IMU that this profile has to stay consistent with.

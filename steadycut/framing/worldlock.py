@@ -58,11 +58,17 @@ def main():
     base = [replace(q, pitch=q.pitch + PITCH)
             for q in P.build_path_quat(t, imu.gyro[win], fov=FOV)]
 
+    # Measurement pin (both renders): the closed loop converts measured
+    # drift with the PX_PER_DEG_* constants, measured under legacy.
+    # Blend's per-lens FOVs change the px-per-degree scale
+    # those gains are in, and the far-field shift read cannot see the seam.
+    from steadycut.render.stitch import StitchSpec
+    _legacy = StitchSpec(method="legacy")
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         first = tmp / "base.mp4"
         render(S, first, base, start=START, duration=DUR, size=(960, 540),
-               preset="ultrafast")
+               preset="ultrafast", stitch=_legacy)
         pf = far_field(first)
         print(f"before: far-field motion {np.hypot(pf[:,0], pf[:,1]).mean():6.2f}"
               f" px/frame, drift {np.abs(drift(pf)).max():6.1f} px")
@@ -78,7 +84,7 @@ def main():
                 fixed.append(replace(q, yaw=q.yaw + yaw_c, pitch=q.pitch + pit_c))
             out = tmp / f"lock{sign}.mp4"
             render(S, out, fixed, start=START, duration=DUR, size=(960, 540),
-                   preset="ultrafast")
+                   preset="ultrafast", stitch=_legacy)
             pf2 = far_field(out)
             print(f"sign {sign:+.0f}: far-field motion"
                   f" {np.hypot(pf2[:,0], pf2[:,1]).mean():6.2f} px/frame,"

@@ -25,6 +25,11 @@ in a frame it was fitted on", and it is the question this wiring exists to
 answer. A criterion that is flat in pitch cannot bracket at any target, and that
 is the outcome to watch for rather than the absolute number.
 
+Levelled by default: the gyro trend is gravity-levelled with VQF unless
+--no-level-vqf asks for the static shift. Levelling refusals (inverted
+attitude, no anchor, VQF failure) fall back to that static shift for the
+window; a degraded hold ships flagged in the certificate.
+
 THE TARGET IS MEASURED, NOT CHOSEN. Hand-labelling 19 frames of 0519/1200 at
 pitch -12 put the ground boundary at 0.311 of frame height (p10-p90
 0.293-0.329, spread 0.076), so the ground fills the lower ~69% of the frame --
@@ -136,10 +141,12 @@ POLICY = register(FramingPolicy(
     occluders=("own helmet at the nadir", "forest canopy, which can occlude "
                "the boundary entirely at any pitch"),
     search=search_for,
+    level_vqf=True,                 # gravity-levelled by default
     hint="run steadycut-label on this recording to fit a cue, or use "
          "--framing mtb with --pitch set by eye",
     notes="a ground cue is fitted per recording, so this policy only works on "
           "recordings someone has labelled; it refuses otherwise rather than "
-          "sweeping toward a target it does not have",
+          "sweeping toward a target it does not have. Gravity-levelled by "
+          "default (--no-level-vqf selects the static shift).",
     capabilities=frozenset({"needs_fitted_cue"}),
 ))

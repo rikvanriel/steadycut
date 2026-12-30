@@ -16,6 +16,11 @@ elevation is posture-dependent (44.5 degrees below the horizon at one moment,
 38.6 at another, on the same ride), so a number that holds one recording puts
 the bar out of frame on the next. None of that offset is data in this file --
 it is what `search` exists to measure.
+
+Levelled by default: the gyro trend is gravity-levelled with VQF unless
+--no-level-vqf asks for the static shift. Levelling refusals (inverted
+attitude, no anchor, VQF failure) fall back to that static shift for the
+window; a degraded hold ships flagged in the certificate.
 """
 from __future__ import annotations
 
@@ -58,11 +63,14 @@ POLICY = register(FramingPolicy(
         label="dark-mass top edge (own helmet and jacket)",
         x_band=BAND,
     ),
+    level_vqf=True,                 # gravity-levelled by default
     hint="re-try with --pitch set by eye",
     capabilities=frozenset({"pitch_measured", "gaze_follow"}),
     corner_hz=0.15,  # validated: beat 0.5 Hz on every far-field window
     notes="Rider is the camera operator. Head pitch swings the subject in and "
           "out of frame, so the framing band is 2-D, not yaw-only. The rider's "
           "own arms and shoulders occlude intermittently: occlusion is normal, "
-          "not failure. Never carry a pitch across recordings.",
+          "not failure. Never carry a pitch across recordings. "
+          "Gravity-levelled by default (--no-level-vqf selects the static "
+          "shift).",
 ))

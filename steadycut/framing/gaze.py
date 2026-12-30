@@ -28,8 +28,15 @@ def sweep(source, start=400.0, duration=4.0, cutoffs=(0.1, 0.3, 0.5, 1.0, 2.0, 5
         tmp = Path(tmp)
         out = tmp / "raw.mp4"
         from steadycut.render.reframe import ControlPoint, render
+        from steadycut.render.stitch import StitchSpec
+        # Measurement pin (both renders below): sweep renders one window
+        # per cutoff and judges shake/roll metrics, which cannot see the
+        # seam; the cutoff choice was baselined under legacy, and blend's
+        # per-lens FOVs would change the pixel-motion scale it is in.
+        _legacy = StitchSpec(method="legacy")
         render(source, out, [ControlPoint(t=0.0, fov=evaluate.FOV)],
-               start=start, duration=duration, size=(960, 540), preset="ultrafast")
+               start=start, duration=duration, size=(960, 540),
+               preset="ultrafast", stitch=_legacy)
         base_shake, base_roll = evaluate.metrics(out)
         print(f"raw         shake {base_shake:6.3f}   roll {base_roll:6.3f}")
         for c in cutoffs:
@@ -37,7 +44,7 @@ def sweep(source, start=400.0, duration=4.0, cutoffs=(0.1, 0.3, 0.5, 1.0, 2.0, 5
             pts = P.thin(pts, 0.05)
             out = tmp / f"c{c}.mp4"
             render(source, out, pts, start=start, duration=duration,
-                   size=(960, 540), preset="ultrafast")
+                   size=(960, 540), preset="ultrafast", stitch=_legacy)
             sh, ro = evaluate.metrics(out)
             print(f"cutoff {c:4.1f}s  shake {sh:6.3f}   roll {ro:6.3f}"
                   f"   shake {100 * (sh / base_shake - 1):+5.1f}%")

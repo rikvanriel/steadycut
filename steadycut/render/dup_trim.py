@@ -67,7 +67,7 @@ def _gray(img):
 
 
 def find_duplicates(eqA, Bal, seams=SEAMS, halfw=HALFW,
-                    fov_a=195.9, fov_b=197.5):
+                    fov_a=None, fov_b=None):
     """Returns list of (y0, y1, x0, x1) trim rects in SHARED sphere coords:
     B spans shown twice must be invalidated. Empty = clean.
     eqA/Bal: full equirects (BGR uint8) in shared coords (v360 outputs
@@ -91,7 +91,7 @@ def find_duplicates(eqA, Bal, seams=SEAMS, halfw=HALFW,
 
 
 def find_duplicates_detailed(eqA, Bal, seams=SEAMS, halfw=HALFW,
-                             fov_a=195.9, fov_b=197.5):
+                             fov_a=None, fov_b=None):
     """find_duplicates with Span details (mutual, fwd, tx, disp,
     support). Zero behavior change to detection itself; the merge
     ANDs mutual across constituents. Callers needing rects keep
@@ -202,7 +202,7 @@ def _scan_band(gA, gB, cv2, jv, sx, x0s, tx, y0, y1,
 
 
 def find_duplicates_sift(eqA, eqB, seams=SEAMS, y_lo=0, y_hi=1024,
-                         fov_a=195.9, fov_b=197.5, min_dx=MIN_OFFSET,
+                         fov_a=None, fov_b=None, min_dx=MIN_OFFSET,
                          max_dx=150, max_dy=10, min_matches=3, dilate=16):
     """SIFT-correspondence duplicate spans. NCC plateaus on forest (every
     window matches everywhere ~0.8); descriptors punch through rim
@@ -402,7 +402,9 @@ def warp_consistency(eqA, eqB, span, sx, uniq_min=0.15, mad_max=3.0,
     window; na >= 2 refuses (window is disp+32px wide already)
     (c) disp spread: MAD over span.disps <= mad_max
     (d) flow vote: corridor_flow.block_flow median in span rows must
-    not disagree beyond flow_tol (abstains when no confident blocks)
+    not disagree beyond flow_tol (abstains when no confident blocks);
+    the vote is restricted to the seam corridor (sx +-SCAN_W, the
+    A-side scan domain) so far-field blocks cannot fabricate it
     """
     cv2 = __import__("cv2")
     gA = _gray(np.asarray(eqA)).astype(np.float32)
@@ -435,7 +437,8 @@ def warp_consistency(eqA, eqB, span, sx, uniq_min=0.15, mad_max=3.0,
         H = np.asarray(eqA).shape[0]
         ry0, ry1 = max(0, y0 - 100), min(H, y1 + 100)
         flow, conf = block_flow(np.asarray(eqA)[ry0:ry1],
-                                np.asarray(eqB)[ry0:ry1])
+                                np.asarray(eqB)[ry0:ry1],
+                                seam_x=sx, halfw=SCAN_W)
         sel = np.asarray(flow[y0 - ry0:y1 - ry0, :, 0], float)[np.asarray(
             conf[y0 - ry0:y1 - ry0], float) > 0]
         if sel.size and abs(float(np.median(sel)) - float(span.disp)) \
@@ -504,7 +507,7 @@ def ramp_duplication(merged_gray, eqA_gray, eqB_gray, seam_x,
     return out
 
 
-def grow_rects(eqA, eqB, seeds, fov_a=195.9, fov_b=197.5,
+def grow_rects(eqA, eqB, seeds, fov_a=None, fov_b=None,
                reach=200, dup_floor=0.70):
     """Grow seeded copies into neighboring rows with sensitive bars (0.70:
     continuation of a known double) constrained by position prior (copy

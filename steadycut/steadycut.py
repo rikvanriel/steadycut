@@ -45,13 +45,13 @@ def build_parser() -> argparse.ArgumentParser:
                     help="skip the bounded 2D residual pass")
     ap.add_argument("--no-level", action="store_true",
                     help="skip gravity levelling (keep the raw mount roll)")
-    ap.add_argument("--stitch", default="legacy", choices=("blend", "legacy"),
-                    help="sphere assembly. legacy = single-pass dfisheye "
-                    "(default, fast). blend = two-pass + per-clip gain + "
-                    "blue deflare: removes the seam's tone step and blue cast "
-                    "(step 22->10 abs, fringe 35->19) but bakes both 2880^2 "
-                    "lens tracks first, ~20 min per 6 s window as measured -- "
-                    "opt in until the bake is optimized")
+    ap.add_argument("--stitch", default="blend", choices=("blend", "legacy"),
+                    help="sphere assembly. blend = two-pass + per-clip gain + "
+                    "blue deflare (default): removes the seam's tone step and "
+                    "blue cast (step 22->10 abs, fringe 35->19), ~4x legacy "
+                    "warm / ~9x on a fresh window (tone fit). legacy = "
+                    "single-pass dfisheye, fast opt-in with the hard seam + "
+                    "rim-blue line")
     ap.add_argument("--preset", default="medium",
                     help="x264 preset for the final encode")
     ap.add_argument("--repair", action="store_true",
@@ -87,14 +87,36 @@ def build_parser() -> argparse.ArgumentParser:
                          "Measured per recording by the mount calibration; "
                          "pass it here until the registry carries it.")
     ap.add_argument("--pitch-aim", type=float, default=None, metavar="DEG",
-                    help="absolute pitch aim: hold every pitch slot at DEG "
-                         "(world-fixed tripod with frozen yaw; shows ahead "
-                         "even when the head looks down the whole window).")
-    ap.add_argument("--level-vqf", action="store_true",
+                    help="pitch aim against the stabilised trend: every "
+                         "pitch slot is the stabilisation pitch "
+                         "correction plus DEG, so the delivered pitch "
+                         "holds DEG against the trend even as the raw "
+                         "head pitch moves inside it. On a levelled "
+                         "path (--level-vqf) the aim adds to the "
+                         "levelled pitch instead (slot pitch = levelled "
+                         "pitch + DEG, the number a pitch depression "
+                         "of DEG would produce; the two stay mutually "
+                         "exclusive). World-fixed tripod pitch, "
+                         "frozen yaw trend.")
+    ap.add_argument("--level-vqf", action=argparse.BooleanOptionalAction,
+                    default=None,
                     help="time-varying roll leveling from offlineVQF "
                          "(gravity-leveling rev2: VQF-predicted body "
                          "gravity through the settled static formula, "
-                         "innovation-frozen through turns).")
+                         "innovation-frozen through turns). Default is "
+                         "the framing policy's: on for mtb_travel, "
+                         "ground, mtb and ski; "
+                         "--no-level-vqf forces the static shift")
+    ap.add_argument("--pitch-depression", type=float, default=None,
+                    metavar="DEG",
+                    help="constant elevation offset on the "
+                         "gravity-levelled pitch from --level-vqf "
+                         "(negative looks down, as for --pitch-aim; "
+                         "the levelled pitch shifts by DEG instead of "
+                         "being held absolute). Requires levelling "
+                         "(--level-vqf, or a policy that levels by "
+                         "default) and is mutually exclusive with "
+                         "--pitch-aim.")
     ap.add_argument("--job", default=None, metavar="PATH",
                     help="clip-job envelope written by the GUI (versioned "
                          "JSON): supplies every optional flag by argparse "
@@ -110,31 +132,254 @@ def build_parser() -> argparse.ArgumentParser:
                          "where the head spins faster than any leash can "
                          "follow (e.g. filming through a turn). Overrides "
                          "--yaw-bias where it covers.")
+    ap.add_argument("--absolute-aim-track", default=None, metavar="JSON",
+                    help="absolute aim [[t, yaw_deg, pitch_deg], ...] in "
+                         "WORLD frame (subject tracking): WORLD is the "
+                         "body frame at the first IMU sample, integrated "
+                         "gyro-only over the whole file. The aim is "
+                         "interpolated between anchors and the full "
+                         "target rotation (roll 0 in WORLD) is composed "
+                         "through the raw IMU attitude at each output "
+                         "point (render sync offset), overriding "
+                         "yaw/pitch/roll where covered on every base path "
+                         "(legacy and travel-holder alike); the base "
+                         "path serves outside coverage. Inside coverage "
+                         "each point is gravity-levelled (pitch and roll "
+                         "tilt from the accel median over the first "
+                         "30 s of the file) and the static level shift "
+                         "is skipped there")
+    ap.add_argument("--hold", default=None, metavar="START:END",
+                    help="manual fixed-view hold over START:END seconds "
+                         "relative to --start: inside the segment the "
+                         "delivered view is frozen at the mean "
+                         "delivered view of its first second "
+                         "(sign-aligned mean of the delivered rotation "
+                         "over that first second; pinned renderer/gyro "
+                         "composition), blending in and out over 1 s at "
+                         "each bound; outside it the unheld path "
+                         "serves unchanged. The hold gauge is fitted "
+                         "per window at render time from this render's "
+                         "own slots and gyro (registration stills at a "
+                         "fixed internal recipe) and must pass fit, "
+                         "coverage, excitation and closed-loop "
+                         "validation gates or the render refuses "
+                         "before encoding -- a stationary window with "
+                         "anchor overlap is required. Segments under "
+                         "10s refuse (coverage impossible); over 15s "
+                         "warn (stderr + certificate) but are not "
+                         "capped. Refuses with the aim tracks, with "
+                         "--image-only, and with the 2D pass on "
+                         "(pass --no-2d)")
+    ap.add_argument("--subject-track", default=None, metavar="JSON",
+                    help="subject track format v1 [{t, yaw, pitch, conf, "
+                         "lost}, ...] in WORLD frame (see "
+                         "--absolute-aim-track for WORLD): accepted samples "
+                         "become the absolute aim anchors (same composition "
+                         "and levelling); lost samples carry no anchor and "
+                         "the aim interpolates between the bracketing "
+                         "accepted anchors across a lost span, including "
+                         "long spans -- hold-last gap policy is not "
+                         "implemented. Written by the stride tracker "
+                         "(framing.subject_tracker). Refused together with "
+                         "--absolute-aim-track (one aim source).")
     return ap
 
 
-def apply_yaw_bias_track(pts, track_path):
-    """Add a time-varying yaw bias from a [[t, deg], ...] JSON track.
+def horizon_lock_enabled(aim_coverage, no_lock_env):
+    """CLI horizon-lock gate: on only inside absolute-aim coverage.
 
-    Anchors are euler degrees, so they are UNWRAPPED before lerping: a
-    seam-crossing follow (170 -> -170, i.e. 170 -> 190) then takes the
-    short way. Lerping the wrapped anchors interpolates the long way
-    round (~340 deg of spurious swing) that no downstream unwrap can
-    repair, because the sampled series never jumps.
-
-    Returns (new_pts, n_anchors).
+    `aim_coverage` is the (first, last) interval on the pts clock
+    or None when no absolute-aim/subject track ran; `no_lock_env`
+    is the raw STEADYCUT_NO_HORIZON_LOCK value (any value other
+    than "" or "0" opts out). No coverage -> lock off, whatever
+    the env says: the correction may only act where an aim was
+    actually applied (render.horizon_lock additionally requires
+    the interval itself, tapered at its edges).
     """
-    import dataclasses
+    return aim_coverage is not None and not (no_lock_env
+                                              and no_lock_env != "0")
 
-    from steadycut.render.reframe import (
-        lerp_bias_anchors, unwrap_deg_series)
-    anchors = sorted(json.load(open(track_path)),
-                     key=lambda r: r[0])
-    _bias = unwrap_deg_series([b for _, b in anchors])
-    anchors = [(t, float(b)) for (t, _), b in zip(anchors, _bias)]
-    return ([dataclasses.replace(p, yaw=float(p.yaw)
-                                 + lerp_bias_anchors(anchors, p.t))
-             for p in pts], len(anchors))
+
+def shift_lens_enabled(is_subject_track, aim_coverage, no_shift_env,
+                       shift_env=""):
+    """CLI shift-lens gate: off by default, including subject-track.
+
+    Unlike horizon-lock (which serves any absolute-aim coverage),
+    shift-lens was gated to --subject-track renders only. Serving does not
+    request it by default: at a subject aim the crop
+    centre is the subject, so the levelling buys no keystone
+    correction there, while the off-centre canvas crop stretches
+    delivered scale at the subject. The explicit enable path is
+    the environment: `shift_env` is the raw STEADYCUT_SHIFT_LENS
+    value (any value other than "" or "0" requests the shift for
+    a subject-track render inside its aim coverage, where the
+    20-degree cap in the planner bounds the stretch), and
+    `no_shift_env` keeps its opt-out semantics on top: the raw
+    STEADYCUT_NO_SHIFT_LENS value (any value other than "" or
+    "0") vetoes the shift whatever the opt-in says. The
+    render-level `shift_lens` parameter remains the explicit
+    programmatic path. The POV/base path and the
+    absolute-aim-track path never request it, so they render
+    bit-identical.
+    """
+    opted_in = bool(shift_env and shift_env != "0")
+    opted_out = bool(no_shift_env and no_shift_env != "0")
+    return (bool(is_subject_track) and aim_coverage is not None
+            and opted_in and not opted_out)
+
+
+def _gravity_body_transform(axis_map):
+    """Signed diagonal from tracker BODY to render-sphere BODY.
+
+    The base path levels with `level.tilt_from_gravity`'s reading
+    of the reordered accel, the pattern P = (-1, 1, 1) applied to
+    (gx, gy, gz). The tracker frame `body_attitudes` integrates in
+    reads the axis-map-signed pattern S = (pitch, yaw, roll signs).
+    Both are applied to the same reordered accel components, so
+    the per-point BODY transform carrying a tracker-frame up into
+    the sphere-frame up the render composes against is, component
+    by component, X_i = P_i * S_i (each factor is +-1, its own
+    inverse): X @ (S * raw) == P * raw per sample. For the X4 axis
+    map (S = (-1, -1, -1)) X = (1, -1, -1), a 180-degree flip about
+    the pitch axis. Carrying the flip in the constant WORLD vector
+    instead (the levelconv-pattern sourcing) does not work: the
+    flip does not commute with the per-point attitude, so the
+    world-expressed pattern vectors scatter under head motion and
+    their median levels to a wandering horizon (measured numbers in
+    `_coverage_gravity_up_world`).
+    """
+    signs = (axis_map.pitch[1], axis_map.yaw[1], axis_map.roll[1])
+    pattern = (-1, 1, 1)
+    return tuple(float(p * sg) for p, sg in zip(pattern, signs))
+
+
+def _coverage_gravity_up_world(imu, axis_map, t_stamps, q_w, anchors,
+                               start):
+    """Gravity-up in tracker WORLD from accel in WORLD per sample.
+
+    Each accel sample in the coverage window (anchor span, absolute
+    media times, compared against `t_stamps` -- the shifted attitude
+    stamps, not raw IMU times) is reordered to (gx, gy, gz) (the
+    columns `level.tilt_from_gravity` reads), signed by the axis
+    map, rotated to WORLD by that sample's own attitude, and the
+    component-wise median over the window is the world up. Returns
+    None (caller falls back to the signed first-30-s median) when
+    the window holds no usable sample or the rotated vectors
+    cancel (median norm < 0.5: rotating-head fixtures whose raw
+    accel is constant in BODY by construction).
+
+    Why signed sourcing plus a per-point reading transform, in
+    audit measurements on X4 ski `.insv` files (subject windows;
+    not reproduced by any test in this repo, and their
+    windows/anchors differ from the env-gated roll gate's
+    fixed-aim windows, hence the different p95 values): the validated base path
+    (`measure_shift`/`apply_shift`) sits
+    at a median gravity tilt of -1.6/+0.1 deg (p95 abs 13.1/9.8
+    deg, file002/file006) against the levelconv-pattern up
+    (per-sample, locally median-filtered over 2 s) -- that pattern
+    is the sphere-frame up, so the reading
+    transform above is pinned by the base path, not chosen to fit
+    the subject path. Against that 2 s median-filtered reference,
+    the delivered tilt is: signed
+    sourcing with the per-point transform, p50 abs 2.0/2.5 deg and
+    p95 abs 9.7/5.5 deg; levelconv-pattern WORLD sourcing, p50 abs
+    10.7/6.4 deg and p95 abs 117/15 deg;
+    raw (unsigned) sourcing, p50 abs 131/23 deg. The tightness gap
+    is the reflection: the levelconv pattern is a reflection
+    relative to the tracker frame, so its world vectors do not
+    collapse under yaw/pitch motion (per-sample spreads measured
+    17-42 deg) while the signed vectors do (the local-reference
+    residuals above). The pitch-only synthetic gate cannot tell
+    the two sourcings apart (pitch rotation commutes with the
+    flip); the yaw+roll+pitch gate in `framing/tests` and the
+    env-gated real-file gate can.
+    """
+    from steadycut.framing.subject_coords import body_dir_to_world_dir
+    cols = [axis_map.pitch[0], axis_map.yaw[0], axis_map.roll[0]]
+    signs = np.array([axis_map.pitch[1], axis_map.yaw[1],
+                      axis_map.roll[1]], float)
+    times = np.asarray(t_stamps, float)
+    lo = anchors[0][0] + start
+    hi = anchors[-1][0] + start
+    sel = np.flatnonzero((times >= lo) & (times <= hi))
+    if sel.size < 2:
+        return None
+    step = max(1, sel.size // 4000)
+    sel = sel[::step]
+    acc = np.asarray(imu.accel, float)[sel]
+    if not np.all(np.isfinite(acc)):
+        return None
+    v = acc[:, cols] * signs
+    n = np.linalg.norm(v, axis=1, keepdims=True)
+    if not np.all(n > 0):
+        return None
+    v = v / n
+    w = body_dir_to_world_dir(v, q_w[sel])
+    med = np.median(w, axis=0)
+    norm = float(np.linalg.norm(med))
+    if norm < 0.5 or not np.isfinite(norm):
+        return None
+    return med / norm
+
+
+def _world_aim_context(imu, axis_map, offset_ms, anchors, start):
+    """World attitude + gravity sourcing for absolute-aim anchors.
+
+    `anchors` are (t, yaw_deg, pitch_deg) on the pts clock. Returns
+    the WorldAimContext the projection composes them through: the
+    whole-file gyro attitude (`body_attitudes`, unchanged -- the
+    subject world the anchors were measured in), the gravity-up in
+    that world (coverage-window sourcing with the first-30-s
+    fallback, exactly as the pts-level apply built it), and the
+    body transform that reads it back in the sphere frame.
+    """
+    from steadycut.framing.aim import WorldAimContext
+    from steadycut.framing.subject_coords import body_attitudes
+    anchors = sorted((float(t), float(y), float(p)) for t, y, p in anchors)
+    t_stamps, q_w = body_attitudes(imu.time_s, imu.gyro, axis_map,
+                                   sync_offset_ms=offset_ms)
+    times = np.asarray(imu.time_s, float)
+    t0 = float(times[0])
+    m = (times >= t0) & (times < t0 + 30.0)
+    if not m.any():
+        raise ValueError(
+            "absolute aim track needs gravity levelling inside "
+            "coverage but no accel sample was measured in the "
+            "first 30 s of the file")
+    g_median = np.median(np.asarray(imu.accel, float)[m], axis=0)
+    if not np.all(np.isfinite(g_median)) or \
+            float(np.linalg.norm(g_median)) <= 0.0:
+        raise ValueError(
+            "absolute aim track needs gravity levelling inside "
+            "coverage but no accel sample was measured in the "
+            "first 30 s of the file")
+    cols = [axis_map.pitch[0], axis_map.yaw[0], axis_map.roll[0]]
+    signs = np.array([axis_map.pitch[1], axis_map.yaw[1],
+                      axis_map.roll[1]], float)
+    gx, gy, gz = (float(g_median[c]) for c in cols)
+    fallback_up = np.array([gx, gy, gz]) * signs
+    fallback_up /= float(np.linalg.norm(fallback_up))
+    gravity_up_world = _coverage_gravity_up_world(
+        imu, axis_map, t_stamps, q_w, anchors, start)
+    if gravity_up_world is None:
+        gravity_up_world = fallback_up
+    return WorldAimContext(
+        t_stamps=t_stamps, q_w=q_w,
+        gravity_up_world=gravity_up_world,
+        gravity_body_transform=_gravity_body_transform(axis_map))
+
+
+def _append_pred_up(pred_up_out, ctx, path_times, start):
+    """Predicted-up series for a world context, on the pts clock.
+
+    The same construction the absolute composition levels against,
+    at every path time, for the pixel horizon lock.
+    """
+    from steadycut.framing.subject_coords import predicted_up_series
+    _qt = np.array([t + start for t in path_times], float)
+    pred_up_out.append((_qt - start, predicted_up_series(
+        _qt, ctx.t_stamps, ctx.q_w, ctx.gravity_up_world,
+        ctx.gravity_body_transform)))
 
 
 def launch_gui(source: str | None = None,
@@ -249,6 +494,25 @@ def main(argv=None) -> int:
             apply_envelope(a, env, argv if argv is not None else sys.argv[1:])
         except ValueError as exc:
             return refuse(str(exc), "re-export the job from the GUI")
+    # Levelling is policy-owned by default: no explicit flag (argv or
+    # envelope) means follow the framing policy. Resolved here, before
+    # the depression gate below, so a policy that levels by default
+    # also satisfies --pitch-depression.
+    _level_from_policy = False
+    if a.level_vqf is None:
+        _pol = policy_for(a.framing)
+        a.level_vqf = bool(_pol is not None
+                           and getattr(_pol, "level_vqf", False))
+        _level_from_policy = a.level_vqf
+    if a.pitch_depression is not None and a.pitch_aim is not None:
+        return refuse("--pitch-depression and --pitch-aim are mutually "
+                      "exclusive",
+                      "pass --level-vqf --pitch-depression DEG alone, "
+                      "or --pitch-aim DEG alone")
+    if a.pitch_depression is not None and not a.level_vqf:
+        return refuse("--pitch-depression needs --level-vqf",
+                      "add --level-vqf: the depression is a constant "
+                      "offset on the gravity-levelled pitch")
     if (a.job is None and a.source is None and a.start is None
             and a.dur is None and not a.check):
         # Bare `steadycut`: no window, no job, nothing to validate --
@@ -268,6 +532,47 @@ def main(argv=None) -> int:
         return refuse("need source --start --dur (or a --job envelope "
                       "supplying them)",
                       "steadycut SOURCE --start S --dur D [--out clip.mp4]")
+    # The manual hold segment is validated with the window, before any
+    # camera work: a malformed or out-of-window segment refuses here
+    # instead of after the sync spend. The long-hold warning also
+    # lands here (stderr + certificate below); the segment itself is
+    # not capped.
+    hold_window = None
+    if a.hold is not None:
+        from steadycut.stabilization.hold import (
+            HOLD_MIN_S, HOLD_WARN_S, hold_warns, parse_hold,
+            validate_hold_length, validate_hold_window)
+        try:
+            hold_window = validate_hold_window(parse_hold(a.hold), a.dur)
+        except ValueError as exc:
+            return refuse(str(exc),
+                          "pass --hold START:END with 0 <= START < END "
+                          f"<= --dur ({a.dur:g}s), e.g. --hold 3:15")
+        if a.image_only:
+            return refuse("--hold needs the gyro path",
+                          "drop --image-only or --hold: the hold freezes "
+                          "the gyro-delivered view")
+        if a.subject_track or a.absolute_aim_track:
+            return refuse("--hold conflicts with the aim tracks",
+                          "pass --hold alone, or the track alone: both "
+                          "replace the slots inside their spans")
+        if not a.no_2d:
+            return refuse("--hold refuses the 2D pass in v1",
+                          "pass --no-2d with --hold: the 2D pass is "
+                          "unmeasured on a held view")
+        try:
+            validate_hold_length(hold_window)
+        except ValueError as exc:
+            return refuse(str(exc),
+                          f"pass a hold segment of at least {HOLD_MIN_S:g}s "
+                          "(coverage gates cannot be met below that)")
+        if hold_warns(hold_window):
+            print(f"CLI| WARN hold segment {hold_window[1] - hold_window[0]:g}s "
+                  f"exceeds {HOLD_WARN_S:g}s: the closed-loop gate "
+                  "validates the freeze only at sampled times inside "
+                  "the segment and gyro bias over minutes is "
+                  "unbounded -- the anchor stays frozen, the framing "
+                  "may drift with it", file=sys.stderr)
     if a.check:
         from steadycut.job import check_window
         ok, reason = check_window(a.source, a.start, a.dur)
@@ -432,14 +737,14 @@ def main(argv=None) -> int:
         print(f"CLI| corner {corner} Hz"
               + (" (policy default)" if a.corner is None else ""))
     from steadycut.render.stitch import StitchSpec
-    stitch = (StitchSpec(method="blend") if a.stitch == "blend"
-              else StitchSpec(method="legacy"))
+    stitch = StitchSpec(method=a.stitch)
     fresh_fit = None
+    rim_onsets = {}  # per-body measured onsets behind seam_bias_deg
     if a.stitch == "blend":
         import dataclasses
         # Per-recording optics: serial -> profile -> spec. No serial (model
-        # fallback, missing trailer) serves the bench defaults and says so —
-        # optics are never shared across bodies.
+        # fallback, missing trailer) serves the model nominal pair and
+        # says so -- optics are never shared across bodies.
         serial = ident.get("serial")
         serial_known = (ident.get("via") == "trailer" and bool(serial)
                         and serial != "missing")
@@ -451,15 +756,66 @@ def main(argv=None) -> int:
                 stitch = dataclasses.replace(
                     stitch, lens_fov_a=float(prof["fov_a"]),
                     lens_fov_b=float(prof["fov_b"]),
-                    optics_id=prof.get("id"))
+                    optics_id=prof.get("id"),
+                    fov_source=prof.get("fov_source"),
+                    superseded_optics=tuple(
+                        prof.get("superseded_optics") or ()))
             if prof.get("deflare_poly"):
                 stitch = dataclasses.replace(
                     stitch, deflare_poly=tuple(prof["deflare_poly"]))
-            print(f"CLI| optics {prof.get('id') or 'fresh fit'} "
-                  f"(fresh={fresh_fit})")
+            # Fitted B clocking / yaw deltas are per-body profile data:
+            # the served profile's values apply to this body only. A
+            # profile without them serves the 0.0 defaults -- never a
+            # guess borrowed from another body.
+            roll_b = prof.get("roll_b_deg")
+            if roll_b:
+                stitch = dataclasses.replace(
+                    stitch, roll_b_deg=float(roll_b))
+            yaw_b = prof.get("yaw_b_deg")
+            if yaw_b:
+                stitch = dataclasses.replace(
+                    stitch, yaw_b_deg=float(yaw_b))
+            # Seam bias is DERIVED per body from the profile's
+            # measured rim onsets (rim_onset_a_deg/rim_onset_b_deg)
+            # and served FOV pair -- generic code, per-body profile
+            # data. A profile without onsets derives 0.0 (unbiased
+            # seams, no harm); an empty clean window also derives
+            # 0.0. A stored seam_bias_deg field is never trusted:
+            # the derivation recomputes from onsets so the served
+            # bias stays auditable from its inputs.
+            from steadycut.render.optics_select import derive_seam_bias
+            seam_bias = derive_seam_bias(prof, ramp_deg=stitch.ramp_deg)
+            for _k in ("rim_onset_a_deg", "rim_onset_b_deg"):
+                if prof.get(_k) is not None:
+                    rim_onsets[_k] = float(prof[_k])
+            if seam_bias:
+                stitch = dataclasses.replace(
+                    stitch, seam_bias_deg=float(seam_bias))
+            optics_name = (prof.get("id") or prof.get("fov_source")
+                           or "fresh fit")
+            print(f"CLI| optics {optics_name} (fresh={fresh_fit})")
         else:
-            print("CLI| optics: no body serial, bench defaults (no registry)")
-    cert["optics"] = {"id": stitch.optics_id, "fresh_fit": fresh_fit}
+            print("CLI| optics: no body serial, model nominal pair "
+                  "(no registry)")
+    cert["optics"] = {"id": stitch.optics_id, "fresh_fit": fresh_fit,
+                      "roll_b_deg": float(getattr(stitch, "roll_b_deg",
+                                                  0.0)),
+                      "yaw_b_deg": float(getattr(stitch, "yaw_b_deg",
+                                                 0.0)),
+                      "seam_bias_deg": float(getattr(
+                          stitch, "seam_bias_deg", 0.0)),
+                      **rim_onsets,
+                      "lens_fov_a": float(stitch.lens_fov_a),
+                      "lens_fov_b": float(stitch.lens_fov_b),
+                      # Absent fov_source = the spec's model nominal
+                      # defaults served without selection (no serial /
+                      # legacy).
+                      "fov_source": getattr(stitch, "fov_source", None)
+                      or "model-fallback",
+                      # Every other stored registry id beside the
+                      # served fitted profile; [] on non-fitted paths.
+                      "superseded_optics": list(
+                          getattr(stitch, "superseded_optics", ()) or ())}
     cert["leveling"] = {"applied": False, "reason": "legacy or unmeasured"}
     cert["seam"] = {"mode": "meridian", "reason": "legacy or unrouted"}
     if a.stitch == "blend":
@@ -493,7 +849,9 @@ def main(argv=None) -> int:
                    for s, p in polys.items()}
             stitch = dataclasses.replace(stitch, seam="routed",
                                          seam_path=str(save_polylines(polys)))
-            cert["seam"] = {"mode": "routed", "max_dev_px": dev}
+            cert["seam"] = {"mode": "routed", "max_dev_px": dev,
+                            "bias_deg": float(getattr(
+                                stitch, "seam_bias_deg", 0.0))}
             print(f"CLI| seam routed dev={dev}")
         except Exception as exc:
             cert["seam"] = {"mode": "meridian",
@@ -507,7 +865,7 @@ def main(argv=None) -> int:
         try:
             from steadycut.render.stitch import (leveling_frames,
                                                  load_polylines,
-                                                 measure_step, sphere_still,
+                                                 sphere_still,
                                                  video_step_probe)
             from steadycut.render.sphere_maps import blend_weight
             if eqdir is None or not (eqdir / "eqA.png").exists():
@@ -526,13 +884,14 @@ def main(argv=None) -> int:
             # probe falls back to the uncorrected frame with a note.
             tone = None
             try:
-                from steadycut.render.stitch import (measure_gain,
-                                                     tone_fields)
+                from steadycut.render.stitch import (
+                    measure_gain, tone_fields, tone_fit_seam_label)
                 gain_blend = measure_gain(a.source, float(a.start))
                 tone, tone_info = tone_fields(a.source, stitch,
                                               gain_blend, float(a.start))
+                _sb = float(getattr(stitch, "seam_bias_deg", 0.0))
                 cert["tone"] = {"t_rep": float(a.start), "info": tone_info,
-                                "fit_seam": "meridian (d3 open)"}
+                                "fit_seam": tone_fit_seam_label(_sb)}
             except Exception as exc:
                 cert["tone"] = {"t_rep": None,
                                 "reason": f"tone fit failed: {exc}"}
@@ -540,18 +899,65 @@ def main(argv=None) -> int:
             # at the delivered seam (routed polyline when routed), not on
             # the multiband still at the meridian. STEP_LIMIT unchanged.
             # Falls back to the meridian multiband measurement with a cert
-            # note when the probe cannot run.
+            # note when the probe cannot run. The per-row step rides the
+            # cert only (step_per_row_dn below): leveling_frames still
+            # consumes the pooled steps, so the refusal gate and applied
+            # behavior are unchanged until the leveling field is
+            # re-verified per seam.
+            steps_per_row = None
             try:
                 cv2 = __import__("cv2")
                 polys = None
+                _bias = getattr(stitch, "seam_bias_deg", 0.0)
+                plateau = (10, 40)
+                probe_seams = (512, 1536)
                 if (getattr(stitch, "seam", "meridian") == "routed"
                         and stitch.seam_path):
-                    polys = load_polylines(stitch.seam_path)
-                wgt, _ = blend_weight(2048, 1024, stitch.ramp_deg,
-                                      stitch.lens_fov_a, stitch.lens_fov_b)
-                if polys:
-                    from steadycut.render.seam_route import route_weight
-                    wgt = route_weight(polys, wgt)
+                    from steadycut.render.sphere_maps import (
+                        offset_polylines)
+                    polys = offset_polylines(
+                        load_polylines(stitch.seam_path), _bias, 2048)
+                if _bias:
+                    # Biased probe: serving ramp (not route_weight's
+                    # 46 px stills carrier) and an onset-derived
+                    # plateau. The historical (10, 40) window would
+                    # reach into the rising lens's rim fringe at the
+                    # biased seam and measure fringe blue as a tone
+                    # step (leveling then refuses). No safe window
+                    # (bias at a limit) raises here, and the fallback
+                    # below then refuses under bias (never measures
+                    # at the unbiased seams) rather than measuring
+                    # fringe.
+                    from steadycut.render.stitch import (
+                        probe_plateau_for_bias)
+                    plateau = probe_plateau_for_bias(
+                        stitch.lens_fov_a, stitch.lens_fov_b, _bias,
+                        ramp_deg=stitch.ramp_deg,
+                        onset_a=rim_onsets.get("rim_onset_a_deg"),
+                        onset_b=rim_onsets.get("rim_onset_b_deg"))
+                    if plateau is None:
+                        raise ValueError(
+                            "no fringe-safe leveling plateau for seam "
+                            f"bias {_bias:g} deg")
+                    from steadycut.render.sphere_maps import (
+                        routed_weight, seam_bias_px)
+                    polys_raw = load_polylines(stitch.seam_path) \
+                        if stitch.seam_path else None
+                    wgt, _ = routed_weight(
+                        2048, 1024, stitch.ramp_deg, stitch.lens_fov_a,
+                        stitch.lens_fov_b, polylines=polys_raw,
+                        seam_bias_deg=_bias)
+                    if not polys:
+                        _px = seam_bias_px(_bias, 2048)
+                        probe_seams = (512 + _px, 1536 - _px)
+                else:
+                    wgt, _ = blend_weight(2048, 1024, stitch.ramp_deg,
+                                          stitch.lens_fov_a,
+                                          stitch.lens_fov_b,
+                                          seam_bias_deg=_bias)
+                    if polys:
+                        from steadycut.render.seam_route import route_weight
+                        wgt = route_weight(polys, wgt)
                 eqA = cv2.imread(str(eqdir / "eqA.png")).astype(np.float32)
                 eqB = cv2.imread(str(eqdir / "eqB.png")).astype(np.float32)
                 if tone is not None:
@@ -565,20 +971,43 @@ def main(argv=None) -> int:
                     smeared_tone = "post-lobe"
                 else:
                     smeared_tone = "pre-lobe(tone-failed)"
-                steps, _merged = video_step_probe(
+                steps, _merged, steps_per_row = video_step_probe(
                     eqA.astype(np.uint8), eqB.astype(np.uint8), wgt,
-                    polylines=polys)
+                    seams=probe_seams, polylines=polys, plateau=plateau)
                 smeared = (f"video-singleband/{smeared_tone}/routed"
                            if polys else
                            f"video-singleband/{smeared_tone}/meridian")
+                if _bias:
+                    smeared += f"/plateau{plateau}"
             except Exception as exc:
-                steps = measure_step(still)
+                # Meridian-still fallback (bias 0 only): under a
+                # nonzero seam bias it would measure/feather at
+                # the unbiased seams, so leveling_fallback_steps
+                # refuses loudly and the outer handler records
+                # leveling not applied -- never a wrong-seam paint.
+                from steadycut.render.stitch import (
+                    leveling_fallback_steps, measure_step_per_row)
+                steps = leveling_fallback_steps(
+                    still, seam_bias_deg=float(getattr(
+                        stitch, "seam_bias_deg", 0.0)))
+                try:
+                    steps_per_row = measure_step_per_row(still)
+                except Exception as per_row_exc:
+                    steps_per_row = None
+                    print(f"CLI| WARNING per-row probe (fallback) "
+                          f"failed ({per_row_exc}); pooled step "
+                          f"unchanged")
                 smeared = f"multiband-meridian-fallback ({exc})"
             pp, nn, lcert = leveling_frames(stitch, steps)
             if pp is not None:
                 stitch = dataclasses.replace(stitch, leveling=(pp, nn))
             cert["leveling"] = lcert
             cert["leveling"]["measured_on"] = smeared
+            if steps_per_row is not None:
+                present = {str(k): v for k, v in steps_per_row.items()
+                           if v is not None}
+                if present:
+                    cert["leveling"]["step_per_row_dn"] = present
             print(f"CLI| leveling applied={lcert['applied']} "
                   f"worst={max(abs(v) for s in steps.values() for v in s):.1f} DN")
         except Exception as exc:
@@ -660,11 +1089,11 @@ def main(argv=None) -> int:
           f"-> offset {offset_ms:+.0f}ms")
     _mark("sync")
 
-    # 4. gyro path + gravity levelling + render. Levelling is the static
-    # roll offset the relative gyro path cannot see (it follows slow motion
-    # as its trend); measured from the accel median over the clip start,
-    # which holds for tens of minutes (drift_check: gyro vs gravity ~2 deg
-    # over 25 min). Pitch is deliberately untouched: framing owns it.
+    # 4. gyro path + gravity levelling + render. Levelling runs inside
+    # the path builder (the static roll offset the relative gyro path
+    # cannot see, or the VQF backend when requested); measured from
+    # the accel median over the clip start, which holds for tens of
+    # minutes (drift_check: gyro vs gravity ~2 deg over 25 min).
     # Travel policies put yaw on its own leash (the ski policy's measured
     # 0.02 Hz): sustained turns pass, look-arounds do not. Gaze policies pass
     # no leash and keep the legacy single-tau path bit for bit.
@@ -682,14 +1111,31 @@ def main(argv=None) -> int:
     if pitch_tau is not None:
         print(f"CLI| travel-holder pitch leash {pitch_tau:.1f}s "
               f"(policy {policy.name})")
+    if _level_from_policy:
+        print(f"CLI| vqf level on by default (policy {policy.name})")
     out = Path(a.out) if a.out else Path(f"clip_{int(a.start)}s.mp4")
     from steadycut.job import OutputLocked, claim_out
     try:
         path_info: dict = {}
-        pts = build_gyro_path(spec, stamp_offset_ms=offset_ms,
+        stab_path = build_gyro_path(spec, stamp_offset_ms=offset_ms,
                               corner_hz=corner, yaw_corner_hz=yaw_corner,
                               yaw_adaptive_hz=yaw_adaptive,
-                              pitch_tau_s=pitch_tau, out_info=path_info)
+                              pitch_tau_s=pitch_tau, out_info=path_info,
+                              level_vqf=a.level_vqf,
+                              static_level=not a.no_level)
+        # Framing lands on one Aim; the slots are composed once,
+        # after every aim source below has landed on it. The Aim
+        # pitch field merges the framing pitch and any depression
+        # (on a levelled path the framing base is zero and only the
+        # depression offset rides the levelled pitch); a pitch aim
+        # composes its constant against the stabilisation pitch in
+        # projection instead of overwriting the slot. See
+        # framing.aim for the semantics.
+        import dataclasses
+        from steadycut.framing.aim import build_aim, compose
+        aim = build_aim(stab_path, spec.framing_pitch,
+                        yaw_bias=a.yaw_bias, pitch_aim=a.pitch_aim,
+                        pitch_depression=a.pitch_depression)
         if "world_path" in path_info:
             cert["world_path"] = path_info["world_path"]
             wp = path_info["world_path"]
@@ -701,59 +1147,233 @@ def main(argv=None) -> int:
                       f"holder {wp['holder_seconds']:.0f}s "
                       f"over {wp['holder_runs']}")
         if a.yaw_bias:
-            import dataclasses
-            pts = [dataclasses.replace(p, yaw=float(p.yaw) + a.yaw_bias)
-                   for p in pts]
             cert["yaw_bias_deg"] = a.yaw_bias
             print(f"CLI| yaw bias {a.yaw_bias:+.1f}deg (mount-travel)")
-        if a.level_vqf:
-            import dataclasses
-            from steadycut.ingest.telemetry import read_telemetry as _rt
-            from steadycut.stabilization import vqf_level as _vl
-            imu = _rt(str(spec.source), profile=spec.profile)
-            am = (spec.profile.axis_map
-                  if spec.profile is not None else None)
-            # WIDE context for the attitude (q0 needs a steady second);
-            # sel scopes duty/refusal to the delivery window
-            m = ((imu.time_s >= spec.start - 60.0) &
-                 (imu.time_s < spec.start + spec.duration + 60.0))
-            w = ((imu.time_s[m] >= spec.start) &
-                 (imu.time_s[m] < spec.start + spec.duration))
-            sh, psh, li = _vl.level_shifts(imu.time_s[m], imu.gyro[m],
-                                         imu.accel[m], am, sel=w)
-            if "refused" in li:
-                cert["level_vqf"] = {k: round(v, 3) for k, v in li.items()
-                                     if isinstance(v, (int, float))}
+        # Levelling ran inside the path builder; record here what it
+        # reported. The certificate shapes and lines are unchanged.
+        _lv_vqf = path_info.get("level_vqf") if a.level_vqf else None
+        if _lv_vqf is not None:
+            li = _lv_vqf["info"]
+            if not _lv_vqf.get("applied"):
+                cert["level_vqf"] = {
+                    k: round(v, 3) for k, v in li.items()
+                    if isinstance(v, (int, float))
+                    and not isinstance(v, bool)}
                 cert["level_vqf"]["applied"] = False
                 cert["level_vqf"]["reason"] = li["refused"]
                 print(f"CLI| vqf level REFUSED ({li['refused']})")
+                if a.pitch_depression is not None:
+                    cert["pitch_depression_dropped"] = True
+                    print("CLI| pitch depression ignored (vqf refused)")
             else:
-                import numpy as _np
-                pt = _np.array([p.t for p in pts])
-                dl = _vl.resample_shifts(pt, imu.time_s[m], sh,
-                                         spec.start)
-                dp = _vl.resample_shifts(pt, imu.time_s[m], psh,
-                                         spec.start)
-                pts = [dataclasses.replace(
-                    p, roll=float(p.roll) + float(d),
-                    pitch=(float(q)
-                           if a.pitch_aim is None else float(p.pitch)))
-                       for p, d, q in zip(pts, dl, dp)]
-                cert["level_vqf"] = {k: round(v, 3) for k, v in li.items()}
+                roll_mode = _lv_vqf["roll_mode"]
+                cert["level_vqf"] = {
+                    k: round(v, 3) for k, v in li.items()
+                    if isinstance(v, (int, float))
+                    and not isinstance(v, bool)}
                 cert["level_vqf"]["applied"] = True
+                cert["level_vqf"]["roll_mode"] = roll_mode
                 cert["level_vqf"]["static_skipped"] = True
+                # Degraded ships applied; the flag is present in the
+                # certificate only when the leveller set it.
+                if li.get("degraded"):
+                    cert["level_vqf"]["degraded"] = True
+                if a.pitch_depression is not None:
+                    cert["pitch_depression_deg"] = float(
+                        a.pitch_depression)
                 print(f"CLI| vqf level p95 {li['shift_p95']:+.1f}deg "
-                      f"turn_frac {li['turn_frac']:.2f}")
+                      f"turn_frac {li['turn_frac']:.2f} roll {roll_mode}")
+                if li.get("degraded"):
+                    print("CLI| vqf level degraded: constant hold "
+                          "through unbridged turns")
+                if a.pitch_depression is not None:
+                    print(f"CLI| pitch depression "
+                          f"{float(a.pitch_depression):+.1f}deg "
+                          f"(constant offset on the levelled pitch)")
         if a.pitch_aim is not None:
-            import dataclasses
-            pts = [dataclasses.replace(p, pitch=float(a.pitch_aim))
-                   for p in pts]
             cert["pitch_aim_deg"] = a.pitch_aim
-            print(f"CLI| pitch aim {a.pitch_aim:+.1f}deg (absolute)")
+            print(f"CLI| pitch aim {a.pitch_aim:+.1f}deg "
+                  f"(against the stabilised trend)")
         if a.yaw_bias_track:
-            pts, n_anchors = apply_yaw_bias_track(pts, a.yaw_bias_track)
+            from steadycut.framing.aim import yaw_bias_track_offsets
+            with open(a.yaw_bias_track) as _fh:
+                _yaw_rows = json.load(_fh)
+            aim = dataclasses.replace(
+                aim, yaw_track=yaw_bias_track_offsets(
+                    [(float(t), float(b)) for t, b in _yaw_rows],
+                    [p.t for p in stab_path]))
             cert["yaw_bias_track"] = a.yaw_bias_track
-            print(f"CLI| yaw bias track {n_anchors} anchors")
+            print(f"CLI| yaw bias track {len(_yaw_rows)} anchors")
+        if a.subject_track and a.absolute_aim_track:
+            raise ValueError(
+                "--subject-track and --absolute-aim-track are both aim "
+                "sources: pass one (a subject track file already carries "
+                "its accepted anchors in the absolute-aim form)")
+        if a.subject_track:
+            am = (spec.profile.axis_map
+                  if spec.profile is not None else None)
+            if am is None:
+                raise ValueError(
+                    "subject track needs a measured axis map "
+                    "(subject coordinates integrate the IMU attitude)")
+            from steadycut.ingest.telemetry import read_telemetry as _rt3
+            from steadycut.framing.subject_tracker import (
+                load_track as _load_track_anchors, lost_spans as _lost_spans,
+                track_to_aim_anchors as _track_anchors)
+            imu_subj = _rt3(str(spec.source), profile=spec.profile)
+            _samples = _load_track_anchors(a.subject_track)
+            subj_lost_spans = [(s0 - spec.start, s1 - spec.start)
+                               for s0, s1 in _lost_spans(_samples)]
+            _world_anchors = sorted(_track_anchors(
+                _samples, start=spec.start))
+            n_anchors = len(_world_anchors)
+            aim_coverage = ((_world_anchors[0][0], _world_anchors[-1][0])
+                            if _world_anchors else None)
+            _pred_holder = []
+            if _world_anchors:
+                _ctx = _world_aim_context(imu_subj, am, offset_ms,
+                                          _world_anchors, spec.start)
+                _append_pred_up(_pred_holder, _ctx,
+                                [p.t for p in stab_path], spec.start)
+                aim = dataclasses.replace(
+                    aim, coverage=aim_coverage,
+                    world_anchors=tuple(
+                        (t + spec.start, y, p)
+                        for t, y, p in _world_anchors),
+                    world_context=_ctx, world_start=spec.start)
+            cert["subject_track"] = a.subject_track
+            cert["subject_track_anchors"] = n_anchors
+            cert["subject_track_lost_spans_s"] = [
+                [s0, s1] for s0, s1 in subj_lost_spans]
+            from steadycut.framing.subject_tracker import (
+                bridged_spans as _bridged_spans,
+                coasted_spans as _coasted_spans,
+                load_track as _load_track)
+            _subj_track = _load_track(a.subject_track)
+            _subj_bridged = [
+                [b0 - spec.start, b1 - spec.start]
+                for b0, b1 in _bridged_spans(_subj_track)]
+            cert["subject_track_bridged_spans_s"] = _subj_bridged
+            cert["subject_track_coasted_spans_s"] = [
+                [c0 - spec.start, c1 - spec.start]
+                for c0, c1 in _coasted_spans(_subj_track)]
+            cert["subject_track_gap_policy"] = (
+                "slerp_bridge_within_cap_else_interpolate_between_bracketing_accepted_anchors"
+                if _subj_bridged else
+                "interpolate_between_bracketing_accepted_anchors")
+            if aim_coverage is not None:
+                cert["absolute_aim_coverage_s"] = [aim_coverage[0],
+                                                   aim_coverage[1]]
+                cert["absolute_aim_gravity_levelled_in_coverage"] = True
+            print(f"CLI| subject track {n_anchors} anchors "
+                  f"({len(subj_lost_spans)} lost spans, "
+                  f"{len(_subj_bridged)} bridged spans, "
+                  f"{len(cert['subject_track_coasted_spans_s'])} coasted spans, world aim)")
+        elif a.absolute_aim_track:
+            am = (spec.profile.axis_map
+                  if spec.profile is not None else None)
+            if am is None:
+                raise ValueError(
+                    "absolute aim track needs a measured axis map "
+                    "(subject coordinates integrate the IMU attitude)")
+            from steadycut.ingest.telemetry import read_telemetry as _rt2
+            imu_aim = _rt2(str(spec.source), profile=spec.profile)
+            with open(a.absolute_aim_track) as _fh:
+                _world_anchors = sorted(
+                    (float(t), float(y), float(p))
+                    for t, y, p in json.load(_fh))
+            n_anchors = len(_world_anchors)
+            aim_coverage = ((_world_anchors[0][0], _world_anchors[-1][0])
+                            if _world_anchors else None)
+            _pred_holder = []
+            if _world_anchors:
+                _ctx = _world_aim_context(imu_aim, am, offset_ms,
+                                          _world_anchors, spec.start)
+                _append_pred_up(_pred_holder, _ctx,
+                                [p.t for p in stab_path], spec.start)
+                aim = dataclasses.replace(
+                    aim, coverage=aim_coverage,
+                    world_anchors=tuple(
+                        (t + spec.start, y, p)
+                        for t, y, p in _world_anchors),
+                    world_context=_ctx, world_start=spec.start)
+            cert["absolute_aim_track"] = a.absolute_aim_track
+            cert["absolute_aim_anchors"] = n_anchors
+            if aim_coverage is not None:
+                cert["absolute_aim_coverage_s"] = [aim_coverage[0],
+                                                   aim_coverage[1]]
+                cert["absolute_aim_gravity_levelled_in_coverage"] = True
+            print(f"CLI| absolute aim track {n_anchors} anchors "
+                  f"(world, per-point raw conversion)")
+        else:
+            aim_coverage = None
+            _pred_holder = []
+        # Projection is the one place the slots are written: every
+        # framing source above landed on the Aim, and compose()
+        # builds the renderer slots from the stabilisation path.
+        pts = compose(aim, stab_path)
+        # The coverage taper compose blended in: cert it beside the
+        # coverage interval above, and hand its windows to the
+        # shift-lens alpha below so the shift rides the same weight.
+        _cov_taper = getattr(pts, "coverage_taper", None)
+        if aim_coverage is not None and _cov_taper is not None:
+            cert["coverage_taper"] = {
+                "tapered": bool(_cov_taper["tapered"]),
+                "entry_s": round(float(_cov_taper["entry_s"]), 4),
+                "exit_s": round(float(_cov_taper["exit_s"]), 4),
+                "entry_delta_deg": round(
+                    float(_cov_taper["entry_delta_deg"]), 4),
+                "exit_delta_deg": round(
+                    float(_cov_taper["exit_delta_deg"]), 4),
+            }
+        # Manual fixed-view hold: the one slot replacement that runs
+        # AFTER projection, on the composed renderer slots themselves.
+        # The hold law is stated on Psi_F(slot) -- the sent angles the
+        # renderer acts on -- so freezing after compose keeps the
+        # delivered view exactly constant on every path (levelled or
+        # not, framing pitch applied or passed through), where a
+        # pre-framing freeze would be shifted by whatever the Aim adds
+        # to pitch afterwards. The aim tracks refuse with --hold above,
+        # so no coverage replacement ever composes over it. Outside
+        # the segment the composed points pass through untouched:
+        # hold-off slots are the unheld slots, bit for bit.
+        if hold_window is not None:
+            from steadycut.stabilization.hold import imu_window_for_hold
+            from steadycut.stabilization.hold_autofit import (
+                HoldRefusal, fit_and_validate_hold)
+            _hold_t, _hold_g = imu_window_for_hold(
+                spec.source, profile, spec.start, spec.duration, offset_ms)
+            try:
+                pts, _hold_cert, _gauge = fit_and_validate_hold(
+                    spec.source, profile.lens, spec.start, pts,
+                    _hold_t, _hold_g, profile.axis_map, hold_window)
+            except HoldRefusal as exc:
+                return refuse(f"--hold refused: {exc}",
+                              "the hold is not encoded: pick a stationary "
+                              "window whose view stays in anchor overlap "
+                              "for the whole segment, or drop --hold")
+            except ValueError as exc:
+                return refuse(f"--hold cannot anchor: {exc}",
+                              "pass a hold segment whose first second "
+                              "contains path knots (a wider --corner "
+                              "smoothing still keeps 20 Hz knots), or "
+                              "drop --hold")
+            cert["hold"] = _hold_cert
+            _af = _hold_cert["autofit"]
+            print(f"CLI| fixed-view hold {hold_window[0]:g}:{hold_window[1]:g}s "
+                  f"(anchor mean delivered view of first 1s, per-window "
+                  f"auto-fit: {_af['still_count']} stills, fit+validate "
+                  f"{_af['fit_validate_s']:.1f}s, worst fit residual "
+                  f"{_af['fit_residual_max_deg']:g}deg, worst closed-loop "
+                  f"{max(v['residual_deg'] for v in _af['validation']):g}deg)")
+        # level-vqf shifts ran in the builder before the aim and are
+        # replaced inside coverage in projection; the cert must not
+        # claim them there.
+        if aim_coverage is not None and "level_vqf" in cert \
+           and cert["level_vqf"].get("applied"):
+            cert["level_vqf"]["replaced_in_absolute_aim_coverage"] = True
+            cert["level_vqf"]["absolute_aim_coverage_s"] = [
+                aim_coverage[0], aim_coverage[1]]
         # B2 fix: --level-vqf REPLACES the static shift (its shifts are
         # absolute, same formula). On refusal the static path applies as
         # the safe default; the cert records which leveller ran.
@@ -765,22 +1385,95 @@ def main(argv=None) -> int:
             cert["level"] = {"applied": False,
                              "reason": "replaced by level_vqf"}
         else:
-            from steadycut.ingest.telemetry import read_telemetry
-            from steadycut.stabilization.level import apply_shift, measure_shift
-            axis_map = spec.profile.axis_map if spec.profile is not None else None
-            imu = read_telemetry(str(spec.source), profile=spec.profile)
-            lv = measure_shift(imu, spec.start, spec.duration, axis_map)
-            pts = apply_shift(pts, lv["shift_deg"])
-            cert["level"] = {"applied": True, **lv}
-            print(f"CLI| level shift {lv['shift_deg']:+.1f}deg "
-                  f"(|g| {lv['g_norm']:.2f}, {lv['span_s']:.0f}s)")
+            # The static shift already ran in the builder, on every
+            # point, before the aim above: covered rolls were replaced
+            # by the aim without reading the base roll, so the result
+            # matches a skip-inside-coverage application. Only
+            # the certificate and the line remain here, fed by the
+            # builder's record of the shift it measured.
+            lv = path_info.get("level")
+            if lv is not None:
+                cert["level"] = {"applied": True, **lv}
+                if aim_coverage is not None:
+                    cert["level"]["skipped_in_absolute_aim_coverage"] = True
+                    cert["level"]["absolute_aim_coverage_s"] = [
+                        aim_coverage[0], aim_coverage[1]]
+                print(f"CLI| level shift {lv['shift_deg']:+.1f}deg "
+                      f"(|g| {lv['g_norm']:.2f}, {lv['span_s']:.0f}s)"
+                      + (" (skipped inside absolute-aim coverage)"
+                         if aim_coverage is not None else ""))
         # The output is claimed before the first byte is rendered: gyro and
         # 2D stages write a staged file under the lock, then publish()
         # moves it into place, so two renders never publish one file and
         # a crash never leaves a half-written clip behind.
+        # Pixel horizon-lock serves absolute-aim (subject-track)
+        # renders only, where slots level gyro prediction and the
+        # sphere content can sit degrees off it, and it acts only
+        # inside that aim's coverage interval (tapered at the
+        # edges -- see horizon_lock_enabled). Opt out with env
+        # STEADYCUT_NO_HORIZON_LOCK (any value other than "0"); the
+        # POV/base path never requests it.
+        _horizon_on = horizon_lock_enabled(
+            aim_coverage, os.environ.get("STEADYCUT_NO_HORIZON_LOCK", ""))
+        # Shift-lens is off by default even for --subject-track
+        # renders (the only mode that ever requested it): inside
+        # aim coverage, only with the STEADYCUT_SHIFT_LENS opt-in
+        # and never against a STEADYCUT_NO_SHIFT_LENS opt-out; see
+        # shift_lens_enabled. The POV/base path never requests it.
+        _shift_on = shift_lens_enabled(
+            a.subject_track, aim_coverage,
+            os.environ.get("STEADYCUT_NO_SHIFT_LENS", ""),
+            os.environ.get("STEADYCUT_SHIFT_LENS", ""))
         with claim_out(out) as staged:
-            render_path(spec, pts, staged, preset=a.preset)
+            render_path(spec, pts, staged, preset=a.preset,
+                        horizon_lock=_horizon_on,
+                        horizon_pred_up=(_pred_holder[0]
+                                           if _pred_holder else None),
+                        horizon_coverage=(aim_coverage if _horizon_on
+                                              else None),
+                        shift_lens=_shift_on,
+                        shift_lens_coverage=(aim_coverage if _shift_on
+                                               else None),
+                        shift_lens_coverage_taper=(
+                            (_cov_taper["entry_s"], _cov_taper["exit_s"])
+                            if _shift_on and _cov_taper is not None
+                            else None))
             from steadycut.render import reframe as _rf
+            if aim_coverage is not None:
+                cert["horizon_lock"] = dict(
+                    getattr(_rf.render, "horizon_record", {}))
+                _hr = cert["horizon_lock"]
+                if _hr.get("applied"):
+                    print(f"CLI| horizon-lock corr max "
+                          f"{_hr.get('max_corr_deg')}deg median "
+                          f"{_hr.get('median_corr_deg')}deg "
+                          f"({_hr.get('n_gated')}/{_hr.get('n_samples')} fits gated)")
+                else:
+                    print(f"CLI| horizon-lock off "
+                          f"({_hr.get('reason', 'not requested')})")
+            if a.subject_track:
+                cert["shift_lens"] = dict(
+                    getattr(_rf.render, "shift_lens_record", {}))
+                _sr = cert["shift_lens"]
+                if (not _sr.get("applied")
+                        and os.environ.get("STEADYCUT_NO_SHIFT_LENS", "")
+                        not in ("", "0")):
+                    _sr["reason"] = "STEADYCUT_NO_SHIFT_LENS opt-out"
+                elif (not _sr.get("applied")
+                        and _sr.get("reason") == "not requested"
+                        and aim_coverage is not None
+                        and os.environ.get("STEADYCUT_SHIFT_LENS", "")
+                        in ("", "0")):
+                    _sr["reason"] = ("off by default for "
+                                    "subject-track serving")
+                if _sr.get("applied"):
+                    print(f"CLI| shift-lens canvas "
+                          f"{_sr.get('canvas')} alpha "
+                          f"{_sr.get('alpha_min')}..{_sr.get('alpha_max')} "
+                          f"max shift {_sr.get('max_shift_px')}px")
+                else:
+                    print(f"CLI| shift-lens off "
+                          f"({_sr.get('reason', 'not requested')})")
             cert["stitch"] = dict(_rf.render.stitch_record)
             st = cert["stitch"]
             if st["method"] == "blend":

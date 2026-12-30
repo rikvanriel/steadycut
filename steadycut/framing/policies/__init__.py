@@ -110,6 +110,12 @@ class FramingPolicy:
     pitch_tau_s: float | None = None  # slow holder leash on pitch (travel
     # holder policies): world-frame trend with a knock holder. Seconds, not
     # Hz. None = legacy integrate-frame path, bit for bit.
+    level_vqf: bool = False  # gravity-level the gyro trend with VQF by
+    # default (policies that opt in: mtb_travel, whose trend already runs
+    # in the world frame, ground, mtb, and ski). An explicit
+    # --level-vqf/--no-level-vqf or a job envelope value always wins over
+    # this default; refusals fall back to the static shift inside the
+    # builder.
     corner_hz: float | None = None  # policy default corner; None = CLI default
     hint: str = "re-try with --pitch set by eye"
     notes: str = ""

@@ -189,13 +189,18 @@ def solve(source, start: float, search, duration: float = 3.0,
     levels on seventeen, so the key described a cause the data does not support.
     """
     from steadycut.core.pipeline import ClipSpec, render_constant
+    from steadycut.render.stitch import StitchSpec
 
     tmp = _workdir(workdir)
     edges: dict[float, float] = {}
     stacks: dict[float, np.ndarray] = {}
     for pitch in search.ladder:
+        # Measurement sweep, one render per rung: the criterion reads
+        # framing (sky/band), not stitching, so render the explicit
+        # legacy sphere instead of paying the blend bake per rung.
         spec = ClipSpec(source=source, start=start, duration=duration,
-                        framing_pitch=float(pitch))
+                        framing_pitch=float(pitch),
+                        stitch=StitchSpec(method="legacy"))
         vid = render_constant(spec, tmp / f"p{abs(pitch):.0f}.mp4")
         # A render past the end of the recording encodes nothing and ffmpeg
         # leaves a container with no payload, so a window that was never

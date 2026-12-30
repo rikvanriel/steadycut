@@ -246,3 +246,27 @@ def test_fit_rotation_opt_in_preserves_dtheta() -> None:
     corr = residual_correction(traj, sigma=1.0, bound=12.0,
                                fit_rotation=True)
     assert float(np.abs(corr[:, 2]).max()) > 0.0
+
+
+def test_median_filter_reflect_matches_scipy() -> None:
+    """The world path's numpy median is scipy's, bit for bit.
+
+    Even and odd k, k == n, and array edges (whole-array equality,
+    so the reflected boundary outputs are pinned too). scipy is a
+    dev-only dependency: its absence skips this pin, never the
+    production path.
+    """
+    import pytest
+    pytest.importorskip("scipy")
+    from scipy.ndimage import median_filter
+
+    from steadycut.core.pipeline import _median_filter_reflect
+
+    rng = np.random.default_rng(0)
+    for n, k in [(257, 1), (257, 2), (257, 3), (257, 4), (257, 5),
+                 (257, 100), (257, 101), (257, 256), (257, 257),
+                 (6000, 1000)]:
+        x = rng.standard_normal(n)
+        got = _median_filter_reflect(x, k)
+        want = median_filter(x, size=k, mode="reflect")
+        assert np.array_equal(got, want), f"n={n} k={k}"

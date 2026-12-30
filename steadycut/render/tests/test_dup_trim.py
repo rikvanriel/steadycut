@@ -30,7 +30,9 @@ def test_bland_pair_is_clean():
 def test_shifted_pair_reports_b_span():
     dx = 60
     A, B = _textured_pair(dx=dx)
-    rects = find_duplicates(A, B)
+    # Explicit wide-pair fixture: the span sits in a wide joint (the
+    # model fallback pair's joint is only ~3 deg wide).
+    rects = find_duplicates(A, B, fov_a=190.0, fov_b=194.0)
     assert rects, "a 60 px-shifted pair must report duplicated B spans"
     assert any(x0 >= 1536 for _, _, x0, _ in rects), rects
     for y0, y1, x0, x1 in rects:

@@ -28,8 +28,14 @@ def measure(source: str, start: float, duration: float, workdir: Path):
     from steadycut.ingest.telemetry import read_telemetry
 
     clip = workdir / "_calib_base.mp4"
+    # Measurement pin: this correlates image motion against gyro axes, and
+    # the validated |r| baselines were measured under legacy. Blend's
+    # per-lens FOVs would change the pixel-motion scale; the
+    # seam itself is invisible to shift/rotation metrics.
+    from steadycut.render.stitch import StitchSpec
     render(source, clip, [__import__("path").PathPoint(t=0.0)], start=start,
-           duration=duration, size=(960, 540), preset="ultrafast")
+           duration=duration, size=(960, 540), preset="ultrafast",
+           stitch=StitchSpec(method="legacy"))
 
     frames = shake.frames(str(clip))
     motion = np.array([shake.shift(frames[i], frames[i + 1])

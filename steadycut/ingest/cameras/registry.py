@@ -180,6 +180,109 @@ def record_optics(key: str, profile: dict, *, serial_known: bool) -> dict:
     return store.update(key, _add)
 
 
+def record_fitted_optics(key: str, profile: dict, *, serial_known: bool = True,
+                         supersedes=()) -> dict:
+    """Store a body's FITTED optics profile: measured serving values that
+    are served directly, without a fresh-fit contest, for this body only.
+
+    A fitted profile carries the per-body serving facts a grid fit cannot
+    recover (the FOV pair a dose scan nulled, the fitted B-lens roll/yaw
+    deltas, measured rim onsets) under the marker `"fitted": True`.
+    Selection (optics_select) keys on that marker generically -- no serial
+    is ever named in code. IDs are per-body ({key}-fitted-N); re-recording
+    the same FOV pair updates the existing fitted entry in place instead
+    of appending a duplicate, and moves it to the end of the list, so
+    fitted[-1] is the most recently recorded fitted entry. Profiles named
+    in `supersedes` are marked status "superseded" (kept on disk, never
+    served over the fitted entry) and the fitted entry records them in
+    its own `supersedes` field.
+
+    Same per-body guard as record_optics: model fallbacks and missing
+    serials refuse outright -- optics are never shared across bodies.
+    """
+    if not serial_known or not _optics_usable_key(key):
+        raise ValueError(
+            f"refusing fitted optics for key {key!r}: optics are per-body, "
+            "keyed by trailer serial; model fallbacks and missing serials "
+            "share profiles across bodies")
+
+    def _add(item):
+        profiles = [p for p in (item.get("optics") or [])
+                    if isinstance(p, dict)]
+        rec_fields = {k: v for k, v in profile.items()
+                      if k not in ("id", "fitted")}
+        rec_fields["fitted"] = True
+        if supersedes:
+            rec_fields["supersedes"] = list(supersedes)
+        fa, fb = rec_fields.get("fov_a"), rec_fields.get("fov_b")
+        target = None
+        for p in profiles:
+            if not p.get("fitted"):
+                continue
+            try:
+                if (abs(float(p["fov_a"]) - float(fa)) <= OPTICS_FOV_EPS
+                        and abs(float(p["fov_b"]) - float(fb)) <= OPTICS_FOV_EPS):
+                    target = p
+                    break
+            except (KeyError, TypeError, ValueError):
+                continue
+        if target is None:
+            n = sum(1 for p in profiles
+                    if str(p.get("id", "")).startswith(f"{key}-fitted-")) + 1
+            target = {"id": f"{key}-fitted-{n}",
+                      "status": rec_fields.pop("status", "confirmed"),
+                      **rec_fields}
+            profiles.append(target)
+        else:
+            target.update(rec_fields)
+            # Most recently recorded fitted entry serves (fitted[-1]):
+            # a same-pair re-fit must outrank a different-pair entry
+            # recorded after it (A-B-A), not keep its old position.
+            profiles.remove(target)
+            profiles.append(target)
+        for sid in supersedes:
+            for p in profiles:
+                if p is not target and p.get("id") == sid:
+                    p["status"] = "superseded"
+        item["optics"] = profiles
+        return item
+
+    return store.update(key, _add)
+
+
+def record_rim_onsets(key: str, onset_a_deg, onset_b_deg, *,
+                      serial_known: bool = True, note: str | None = None) -> dict:
+    """Store a body's measured rim-fringe onsets on its optics profiles.
+
+    Onsets are per-lens measured properties of the body (delivered
+    incidence where rim colour fringe starts, e.g. rim blue excess
+    past a threshold), independent of any candidate FOV pair, so
+    they are written onto every stored optics profile for the body
+    and ride the fitted-profile selection in optics_select.
+    Goes through store.update (registry lock, atomic write); a body
+    with no stored optics profile gets none here -- onsets land
+    when a profile is enrolled, and a profile without onsets simply
+    derives seam bias 0 downstream.
+    """
+    if not serial_known or not _optics_usable_key(key):
+        raise ValueError(
+            f"refusing rim onsets for key {key!r}: onsets are per-body, "
+            "keyed by trailer serial")
+
+    def _add(item):
+        profiles = [p for p in (item.get("optics") or [])
+                    if isinstance(p, dict)]
+        for p in profiles:
+            p["rim_onset_a_deg"] = float(onset_a_deg)
+            p["rim_onset_b_deg"] = float(onset_b_deg)
+            if note is not None:
+                p["rim_onset_note"] = note
+        item["optics"] = profiles
+        return item
+
+    return store.update(key, _add)
+
+
 def confirm_optics(key: str, profile_id: str, source: str) -> dict:
     """Promote a candidate after a second recording fits within tolerance.
 
@@ -210,6 +313,11 @@ def file_camera(path, reseed: bool = False) -> dict:
     (path, size, mtime) after the first successful parse. Pass reseed=True
     (or delete the cache file) to force a fresh parse.
     """
+    # Before the identity cache as well as before the parser, as in
+    # telemetry.load(): identity parsed under an unsupported version
+    # must not slip through on a cache hit either.
+    from steadycut.ingest.telemetry import check_telemetry_parser_version
+    check_telemetry_parser_version()
     key = _cache_key(path)
     if not reseed:
         hit = store.load_file_cache().get(key)
@@ -306,10 +414,15 @@ def identify(path, hint: str | None = None, reseed: bool = False) -> dict:
     "refused" carries the next step.
     """
     from steadycut.ingest.cameras.profiles import profile_for
+    from steadycut.ingest.telemetry import (
+        UnsupportedTelemetryParserVersionError,
+    )
 
     # 1. camera trailer (Insta360 family; cached identity parse).
     try:
         cam = file_camera(path, reseed=reseed)
+    except UnsupportedTelemetryParserVersionError:
+        raise  # not a missing trailer: container sniffing must not mask it
     except Exception:
         cam = None
     if cam is not None:

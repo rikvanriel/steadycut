@@ -80,7 +80,7 @@ def span_displacement(eqA, eqB, rect, min_dx=8, max_dx=150, max_dy=10):
     return float(med), n
 
 
-def lens_validity(h, w, fov_a=195.9, fov_b=197.5):
+def lens_validity(h, w, fov_a=None, fov_b=None):
     """Per-lens output-frame validity (axis A at x=w/2, B at x=0).
 
     Renders show pixels past the calibrated FOV (unrectified rim:
@@ -88,6 +88,8 @@ def lens_validity(h, w, fov_a=195.9, fov_b=197.5):
     those directions onto the other lens, which sees them well inside
     its calibration. Returns (validA, validB).
     """
+    from steadycut.render.sphere_maps import resolve_fov_pair
+    fov_a, fov_b = resolve_fov_pair(fov_a, fov_b)
     ys, xs = np.mgrid[0:h, 0:w].astype(float)
     az = (xs / w) * 2 * np.pi
     el = (0.5 - ys / h) * np.pi
@@ -130,6 +132,178 @@ def eroded_validity(gray, thresh=8, erode_px=ERODE_PX, bright_keep=100,
     return keep
 
 
+def _seam_candidates(w1, joint):
+    """Per-row seam columns, one candidate per joint run in x order.
+
+    A whole-row seam_x = argmin|wgt-0.5| finds only the first seam:
+    with blend_weight's exact 0/1 interiors that minimum
+    is attained at the FIRST seam (528 at bias 2.9) on every row, so
+    the second seam (1520) would get no fit, feather, or
+    correction (measured bit-identical pre/post tone). Instead each
+    row's joint (0.02 < wgt < 0.98) runs are taken in x order: the
+    k-th run's |wgt-0.5| minimum is candidate k's seam for that row
+    (-1 where the row has no k-th run). Candidate 0 reproduces the
+    old argmin seam row for row, so single-seam weights keep the
+    historical behavior exactly; a two-seam blend weight yields a
+    candidate per delivered seam, biased or routed.
+    """
+    h, w = joint.shape
+    per_row = []
+    max_k = 0
+    for y in range(h):
+        xs = np.where(joint[y])[0]
+        runs = []
+        if len(xs):
+            start = prev = int(xs[0])
+            for xv in xs[1:]:
+                xv = int(xv)
+                if xv - prev > 3:  # gap > 2 px: a new run (<=2 merges)
+                    runs.append((start, prev))
+                    start = xv
+                prev = xv
+            runs.append((start, prev))
+        seams = [a + int(np.argmin(np.abs(w1[y, a:b + 1] - 0.5)))
+                 for a, b in runs]
+        per_row.append(seams)
+        max_k = max(max_k, len(seams))
+    out = []
+    for k in range(max_k):
+        cand = np.full(h, -1, int)
+        for y, seams in enumerate(per_row):
+            if k < len(seams):
+                cand[y] = seams[k]
+        out.append(cand)
+    return out
+
+
+def elevation_gain(ea, eb, wgt, validA=None, validB=None, bins=3,
+                   band_frac=0.01, var_thresh=400.0, bright_dn=80.0,
+                   bright_max_dn=250.0, max_gain_dev=0.12):
+    """Per-lens elevation level equalization (runs before edge_flatten).
+
+    measure_gain is one neutral scalar for the whole frame, but the
+    overlap B-minus-A difference is a function of sphere elevation
+    (measured on X4 ski footage (file006): -7.2 DN at rows 0-192, -3.2 at 320-448,
+    -1.7 in the ground band, neutral in BGR), so no constant gain
+    closes the delivered sky step at both seams: a global dose that
+    closes one seam over-corrects the other band-crossingly. Fit,
+    per elevation tertile in the sphere frame, the median per-pixel
+    luma ratio A/B over flat both-valid bright overlap pixels,
+    interpolate the gain linearly in row between bin centres, and
+    apply it to lens B over its whole frame. The x dependence is
+    deliberately none: an elevation gain is a per-lens property,
+    and measure_gain's scalar already rides B globally on the same
+    convention; only the delivered plateau near a seam can observe
+    the mismatch, but the correction belongs to the lens. Bright
+    pixels only: a per-pixel ratio on dark pixels is noise, and the
+    nadir-cap rows (dark, both lenses at their rim) would drag a
+    pooled median level down and inflate the gain applied to
+    bright snow; a bin with no bright flat overlap fails open.
+    Measurement is also capped above (bright_max_dn): a pixel
+    clipped at the sensor ceiling in both lenses (252 = 252) carries
+    no ratio information, and saturated pairs that pass the bright
+    floor pull the median ratio toward 1.0, shrinking a correction
+    the unsaturated pixels measured. Output is clipped to
+    [0, 255]: the gain rides B over its whole frame, so blown snow
+    at 252 under a 1.03 sky gain would exceed 255 (260.7) and wrap
+    to near-black at every downstream uint8 cast instead of
+    saturating.
+
+    Measured on the RAW equirects, before edge_flatten and
+    residual_level, and run first in the chain. Post-tone the
+    overlap core carries those stages' own lobes (applied
+    asymmetrically per seam side), so a post-tone D in the core
+    measures the lobes, not the lenses (measured: post-tone core
+    ratios swing 0.93-1.10 per band where the raw profile is a
+    clean 1.03 -> 1.00). Run first, the later stages fit already
+    equalized lenses, and neither reintroduces a cross-row level
+    slope: edge_flatten references each lens to its own ramp, and
+    residual_level admits only the excess over its far-field level.
+
+    Measurement zone: flat (local variance as in the other tone
+    stages) both-valid pixels within band_frac of the width of any
+    seam candidate (_seam_candidates, so both delivered seams pool
+    -- the gain is per lens, identical at both). Fringe is fenced
+    out twice: callers pass eroded validity, and pixels must also
+    sit inside a distance inset of the both-valid edge. That keeps
+    the fit off the rim fringe the served (14, 20) probe samples
+    under bias (its B side reaches 96.4 deg, 0.6 deg under B's rim
+    onset -- a fringe/chroma reading, not this plateau).
+
+    Fail-open per bin: too few measured (bright, flat, both-valid)
+    pixels, or a gain beyond +/-max_gain_dev leaves that bin at
+    gain 1.0 (the centre still anchors the interpolation at exactly
+    1.0, so a missing sky bin cannot leak its correction into the
+    ground).
+    No joint, or no measured bin at all, returns the inputs
+    untouched. Lens A is never modified. Returns corrected
+    (ea, eb) float32 + info dict (per-bin gain/DN/counts).
+    """
+    cv2 = __import__("cv2")
+    A = np.asarray(ea, dtype=np.float32)
+    B = np.asarray(eb, dtype=np.float32)
+    h, w = A.shape[:2]
+    info = {"elev_gain": [1.0] * bins, "elev_dn": [0.0] * bins,
+            "elev_n": [0] * bins, "elev_applied": False}
+    w1 = np.asarray(wgt, dtype=float)
+    joint = (w1 > 0.02) & (w1 < 0.98)
+    if not joint.any():
+        return A, B, info
+    nch = A.shape[2] if A.ndim == 3 else 1
+    if validA is None:
+        validA = (A.mean(axis=2) if nch == 3 else A) > 8
+    if validB is None:
+        validB = (B.mean(axis=2) if nch == 3 else B) > 8
+    both = np.asarray(validA).astype(bool) & np.asarray(validB).astype(bool)
+    if not both.any():
+        return A, B, info
+    A3 = A.reshape(h, w, nch)
+    B3 = B.reshape(h, w, nch)
+    la = A3.mean(axis=2)
+    lb = B3.mean(axis=2)
+    mg = ((A3 + B3) / 2).mean(axis=2)
+    mu = cv2.blur(mg, (15, 15))
+    flat = cv2.blur((mg - mu) ** 2, (15, 15)) < var_thresh
+    xg = np.arange(w)[None, :].repeat(h, axis=0)
+    near = np.zeros((h, w), bool)
+    band_px = max(3.0, band_frac * w)
+    for cand in _seam_candidates(w1, joint):
+        cc = np.where(cand >= 0, cand, -10 ** 6)
+        near |= np.abs(xg - cc[:, None]) <= band_px
+    dist = cv2.distanceTransform(both.astype(np.uint8), cv2.DIST_L2, 3)
+    fringe_px = max(2.0, 0.002 * w)
+    meas = (flat & both & near & (dist > fringe_px)
+            & (la > bright_dn) & (lb > bright_dn)
+            & (la <= bright_max_dn) & (lb <= bright_max_dn))
+    if not meas.any():
+        return A, B, info
+    min_px = max(40, int(0.0002 * h * w))
+    edges = np.linspace(0, h, bins + 1).astype(int)
+    edges[-1] = h
+    centres = (edges[:-1] + edges[1:] - 1) / 2.0
+    gains = np.ones(bins)
+    for k in range(bins):
+        y0, y1 = int(edges[k]), int(edges[k + 1])
+        m = meas[y0:y1]
+        n = int(m.sum())
+        info["elev_n"][k] = n
+        if n < min_px:
+            continue
+        g = float(np.median(la[y0:y1][m] / lb[y0:y1][m]))
+        dn = float(np.median(lb[y0:y1][m] - la[y0:y1][m]))
+        if abs(g - 1.0) > max_gain_dev:
+            continue
+        gains[k] = g
+        info["elev_gain"][k] = float(g)
+        info["elev_dn"][k] = dn
+    if not (gains != 1.0).any():
+        return A, B, info
+    gy = np.interp(np.arange(h), centres, gains).astype(np.float32)
+    info["elev_applied"] = True
+    B2 = np.clip(B3 * gy[:, None, None], 0, 255)
+    return A, B2.reshape(A.shape).astype(np.float32), info
+
+
 def residual_level(ea, eb, wgt, validA=None, validB=None, max_dn=8.0,
                    feather_frac=0.07, rows_frac=0.03, sigma_mid=6.0,
                    sigma_scene_frac=0.03, var_thresh=400.0,
@@ -148,8 +322,11 @@ def residual_level(ea, eb, wgt, validA=None, validB=None, max_dn=8.0,
     on the raw dev first (blurring first would smear content under the
     gate), the correction itself is smoothed, and applied
     under its own smoothstep feather (flat AT the seam, so the seam is
-    smooth, relaxing to no-change feather_px out). Returns corrected
-    (ea, eb) float32.
+    smooth, relaxing to no-change feather_px out). The fit/feather/
+    apply pass runs once per seam candidate derived from the weight's
+    joint runs (_seam_candidates), so both delivered seams are
+    corrected; S itself is seeded outside the whole joint. Returns
+    corrected (ea, eb) float32.
     """
     cv2 = __import__("cv2")
     A = np.asarray(ea, dtype=np.float32)
@@ -197,106 +374,145 @@ def residual_level(ea, eb, wgt, validA=None, validB=None, max_dn=8.0,
         khr = int(sigma_rows * 6) | 1
         filled = cv2.GaussianBlur(filled, (1, khr), 0, sigma_rows)
         S[:, :, c] = filled
-    seam_x = np.argmin(np.abs(w1 - 0.5), axis=1)
     xg = np.arange(w)[None, :].repeat(h, axis=0)
-    u = np.clip(np.abs(xg - seam_x[:, None]).astype(float)
-                / feather_px, 0, 1)
-    f = (1 + np.cos(np.pi * u)) / 2
-    fA = np.where((xg <= seam_x[:, None]) & (u < 1), f, 0.0)
-    fB = np.where((xg > seam_x[:, None]) & (u < 1), f, 0.0)
+    candidates = _seam_candidates(w1, joint)
+    # partition the joint by nearest candidate seam, so each pass
+    # fits/feathers/applies at its own seam only
+    if len(candidates) > 1:
+        dists = np.stack([np.abs(xg - np.where(c >= 0, c, w + feather_px)
+                                 [:, None]) for c in candidates])
+        nearest = np.argmin(dists, axis=0)
+    else:
+        nearest = np.zeros((h, w), int)
     info = {}
     # correction lives near the joint only (dilated): far-field flat pixels
     # differ from smoothed-S by real scene shading, which must never move
     kdil = int(feather_px / 4) | 1
-    near = cv2.dilate(joint.astype(np.uint8), np.ones((kdil, kdil),
-                                                      np.uint8)) > 0
-    # chroma flatten lives inside the per-lens loop below (needs fside).
-    for tag, img, fside in (("A", A, fA), ("B", B, fB)):
-        if nch == 3:
-            # chroma flatten on near-gray pixels under this lens's feather:
-            # the residual tint line (coating chroma tilt, v360 edge
-            # resampling) lives in B-R on sky/snow, where desaturation is
-            # invisible; saturated content keeps its color (texture masks
-            # any line there anyway). fside is smooth: no desat cliff.
-            # Seam-coherent admission (same surgery as the mag guard):
-            # sky tint at the seam runs 19-32 DN saturated — the gray
-            # gate is blind to it. Tint that is a function of x (shared
-            # across rows) is admitted at any saturation via its
-            # row-median B-R profile; LOCALIZED saturation (jacket,
-            # function of y) keeps the gate. Global tint (flat halves)
-            # is gain's job: admit only above the far-field level.
-            im3 = img.reshape(h, w, nch)
-            sat = np.abs(im3[:, :, 0] - im3[:, :, 2])
-            lum = im3.mean(axis=2, keepdims=True)
-            tint = im3[:, :, 0] - im3[:, :, 2]
-            tprof = np.median(np.where(near, tint, np.nan), axis=0)
-            tprof = np.where(np.isnan(tprof), 0.0, tprof)
-            u2c = np.clip(np.abs(xg - seam_x[:, None]).astype(float)
-                          / (2 * feather_px), 0, 1)
-            far_mc = (u2c >= 1.0) & both
-            if far_mc.any():
-                tfar = np.median(np.where(far_mc, tint, np.nan))
-                tfar = 0.0 if np.isnan(tfar) else float(tfar)
+    for k, cand in enumerate(candidates):
+        seam_x = np.where(cand >= 0, cand, 0)
+        u = np.clip(np.abs(xg - seam_x[:, None]).astype(float)
+                    / feather_px, 0, 1)
+        f = (1 + np.cos(np.pi * u)) / 2
+        if len(candidates) > 1:
+            # Multi-seam weights: the A correction lands on the
+            # AN-frame A side (wgt > 0.5) at EACH seam, read off the
+            # weight's slope at the seam. At the first delivered seam
+            # that side is left -- the historical assignment, so
+            # seam512 is bit-identical -- and it alternates at the
+            # second seam, whose AN-A side is right. (Delivered-side
+            # assignment instead regresses the ground band at both
+            # seams on real replicas: S interp-darkening lobes land
+            # on delivered pixels. edge_flatten, feathered on both
+            # sides for both lenses, carries the delivered-plateau
+            # correction at each seam.)
+            wl = np.full(h, np.nan)
+            wr = np.full(h, np.nan)
+            for yy in range(h):
+                if cand[yy] >= 0:
+                    wl[yy] = w1[yy, max(0, cand[yy] - 30)]
+                    wr[yy] = w1[yy, min(w - 1, cand[yy] + 30)]
+            a_left = (wl > wr)[:, None]
+            left = xg <= seam_x[:, None]
+            a_side = np.where(left, a_left, ~a_left)
+            fA = np.where(a_side & (u < 1), f, 0.0)
+            fB = np.where((~a_side) & (u < 1), f, 0.0)
+        else:
+            # single seam: historical positional assignment
+            fA = np.where((xg <= seam_x[:, None]) & (u < 1), f, 0.0)
+            fB = np.where((xg > seam_x[:, None]) & (u < 1), f, 0.0)
+        if not (cand >= 0).all():
+            fA = np.where((cand >= 0)[:, None], fA, 0.0)
+            fB = np.where((cand >= 0)[:, None], fB, 0.0)
+        joint_k = joint & (nearest == k)
+        near = cv2.dilate(joint_k.astype(np.uint8),
+                          np.ones((kdil, kdil), np.uint8)) > 0
+        # chroma flatten lives inside the per-lens loop below (needs fside).
+        for tag, img, fside in (("A", A, fA), ("B", B, fB)):
+            if nch == 3:
+                # chroma flatten on near-gray pixels under this lens's feather:
+                # the residual tint line (coating chroma tilt, v360 edge
+                # resampling) lives in B-R on sky/snow, where desaturation is
+                # invisible; saturated content keeps its color (texture masks
+                # any line there anyway). fside is smooth: no desat cliff.
+                # Seam-coherent admission (same surgery as the mag guard):
+                # sky tint at the seam runs 19-32 DN saturated — the gray
+                # gate is blind to it. Tint that is a function of x (shared
+                # across rows) is admitted at any saturation via its
+                # row-median B-R profile; LOCALIZED saturation (jacket,
+                # function of y) keeps the gate. Global tint (flat halves)
+                # is gain's job: admit only above the far-field level.
+                im3 = img.reshape(h, w, nch)
+                sat = np.abs(im3[:, :, 0] - im3[:, :, 2])
+                lum = im3.mean(axis=2, keepdims=True)
+                tint = im3[:, :, 0] - im3[:, :, 2]
+                tprof = np.median(np.where(near, tint, np.nan), axis=0)
+                tprof = np.where(np.isnan(tprof), 0.0, tprof)
+                u2c = np.clip(np.abs(xg - seam_x[:, None]).astype(float)
+                              / (2 * feather_px), 0, 1)
+                far_mc = (u2c >= 1.0) & both
+                if far_mc.any():
+                    tfar = np.median(np.where(far_mc, tint, np.nan))
+                    tfar = 0.0 if np.isnan(tfar) else float(tfar)
+                else:
+                    tfar = 0.0
+                tloc = tprof - tfar
+                coh = np.abs(tloc)[None, :] > gray_sat
+                g = (np.maximum(np.clip((gray_sat - sat) / gray_sat, 0, 1),
+                                np.where(coh, 1.0, 0.0))
+                     * fside)[:, :, None]
+                img[:] = im3 * (1 - g) + lum * g
+            dev = img.reshape(h, w, nch) - S
+            # guard FIRST on raw dev (blurring first would smear big content
+            # edges under the gate): refuse, then smooth the correction itself.
+            # Seam-coherent admission: a defect that is a function of x
+            # (rim ring, flare — shared across rows) is admitted at any
+            # magnitude via its row-median x-profile; CONTENT is a function
+            # of y and stays under the max_dn gate. A bar (content) varies
+            # row to row, so its median profile is ~0 and it still refuses.
+            mag = np.abs(dev).max(axis=2)
+            prof = np.median(np.where(near[:, :, None], dev, np.nan),
+                             axis=0)
+            prof = np.where(np.isnan(prof), 0.0, prof)
+            # localize: a GLOBAL offset (flat halves, gain mismatch) is
+            # measure_gain's job, not this stage's — admit only the part
+            # of the profile that EXCEEDS its far-field level. A rim ring
+            # decays away from the seam; a global step does not. Far =
+            # beyond 2x feather (the near dilation reaches ~feather/4,
+            # the feather itself to 1x — 2x is safely outside both).
+            u2 = np.clip(np.abs(xg - seam_x[:, None]).astype(float)
+                         / (2 * feather_px), 0, 1)
+            far_m = (u2 >= 1.0) & both
+            if not far_m.any():
+                # no far-field evidence (tiny frame, giant feather): cannot
+                # localize — fall back to the magnitude gate (old behavior).
+                profloc = np.zeros_like(prof)
             else:
-                tfar = 0.0
-            tloc = tprof - tfar
-            coh = np.abs(tloc)[None, :] > gray_sat
-            g = (np.maximum(np.clip((gray_sat - sat) / gray_sat, 0, 1),
-                            np.where(coh, 1.0, 0.0))
-                 * fside)[:, :, None]
-            img[:] = im3 * (1 - g) + lum * g
-        dev = img.reshape(h, w, nch) - S
-        # guard FIRST on raw dev (blurring first would smear big content
-        # edges under the gate): refuse, then smooth the correction itself.
-        # Seam-coherent admission: a defect that is a function of x
-        # (rim ring, flare — shared across rows) is admitted at any
-        # magnitude via its row-median x-profile; CONTENT is a function
-        # of y and stays under the max_dn gate. A bar (content) varies
-        # row to row, so its median profile is ~0 and it still refuses.
-        mag = np.abs(dev).max(axis=2)
-        prof = np.median(np.where(near[:, :, None], dev, np.nan),
-                         axis=0)
-        prof = np.where(np.isnan(prof), 0.0, prof)
-        # localize: a GLOBAL offset (flat halves, gain mismatch) is
-        # measure_gain's job, not this stage's — admit only the part
-        # of the profile that EXCEEDS its far-field level. A rim ring
-        # decays away from the seam; a global step does not. Far =
-        # beyond 2x feather (the near dilation reaches ~feather/4,
-        # the feather itself to 1x — 2x is safely outside both).
-        u2 = np.clip(np.abs(xg - seam_x[:, None]).astype(float)
-                     / (2 * feather_px), 0, 1)
-        far_m = (u2 >= 1.0) & both
-        if not far_m.any():
-            # no far-field evidence (tiny frame, giant feather): cannot
-            # localize — fall back to the magnitude gate (old behavior).
-            profloc = np.zeros_like(prof)
-        else:
-            far = np.median(np.where(far_m[:, :, None], dev, np.nan),
-                            axis=(0, 1))
-            far = np.where(np.isnan(far), 0.0, far)
-            profloc = prof - far[None, :]
-        resid = dev - profloc[None, :, :]
-        rmag = np.abs(resid).max(axis=2)
-        weight = (((mag <= max_dn) | (rmag <= max_dn)) & near).astype(
-            np.float32)
-        # normalized convolution: smooth the correction without dragging
-        # refused content-rows into clean sky (plain blur would smear a
-        # tree row's vetoed pixels across +-sigma_rows of sky)
-        num = dev * weight[:, :, None]
-        km = int(sigma_mid * 6) | 1
-        num = cv2.GaussianBlur(num, (km, km), sigma_mid, 0)
-        den = cv2.GaussianBlur(weight, (km, km), sigma_mid, 0)
-        khr = int(sigma_rows * 6) | 1
-        num = cv2.GaussianBlur(num, (1, khr), 0, sigma_rows)
-        den = cv2.GaussianBlur(den, (1, khr), 0, sigma_rows)
-        den3 = np.maximum(den, 1e-3)[:, :, None]
-        fade = np.clip((den - 0.2) / 0.3, 0, 1)[:, :, None]
-        corr = np.where(den3 > 0.2, num / den3, 0.0) * fade
-        info[tag] = float(np.abs(corr).max())
-        if nch == 3:
-            img -= corr * fside[:, :, None]
-        else:
-            img -= (corr * fside[:, :, None]).reshape(h, w)
+                far = np.median(np.where(far_m[:, :, None], dev, np.nan),
+                                axis=(0, 1))
+                far = np.where(np.isnan(far), 0.0, far)
+                profloc = prof - far[None, :]
+            resid = dev - profloc[None, :, :]
+            rmag = np.abs(resid).max(axis=2)
+            weight = (((mag <= max_dn) | (rmag <= max_dn)) & near).astype(
+                np.float32)
+            # normalized convolution: smooth the correction without dragging
+            # refused content-rows into clean sky (plain blur would smear a
+            # tree row's vetoed pixels across +-sigma_rows of sky)
+            num = dev * weight[:, :, None]
+            km = int(sigma_mid * 6) | 1
+            num = cv2.GaussianBlur(num, (km, km), sigma_mid, 0)
+            den = cv2.GaussianBlur(weight, (km, km), sigma_mid, 0)
+            khr = int(sigma_rows * 6) | 1
+            num = cv2.GaussianBlur(num, (1, khr), 0, sigma_rows)
+            den = cv2.GaussianBlur(den, (1, khr), 0, sigma_rows)
+            den3 = np.maximum(den, 1e-3)[:, :, None]
+            fade = np.clip((den - 0.2) / 0.3, 0, 1)[:, :, None]
+            corr = np.where(den3 > 0.2, num / den3, 0.0) * fade
+            info[tag] = max(info.get(tag, 0.0), float(np.abs(corr).max()))
+            if nch == 3:
+                img -= corr * fside[:, :, None]
+            else:
+                img -= (corr * fside[:, :, None]).reshape(h, w)
     return A, B, info
 
 
@@ -313,8 +529,11 @@ def edge_flatten(ea, eb, wgt, validA=None, validB=None, max_dn=30.0,
     between flat-pixel medians anchored each side of the seam band, and
     the anomaly is the smoothed remainder (anything seam-narrow: ramps,
     rings, fringes). Guarded (|anomaly| <= max_dn, content keeps its
-    edges) and applied under the lens's own smoothstep feather. Returns
-    corrected (ea, eb) float32 + info dict.
+    edges) and applied under the lens's own smoothstep feather. The
+    pass runs once per seam candidate derived from the weight's joint
+    runs (_seam_candidates), each anchored at its own seam, so both
+    delivered seams are flattened. Returns corrected (ea, eb)
+    float32 + info dict.
     """
     cv2 = __import__("cv2")
     A = np.asarray(ea, dtype=np.float32)
@@ -341,83 +560,93 @@ def edge_flatten(ea, eb, wgt, validA=None, validB=None, max_dn=30.0,
     mg = ((A + B) / 2).mean(axis=2) if nch == 3 else (A + B) / 2
     mu = cv2.blur(mg, (15, 15))
     flat = (cv2.blur((mg - mu) ** 2, (15, 15)) < var_thresh)
-    seam_x = np.argmin(np.abs(w1 - 0.5), axis=1)
     xg = np.arange(w)[None, :].repeat(h, axis=0)
-    u = np.clip(np.abs(xg - seam_x[:, None]).astype(float)
-                / (feather_frac * w), 0, 1)
-    f = (1 + np.cos(np.pi * u)) / 2
-    # overlapping (NOT split at the seam): each lens's smear tail extends
-    # past the seam column into the other side, and only its own
-    # reference can remove it. Both converge (anomalies gone, shared scene
-    # stays); residual_level afterward removes any tone offset between refs.
-    fA = np.where(u < 1, f, 0.0)
-    fB = np.where(u < 1, f, 0.0)
     info = {}
-    for tag, img, fside, vv, ss in (("A", A, fA, vA, sA),
-                                    ("B", B, fB, vB, sB)):
-        im3 = img.reshape(h, w, nch)
-        ano = np.zeros_like(im3)
-        xs = np.arange(w)
-        for y in range(h):
-            # anchors and seeds must be CLEAN pixels this lens saw: the
-            # ~30 px inside its FOV edge carry black-smear + CA (exactly
-            # what is being measured), and seeding on them blinds the fit.
-            # The correction itself still applies there (via the feather).
-            m = flat[y] & ss[y]
-            if m.sum() < 50:
-                continue
-            for c in range(nch):
-                col = im3[y, :, c]
-                # coarse scene reference: medians on flat pixels each side
-                # of the seam band, ramped across it (scene gradients pass
-                # through; seam-narrow anomalies stick out against the ramp)
-                sig = seam_x[y]
-                mL = m & (xs < sig - anchor_px)
-                mR = m & (xs > sig + anchor_px)
-                a0 = np.median(col[mL]) if mL.sum() > 20 else np.nan
-                a1 = np.median(col[mR]) if mR.sum() > 20 else np.nan
-                if np.isnan(a0) and np.isnan(a1):
+    for cand in _seam_candidates(w1, joint):
+        seam_x = np.where(cand >= 0, cand, 0)
+        u = np.clip(np.abs(xg - seam_x[:, None]).astype(float)
+                    / (feather_frac * w), 0, 1)
+        f = (1 + np.cos(np.pi * u)) / 2
+        # overlapping (NOT split at the seam): each lens's smear tail extends
+        # past the seam column into the other side, and only its own
+        # reference can remove it. Both converge (anomalies gone, shared scene
+        # stays); residual_level afterward removes any tone offset between
+        # refs. One pass per seam candidate: the anomaly reference is
+        # anchored either side of THIS seam, applied under this seam's
+        # feather.
+        fA = np.where(u < 1, f, 0.0)
+        fB = np.where(u < 1, f, 0.0)
+        if not (cand >= 0).all():
+            fA = np.where((cand >= 0)[:, None], fA, 0.0)
+            fB = np.where((cand >= 0)[:, None], fB, 0.0)
+        for tag, img, fside, vv, ss in (("A", A, fA, vA, sA),
+                                            ("B", B, fB, vB, sB)):
+            im3 = img.reshape(h, w, nch)
+            ano = np.zeros_like(im3)
+            xs = np.arange(w)
+            for y in range(h):
+                # anchors and seeds must be CLEAN pixels this lens saw: the
+                # ~30 px inside its FOV edge carry black-smear + CA (exactly
+                # what is being measured), and seeding on them blinds the fit.
+                # The correction itself still applies there (via the feather).
+                m = flat[y] & ss[y]
+                if m.sum() < 50:
                     continue
-                if np.isnan(a0):
-                    a0 = a1
-                if np.isnan(a1):
-                    a1 = a0
-                idx = np.where(m)[0]
-                ref = a0 + (a1 - a0) * np.clip(
-                    (idx - (sig - anchor_px)) / (2 * anchor_px), 0, 1)
-                # reference extends across the full row (interp over the
-                # gap): the anomaly is measured everywhere FLAT (the ramp
-                # pixels themselves are flat sky) and zeroed on texture.
-                # Seeding-only-inside-clean would blind the fit to exactly
-                # what it must remove.
-                ref_full = np.interp(xs, idx, ref)
-                fm = flat[y]
-                ano[y, fm, c] = col[fm] - ref_full[fm]
-        km = int(sigma_cols * 6) | 1
-        # guard FIRST on raw anomaly, then normalized convolution (blurred
-        # weight in the denominator keeps refused content-rows from
-        # dragging into clean sky)
-        nch_e = ano.shape[2]
-        mag = np.abs(ano).max(axis=2)
-        weight = (mag <= max_dn).astype(np.float32)
-        num = ano * weight[:, :, None]
-        num = cv2.GaussianBlur(num, (km, km), sigma_cols, 0)
-        den = cv2.GaussianBlur(weight, (km, km), sigma_cols, 0)
-        khr = int(sigma_rows * 6) | 1
-        num = cv2.GaussianBlur(num, (1, khr), 0, sigma_rows)
-        den = cv2.GaussianBlur(den, (1, khr), 0, sigma_rows)
-        den3 = np.maximum(den, 1e-3)[:, :, None]
-        fade = np.clip((den - 0.2) / 0.3, 0, 1)[:, :, None]
-        corr = np.where(den3 > 0.2, num / den3, 0.0) * fade
-        info[tag] = float(np.abs(corr).max())
-        if nch == 3:
-            img -= corr * fside[:, :, None]
-        else:
-            img -= (corr * fside).reshape(h, w)
+                for c in range(nch):
+                    col = im3[y, :, c]
+                    # coarse scene reference: medians on flat pixels each side
+                    # of the seam band, ramped across it (scene gradients pass
+                    # through; seam-narrow anomalies stick out against the ramp)
+                    sig = seam_x[y]
+                    if cand[y] < 0:
+                        continue
+                    mL = m & (xs < sig - anchor_px)
+                    mR = m & (xs > sig + anchor_px)
+                    a0 = np.median(col[mL]) if mL.sum() > 20 else np.nan
+                    a1 = np.median(col[mR]) if mR.sum() > 20 else np.nan
+                    if np.isnan(a0) and np.isnan(a1):
+                        continue
+                    if np.isnan(a0):
+                        a0 = a1
+                    if np.isnan(a1):
+                        a1 = a0
+                    idx = np.where(m)[0]
+                    ref = a0 + (a1 - a0) * np.clip(
+                        (idx - (sig - anchor_px)) / (2 * anchor_px), 0, 1)
+                    # reference extends across the full row (interp over the
+                    # gap): the anomaly is measured everywhere FLAT (the ramp
+                    # pixels themselves are flat sky) and zeroed on texture.
+                    # Seeding-only-inside-clean would blind the fit to exactly
+                    # what it must remove.
+                    ref_full = np.interp(xs, idx, ref)
+                    fm = flat[y]
+                    ano[y, fm, c] = col[fm] - ref_full[fm]
+            km = int(sigma_cols * 6) | 1
+            # guard FIRST on raw anomaly, then normalized convolution (blurred
+            # weight in the denominator keeps refused content-rows from
+            # dragging into clean sky)
+            nch_e = ano.shape[2]
+            mag = np.abs(ano).max(axis=2)
+            weight = (mag <= max_dn).astype(np.float32)
+            num = ano * weight[:, :, None]
+            num = cv2.GaussianBlur(num, (km, km), sigma_cols, 0)
+            den = cv2.GaussianBlur(weight, (km, km), sigma_cols, 0)
+            khr = int(sigma_rows * 6) | 1
+            num = cv2.GaussianBlur(num, (1, khr), 0, sigma_rows)
+            den = cv2.GaussianBlur(den, (1, khr), 0, sigma_rows)
+            den3 = np.maximum(den, 1e-3)[:, :, None]
+            fade = np.clip((den - 0.2) / 0.3, 0, 1)[:, :, None]
+            corr = np.where(den3 > 0.2, num / den3, 0.0) * fade
+            info[tag] = max(info.get(tag, 0.0), float(np.abs(corr).max()))
+            if nch == 3:
+                img -= corr * fside[:, :, None]
+            else:
+                img -= (corr * fside).reshape(h, w)
     return A, B, info
 
 
-def multiband_merge(A, Bc, wgt, validA, validBc, bands=5):
+def multiband_merge(A, Bc, wgt, validA, validBc, bands=5,
+                    analyticA=None, analyticB=None):
     """Pyramid blend: tone across octaves, detail at the cut. Multiresolution
     spline after Burt & Adelson (https://persci.mit.edu/pub_pdfs/spline83.pdf):
     each band blends over a zone proportional to its own wavelength, so
@@ -430,6 +659,16 @@ def multiband_merge(A, Bc, wgt, validA, validBc, bands=5):
     the FEATHERED weights (not binary): hard mask edges ring in the
     Laplacian pyramid (bright halo + hairline core with texture continuing
     across — exactly the visible seam band).
+
+    Both-zero rescue: where the blurred partition sum is ~0 neither
+    eroded validity admitted a source, so the Blender renders black
+    even where a lens analytically covers the pixel (dark interiors
+    erode away in both lenses and read as jet-black blotches with
+    spiky overflow). There the analytic source shows instead,
+    feathered by the partition sum; pixels no lens analytically
+    covers keep the black fill. analyticA/analyticB are the analytic
+    (lens_validity) pair; omitted sides fall back to the default-FOV
+    pair for this frame shape.
     """
     cv2 = __import__("cv2")
     w = np.asarray(wgt, dtype=float)
@@ -451,11 +690,41 @@ def multiband_merge(A, Bc, wgt, validA, validBc, bands=5):
     bl.feed(np.asarray(A, dtype=np.int16), mA, (0, 0))
     bl.feed(np.asarray(Bc, dtype=np.int16), mB, (0, 0))
     res, _ = bl.blend(None, None)
-    return np.clip(res, 0, 255).astype(np.uint8)
+    out = np.clip(res, 0, 255).astype(float)
+    # Rescue only where the blurred partition sum is below half weight:
+    # there the Blender darkens materially (black at sum 0, ~1 DN at
+    # sum 128, measured), so the feather reaches zero correction
+    # exactly where the blend is already honest. Outside the rescue
+    # zone alpha is 0 and the output is the plain blend, unchanged.
+    if analyticA is None or analyticB is None:
+        defA, defB = lens_validity(h, W)
+        if analyticA is None:
+            analyticA = defA
+        if analyticB is None:
+            analyticB = defB
+    anA = np.asarray(analyticA).astype(bool)
+    anB = np.asarray(analyticB).astype(bool)
+    tot = mA.astype(float) + mB.astype(float)
+    alpha = np.clip(1.0 - tot / 128.0, 0.0, 1.0)
+    alpha = np.where(anA | anB, alpha, 0.0)
+    if alpha.any():
+        Af = np.asarray(A, dtype=float)
+        Bf = np.asarray(Bc, dtype=float)
+        wb = w[:, :, None] if Af.ndim == 3 else w
+        fb = (1.0 - wb) * Af + wb * Bf
+        a3 = anA[:, :, None] if Af.ndim == 3 else anA
+        b3 = anB[:, :, None] if Af.ndim == 3 else anB
+        fb = np.where(a3 & ~b3, Af, fb)
+        fb = np.where(b3 & ~a3, Bf, fb)
+        al = alpha[:, :, None] if Af.ndim == 3 else alpha
+        oh, ow = out.shape[:2]
+        out = al[:oh, :ow] * fb[:oh, :ow] + (1.0 - al[:oh, :ow]) * out
+    return np.clip(out, 0, 255).astype(np.uint8)
 
 
-def repair_spans(eqA, eqB, wgt, spans, fov_a=195.9, fov_b=197.5,
-                 halfw=150, reroute=True, multiband=True):
+def repair_spans(eqA, eqB, wgt, spans, fov_a=None, fov_b=None,
+                 halfw=150, reroute=True, multiband=True,
+                 seam_bias_deg=0.0):
     """Merge eqA/eqB under weight wgt (1 = A) with spans repaired.
 
     spans: list of (rect, dx, seam_x) with rect = (y0, y1, x0, x1) the
@@ -474,7 +743,9 @@ def repair_spans(eqA, eqB, wgt, spans, fov_a=195.9, fov_b=197.5,
     from steadycut.render.corridor_flow import (compose_corrected_B,
                                                 dest_src_window)
     from steadycut.render.dup_trim import apply_trim
-    from steadycut.render.sphere_maps import joint_valid_strip
+    from steadycut.render.sphere_maps import (joint_valid_strip,
+                                              resolve_fov_pair)
+    fov_a, fov_b = resolve_fov_pair(fov_a, fov_b)
     A = np.asarray(eqA)
     B = np.asarray(eqB)
     H, W = A.shape[:2]
@@ -544,7 +815,8 @@ def repair_spans(eqA, eqB, wgt, spans, fov_a=195.9, fov_b=197.5,
                                seams=tuple(seams), halfw=48, width=W,
                                fov_a=fov_a, fov_b=fov_b)
             w2, _ = routed_weight(W, H, 4.0, fov_a, fov_b,
-                                  polylines=polys)
+                                  polylines=polys,
+                                  seam_bias_deg=seam_bias_deg)
             w2 = apply_trim(np.asarray(w2, dtype=float), trim_rects)
         except Exception:
             w2 = apply_trim(np.asarray(wgt, dtype=float), trim_rects)
@@ -552,7 +824,8 @@ def repair_spans(eqA, eqB, wgt, spans, fov_a=195.9, fov_b=197.5,
     w2 = np.where(~validBc, 0.0, w2)
     A64 = A.astype(float)
     if multiband:
-        merged = multiband_merge(A, Bc, w2, validA, validBc).astype(float)
+        merged = multiband_merge(A, Bc, w2, validA, validBc,
+                                 analyticA=modelA, analyticB=modelB).astype(float)
     else:
         w3 = w2[:, :, None]
         merged = Bc.astype(float) * w3 + A64 * (1 - w3)
@@ -610,8 +883,8 @@ def load_spans(path):
             for it in items]
 
 
-def auto_repair(eqA, eqB, wgt, fov_a=195.9, fov_b=197.5,
-                seams=(512, 1536)):
+def auto_repair(eqA, eqB, wgt, fov_a=None, fov_b=None,
+                seams=(512, 1536), seam_bias_deg=0.0):
     """Detect double spans and repair them; gated, cert-logged.
 
     Returns (merged, cert) with cert['spans'] listing per-span dicts
@@ -623,16 +896,20 @@ def auto_repair(eqA, eqB, wgt, fov_a=195.9, fov_b=197.5,
                                            find_duplicates_sift,
                                            parallax_budget,
                                            ramp_duplication)
-    from steadycut.render.sphere_maps import joint_valid_strip
+    from steadycut.render.sphere_maps import (joint_valid_strip,
+                                              resolve_fov_pair)
+    fov_a, fov_b = resolve_fov_pair(fov_a, fov_b)
     H, W = np.asarray(eqA).shape[:2]
     modelA, _ = lens_validity(H, W, fov_a, fov_b)
     gA = np.asarray(eqA)
     validA = (eroded_validity(_gray(gA), color=gA) & modelA)
     found = []
     for sx in seams:
-        for sp in find_duplicates_detailed(eqA, eqB, seams=(sx,)):
+        for sp in find_duplicates_detailed(eqA, eqB, seams=(sx,),
+                                           fov_a=fov_a, fov_b=fov_b):
             found.append((sx, sp))
-        for r in find_duplicates_sift(eqA, eqB, seams=(sx,)):
+        for r in find_duplicates_sift(eqA, eqB, seams=(sx,),
+                                      fov_a=fov_a, fov_b=fov_b):
             found.append((sx, r))
     cert = {"spans": []}
     if not found:
@@ -783,7 +1060,8 @@ def auto_repair(eqA, eqB, wgt, fov_a=195.9, fov_b=197.5,
         # a single-band merge here would OVERWRITE its
         # validity/residual_level work on every skipped frame.
         return None, cert
-    merged = repair_spans(eqA, eqB, wgt, fixed, fov_a, fov_b)
+    merged = repair_spans(eqA, eqB, wgt, fixed, fov_a, fov_b,
+                          seam_bias_deg=seam_bias_deg)
     # runtime post-trim gate: B-score to baseline (+-2 DN tol) AND
     # step <= pre-trim per trim span, else revert that span and
     # re-run once. Logged in cert; A4 histogram reads it.
@@ -834,5 +1112,6 @@ def auto_repair(eqA, eqB, wgt, fov_a=195.9, fov_b=197.5,
         fixed = [f for f in fixed if f not in bad]
         if not fixed:
             return None, cert
-        merged = repair_spans(eqA, eqB, wgt, fixed, fov_a, fov_b)
+        merged = repair_spans(eqA, eqB, wgt, fixed, fov_a, fov_b,
+                          seam_bias_deg=seam_bias_deg)
     return merged, cert

@@ -154,3 +154,52 @@ def test_compose_alpha_scales_correction():
     mid = out[:, 256 - 8:256 + 8].astype(float)
     assert np.abs(edge - B[:, 256 - 64:256 - 48].astype(float)).mean() < 1.0
     assert np.abs(mid.mean() - 200) < 60  # B content pulled in
+
+
+def _block_pair(dx=20, dy=0, h=256, w=512, seed=11):
+    """Sharp texture with B = A shifted by (dx, dy): a block at centre
+    cx in A sits at cx+dx in B, so block_flow must read (+dx, +dy)."""
+    rng = np.random.default_rng(seed)
+    A = (rng.random((h, w, 3)) * 255).astype(np.uint8)
+    B = np.zeros_like(A)
+    ys = slice(max(0, dy), h + min(0, dy))
+    xs = slice(max(0, dx), w + min(0, dx))
+    ya = slice(max(0, -dy), h + min(0, -dy))
+    xa = slice(max(0, -dx), w + min(0, -dx))
+    B[ys, xs] = A[ya, xa]
+    return A, B
+
+
+def test_block_flow_admits_true_20px_shift():
+    """Mutual-gate pin: a true |d|=20 match must be admitted.
+
+    The back-match of a true +20 match reads -20; gating it against 0
+    (tolerance 4) rejected every |dx|>4, and the corner-anchored
+    search window could not represent dy=0 at all. Both leave zero confident cells on
+    this pair in that
+    construction.
+    """
+    from steadycut.render.corridor_flow import block_flow
+    for dx, dy in ((20, 0), (-20, 0), (20, 5)):
+        A, B = _block_pair(dx, dy)
+        flow, conf = block_flow(A, B)
+        sel = flow[conf > 0]
+        assert sel.size, f"no confident blocks at shift {(dx, dy)}"
+        assert abs(float(np.median(sel[:, 0])) - dx) <= 2, (dx, dy, sel[:3])
+        assert abs(float(np.median(sel[:, 1])) - dy) <= 2, (dx, dy, sel[:3])
+
+
+def test_block_flow_corridor_restricts_centres():
+    """seam_x/halfw confines votes to the seam corridor: no confident
+    cells outside it (assignment spill of half a stride aside), while
+    the full-width call votes across the strip."""
+    from steadycut.render.corridor_flow import block_flow
+    A, B = _block_pair(20, 0)
+    _, conf_full = block_flow(A, B)
+    assert (conf_full[:, :100] > 0).any()  # far-field votes exist unconfined
+    flow, conf = block_flow(A, B, seam_x=256, halfw=96)
+    cols = np.where((conf[48:208] > 0).any(axis=0))[0]
+    assert cols.size and cols.min() >= 256 - 96 - 12
+    assert cols.max() <= 256 + 96 + 12
+    sel = flow[conf > 0]
+    assert abs(float(np.median(sel[:, 0])) - 20) <= 2
