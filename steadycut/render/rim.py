@@ -48,7 +48,12 @@ def rim_blue_correct(lens_bgr, strength=1.0):
     ok = ~np.isnan(prof)
     if ok.sum() < 8:
         return np.asarray(lens_bgr)
-    base = float(np.median(prof[(centers > 0.45) & (centers < 0.7) & ok]))
+    band = ok & (centers > 0.45) & (centers < 0.7)
+    if band.sum() == 0:
+        # No measured mid-field bins: no baseline to measure the ring
+        # against, so the frame stays untouched.
+        return np.asarray(lens_bgr)
+    base = float(np.median(prof[band]))
     # baseline stays a median (stable mid-field); only the ring uses pct.
     corr = np.clip(prof - base, 0, None)
     corr[~ok] = 0.0

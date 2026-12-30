@@ -1,4 +1,6 @@
 """Pins for rim-blue correction: ring removed, center kept."""
+import warnings
+
 import numpy as np
 
 
@@ -28,3 +30,20 @@ def test_flat_field_is_untouched():
     flat = np.clip(flat, 0, 255).astype(np.uint8)
     out = rim_blue_correct(flat).astype(float)
     assert np.abs(out - flat.astype(float)).mean() < 1.5
+
+
+def test_no_midfield_bins_leaves_frame_untouched():
+    # Bright pixels only in the outer annulus: enough measured bins
+    # overall, none in the 0.45..0.7 baseline band. The correction has
+    # no baseline to measure against and must not touch the frame (a
+    # NaN baseline poisons the blue channel instead).
+    from steadycut.render.rim import rim_blue_correct
+    h = w = 256
+    ys, xs = np.mgrid[0:h, 0:w]
+    r = np.sqrt((xs - w / 2) ** 2 + (ys - h / 2) ** 2) / (w / 2)
+    img = np.zeros((h, w, 3), np.uint8)
+    img[r > 0.85] = 255
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        out = rim_blue_correct(img)
+    assert np.array_equal(out, img)
